@@ -49,9 +49,14 @@
 
 ```text
 +-------------------------------------------------------------------+
-| L3: 通信模式层（强类型 C++14 + 纯 C API）                           |
+| L3+: 极简便捷层（可选懒初始化 Facade，按需启用）                    |
+|      umx::Publish(topic, msg) · umx::Read(topic, msg)             |
+|      auto guard = umx::Subscribe<T>(topic, cb) (懒启动后台监听)    |
++-------------------------------------------------------------------+
+| L3: 通信模式层（强类型 C++14 + 纯 C 稳定 ABI）                      |
 |     Node · Publisher<T> / Subscriber<T> (定长结构)                 |
 |     BytesPublisher / BytesSubscriber (大/变长图像、音视频零拷贝)   |
+|     Raw 字节透明读写接口 (支撑免类型的跨链路 Bridge / CLI)          |
 |     Client / Server (RPC) · EventLoop (0 线程) · AsyncDispatcher  |
 +-------------------------------------------------------------------+
 | L2: 统一无锁通道层（进程内 & 跨进程 100% 同代码）                    |
@@ -115,11 +120,26 @@
   - `OnDataWithDeadline(sub, deadline_ns, cb, on_timeout)`（Deadline：数据到达或超时断流看门狗触发）
   - `AddPeriodic(period_ns, cb)`（Interval：绝对时间相位对齐周期定时器，防累计漂移）
 
-### 4.6 保留命名空间约定（v0.1 落地，借鉴 `zenoh`）
-- 业务话题：`/sensor/imu`、`/cmd/vel`（规范化路径，禁止 `..` 与非法字符）；
-- 内部保留前缀：`/@sys/...`（系统监控/拓扑）、`/@rpc/<service>/req` 与 `/@rpc/<service>/rep`（RPC 通道），与业务话题天然隔离。
+### 4.6 保留命名空间约定、ABI 铁律与跨物理链路预留（v0.1 落地）
+- **保留命名空间**（借鉴 `zenoh`）：业务话题 `/sensor/imu`；框架保留前缀 `/@sys/...`（监控/自省）与 `/@rpc/<service>/req|rep`（RPC 通道）。支持 `UMX_DOMAIN` 与 `UMX_SHM_DIR` 环境变量隔离，以及可配置文件权限（默认 `0600`，可配 `0660`/`0666`）。
+- **跨进程 ABI 与 64B 对齐**：SHM 共享结构一律使用定宽整型（`uint32_t`/`uint64_t`，禁止 `size_t`/`long`/`bool`）+ `static_assert(sizeof/offsetof)`；`ChunkPool` 每个数据块 payload 起始地址强制 **64 字节对齐**（适配 Cache Line、NEON/AVX SIMD 与 FFmpeg/DMA）。
+- **SHM 热路径 100% 禁止可死锁跨进程锁**：防止持锁进程被 `SIGKILL` 拖死整条通道（macOS 不支持 `PTHREAD_MUTEX_ROBUST`）。`InlineRing` 默认 SPMC / 无锁 CAS 预订；`ChunkPool` 空闲表采用无锁 Tagged Stack（`uint64_t = tag32 | idx32` 防 ABA）。
+- **优雅退出与信号处理**：跨进程等待显式响应 `EINTR` 与 `umx_ev_loopbreak()`，保证 `SIGINT`/`SIGTERM` 可随时干净退出。
+- **音视频关键帧标记**：`SampleHeader::flags` 预留 `UMX_FLAG_KEYFRAME`、`UMX_FLAG_EOS`、`UMX_FLAG_REMOTE`，`stamp_ns` 原生承载 PTS。
+- **跨物理链路（网络 / 串口 UART / SPI）扩展预留**：
+  - L2/L3 提供类型擦除的 **Raw 字节读写接口**，使外部 Bridge 无需知道任何业务结构体定义即可透明转发任意 Topic；
+  - `SampleHeader` 内置 `source_id`（含 `node_id`）与 **`UMX_FLAG_REMOTE`** 标志位，双向跨链路桥接（MCU ↔ SoC ↔ 网络）天然防回环风暴；
+  - 未来独立扩展库 `umx_link`（借鉴 `keel-micro`）在串口/SPI/UDP 上采用 COBS 帧定界 + CRC-16/32，复用 `topic_hash` + `type_hash` + `SampleHeader`，业务代码零改动。
+- **纯 C 稳定 ABI + 薄 C++14 封装 + 零私自 `printf`**：
+  - 核心全量提供纯 C ABI（便于纯 C 嵌入式、Python/Rust 绑定与 CLI）；
+  - C++14 无异常句柄自带 `explicit operator bool()` + `error()`；错误码严格区分可恢复状态（`EMPTY`/`FULL`/`TIMEOUT`/`BUSY`）与硬契约错误（`TYPE_MISMATCH`/`QOS_MISMATCH`/`VERSION_MISMATCH`/`CORRUPTED`）；
+  - 库内零 `printf`/`stderr`，仅留可选轻量 Log Hook 回调（默认静默）。
+- **按需懒初始化极简层（`umx::Publish` / `umx::Read` / `umx::Subscribe`）**：
+  - 构建在默认 `Node` + 懒启动 `AsyncDispatcher` 之上，提供单行发布、单行读取、单行回调订阅（返回 RAII `SubscriptionGuard` 防悬垂引用）；
+  - 不调用时**零全局状态、零隐式后台线程**，绝不污染硬实时/RTOS 路径。
 
 ### 4.7 留给 v0.2+ 的进阶扩展（不阻塞 v0.1，架构已留好口子）
+- **跨物理链路桥接库 `umx_link` / `umx_bridge`**（串口 UART / SPI / TCP / UDP，COBS + CRC 轻量帧协议，基于 v0.1 的 Raw 接口与 `UMX_FLAG_REMOTE` 防回环）；
 - **超大数据分片链表（Scatter-Gather Slice Chain）**（借鉴 `cloudwego/shmipc-spec`：超过最大单档块时多块串链）；
 - **轻量无堆分配动态容器 `umx::Pod` / `Variant`**（融合 `PipeWire spa_pod` 8B TLV 头 + `D-Bus / GVariant` 紧凑类型签名），用于参数服务、动态 RPC 与免头文件 CLI 自省；
 - **多输入 DAG 确定性激活调度**（借鉴 `PipeWire` 共享 `Activation pending` 计数器）；
