@@ -90,7 +90,7 @@ class DeviceNode {
    * @return bool
    *   Returns true if the data was copied.
    */
-  bool Copy(void *dst, unsigned *sub_generation) const;
+  bool Copy(void *dst, unsigned *sub_generation, uint64_t *dropped_out = nullptr) const;
 
  private:
   friend UmxTest::UnitTest;

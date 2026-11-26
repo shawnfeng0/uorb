@@ -89,7 +89,7 @@ umx::DeviceNode::~DeviceNode() {
   base::Allocator::Free(loan_buffer_.load(std::memory_order_relaxed));
 }
 
-bool umx::DeviceNode::Copy(void *dst, unsigned *sub_generation_ptr) const {
+bool umx::DeviceNode::Copy(void *dst, unsigned *sub_generation_ptr, uint64_t *dropped_out) const {
   if (!dst || !sub_generation_ptr) {
     return false;
   }
@@ -157,6 +157,9 @@ bool umx::DeviceNode::Copy(void *dst, unsigned *sub_generation_ptr) const {
       continue;
     }
 
+    if (dropped_out && cur_gen != *sub_generation_ptr) {
+      *dropped_out += static_cast<uint64_t>(desired_gen - *sub_generation_ptr);
+    }
     *sub_generation_ptr = desired_gen + 1u;
     return true;
   }

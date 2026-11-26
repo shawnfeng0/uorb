@@ -1169,7 +1169,7 @@ TEST_F(UnitTest, publish_once_without_subscribers) {
 
 TEST_F(UnitTest, copy_once_on_never_published_topic) {
   static const struct umx_metadata never_published_topic = {
-      "umx_never_published_test", sizeof(umx_test_large_s), 0, "", 1, UMX_DURABILITY_DURABLE, {}};
+      "umx_never_published_test", sizeof(umx_test_large_s), 0, "", 1, UMX_DURABILITY_DURABLE, 0, 0, {}};
   umx_test_large_s buffer{};
   buffer.val = 12345;  // Set non-zero to detect if overwritten
 
@@ -1189,7 +1189,7 @@ TEST_F(UnitTest, umx_strerror_and_no_entry_semantics) {
   EXPECT_STREQ(umx_strerror(static_cast<umx_err>(-99)), "Unknown error");
 
   static const struct umx_metadata empty_topic = {
-      "umx_empty_copy_test", sizeof(umx_test_s), 0, "", 1, UMX_DURABILITY_DURABLE, {}};
+      "umx_empty_copy_test", sizeof(umx_test_s), 0, "", 1, UMX_DURABILITY_DURABLE, 0, 0, {}};
   umx_sub_t sub = UMX_SUB_INITIALIZER;
   ASSERT_EQ(umx_sub_create(&sub, &empty_topic), UMX_OK);
   umx_test_s buf{};
@@ -1199,7 +1199,7 @@ TEST_F(UnitTest, umx_strerror_and_no_entry_semantics) {
 
 TEST_F(UnitTest, volatile_topic_skips_historical_samples_and_rejects_copy_once) {
   static const struct umx_metadata volatile_topic = {
-      "umx_volatile_test", sizeof(umx_test_s), 0, "", 4, UMX_DURABILITY_VOLATILE, {}};
+      "umx_volatile_test", sizeof(umx_test_s), 0, "", 4, UMX_DURABILITY_VOLATILE, 0, 0, {}};
 
   umx_pub_t pub = UMX_PUB_INITIALIZER;
   ASSERT_EQ(umx_pub_create(&pub, &volatile_topic), UMX_OK);
@@ -1337,7 +1337,7 @@ TEST_F(UnitTest, lock_free_copy_never_observes_torn_large_payload) {
     uint8_t bytes[131];  // intentionally non-multiple of sizeof(size_t)
   };
   static const struct umx_metadata torn_test_topic = {
-      "umx_torn_read_test", sizeof(OddSizePayload), 0, "", 1, UMX_DURABILITY_DURABLE, {}};
+      "umx_torn_read_test", sizeof(OddSizePayload), 0, "", 1, UMX_DURABILITY_DURABLE, 0, 0, {}};
 
   umx_pub_t pub = UMX_PUB_INITIALIZER;
   ASSERT_EQ(umx_pub_create(&pub, &torn_test_topic), UMX_OK);
@@ -1409,7 +1409,7 @@ TEST_F(UnitTest, lock_free_copy_never_observes_torn_large_payload) {
 
 TEST_F(UnitTest, lock_free_copy_queued_zero_extra_slots_and_preemption_skip) {
   static const struct umx_metadata queued_topic = {
-      "umx_lock_free_q4_test", sizeof(umx_test_s), 0, "", 4, UMX_DURABILITY_DURABLE, {}};
+      "umx_lock_free_q4_test", sizeof(umx_test_s), 0, "", 4, UMX_DURABILITY_DURABLE, 0, 0, {}};
 
   umx_pub_t pub = UMX_PUB_INITIALIZER;
   umx_sub_t sub = UMX_SUB_INITIALIZER;
@@ -1465,9 +1465,9 @@ TEST_F(UnitTest, lock_free_copy_queued_zero_extra_slots_and_preemption_skip) {
 
 TEST_F(UnitTest, topic_enumeration_and_last_publish_time_us) {
   static const struct umx_metadata enum_topic_a = {
-      "umx_enum_test_a", sizeof(umx_test_s), 0, "", 2, UMX_DURABILITY_DURABLE, {}};
+      "umx_enum_test_a", sizeof(umx_test_s), 0, "", 2, UMX_DURABILITY_DURABLE, 0, 0, {}};
   static const struct umx_metadata enum_topic_b = {
-      "umx_enum_test_b", sizeof(umx_test_s), 0, "", 1, UMX_DURABILITY_VOLATILE, {}};
+      "umx_enum_test_b", sizeof(umx_test_s), 0, "", 1, UMX_DURABILITY_VOLATILE, 0, 0, {}};
 
   // Null visitor returns 0 cleanly.
   EXPECT_EQ(umx_for_each_topic(nullptr, nullptr), 0u);
@@ -1562,7 +1562,7 @@ TEST_F(UnitTest, topic_enumeration_and_last_publish_time_us) {
 TEST_F(UnitTest, custom_allocator_and_zero_heap_preallocate) {
   static const struct umx_metadata prealloc_topic = {
       "umx_prealloc_test", sizeof(umx_test_s), 0, "", 2, UMX_DURABILITY_DURABLE,
-      umx::topic_hash("umx_prealloc_test"), {}};
+      umx::topic_hash("umx_prealloc_test"), 0, {}};
 
   // Half-NULL allocator hooks must be rejected.
   auto dummy_alloc = [](size_t n) -> void * { return std::malloc(n); };
@@ -1629,7 +1629,7 @@ TEST_F(UnitTest, custom_allocator_and_zero_heap_preallocate) {
 TEST_F(UnitTest, loan_publish_discard_busy_and_raii_wrapper) {
   static const struct umx_metadata loan_topic = {
       "umx_loan_test", sizeof(umx_test_large_s), 0, "", 2, UMX_DURABILITY_DURABLE,
-      umx::topic_hash("umx_loan_test"), {}};
+      umx::topic_hash("umx_loan_test"), 0, {}};
 
   umx_pub_t pub = UMX_PUB_INITIALIZER;
   umx_sub_t sub = UMX_SUB_INITIALIZER;
@@ -1738,6 +1738,96 @@ TEST_F(UnitTest, publication_value_type_and_advertise) {
     ASSERT_NE(pub_m.handle()._handle, nullptr);
     EXPECT_LT(pub_m.instance(), static_cast<unsigned>(UMX_MULTI_MAX_INSTANCES));
   }
+}
+
+TEST_F(UnitTest, compile_time_type_hash_tracks_layout_changes) {
+  constexpr uint32_t h1 = umx::type_hash("uint64_t timestamp;int32_t val;", 16, 12);
+  constexpr uint32_t h2 = umx::type_hash("uint64_t timestamp;int32_t val;", 16, 12);
+  constexpr uint32_t h_field_diff = umx::type_hash("uint64_t timestamp;float val;", 16, 12);
+  constexpr uint32_t h_size_diff = umx::type_hash("uint64_t timestamp;int32_t val;", 24, 12);
+  constexpr uint32_t h_nopad_diff = umx::type_hash("uint64_t timestamp;int32_t val;", 16, 16);
+
+  static_assert(h1 == h2, "identical layout must produce identical type_hash");
+  static_assert(h1 != h_field_diff, "field type change must change type_hash");
+  static_assert(h1 != h_size_diff, "struct size change must change type_hash");
+  static_assert(h1 != h_nopad_diff, "size_no_padding change must change type_hash");
+
+  EXPECT_NE(UMX_ID(umx_test)->type_hash, 0u);
+  EXPECT_NE(UMX_ID(umx_test)->type_hash, UMX_ID(umx_test_large)->type_hash);
+  EXPECT_EQ(UMX_ID(umx_test)->type_hash,
+            umx::type_hash(UMX_ID(umx_test)->fields, UMX_ID(umx_test)->size,
+                           UMX_ID(umx_test)->size_no_padding));
+}
+
+TEST_F(UnitTest, subscriber_dropped_count_tracks_overruns) {
+  static const struct umx_metadata drop_topic = {
+      "umx_drop_count_test", sizeof(umx_test_s), 0, "", 4, UMX_DURABILITY_DURABLE,
+      umx::topic_hash("umx_drop_count_test"), umx::type_hash("", sizeof(umx_test_s), 0), {}};
+
+  // Invalid handle safely returns 0.
+  EXPECT_EQ(umx_sub_dropped_count(UMX_SUB_INITIALIZER), 0u);
+
+  umx_pub_t pub = UMX_PUB_INITIALIZER;
+  umx_sub_t sub = UMX_SUB_INITIALIZER;
+  ASSERT_EQ(umx_pub_create(&pub, &drop_topic), UMX_OK);
+  ASSERT_EQ(umx_sub_create(&sub, &drop_topic), UMX_OK);
+  EXPECT_EQ(umx_sub_dropped_count(sub), 0u);
+
+  // 1) Normal sequential consumption within queue_size (4): 0 drops.
+  umx_test_s sample{};
+  for (int i = 1; i <= 4; ++i) {
+    sample.val = i;
+    ASSERT_EQ(umx_pub_publish(pub, &sample), UMX_OK);
+  }
+  for (int i = 1; i <= 4; ++i) {
+    umx_test_s out{};
+    ASSERT_EQ(umx_sub_copy(sub, &out), UMX_OK);
+    EXPECT_EQ(out.val, i);
+  }
+  EXPECT_EQ(umx_sub_dropped_count(sub), 0u);
+
+  // 2) Re-reading when no new data arrived must NOT increment dropped_count.
+  {
+    umx_test_s out{};
+    ASSERT_EQ(umx_sub_copy(sub, &out), UMX_OK);
+    EXPECT_EQ(out.val, 4);
+    EXPECT_EQ(umx_sub_dropped_count(sub), 0u);
+  }
+
+  // 3) Overrun: publish 10 samples into queue_size=4 -> 6 dropped, 4 retained (7..10).
+  for (int i = 5; i <= 14; ++i) {
+    sample.val = i;
+    ASSERT_EQ(umx_pub_publish(pub, &sample), UMX_OK);
+  }
+  umx_test_s out{};
+  ASSERT_EQ(umx_sub_copy(sub, &out), UMX_OK);
+  EXPECT_EQ(out.val, 11);  // oldest retained is 11 (5..10 dropped = 6)
+  EXPECT_EQ(umx_sub_dropped_count(sub), 6u);
+
+  // Drain remaining 3 retained samples (12, 13, 14): dropped_count stays 6.
+  for (int expected = 12; expected <= 14; ++expected) {
+    ASSERT_EQ(umx_sub_copy(sub, &out), UMX_OK);
+    EXPECT_EQ(out.val, expected);
+  }
+  EXPECT_EQ(umx_sub_dropped_count(sub), 6u);
+
+  // 4) Second overrun: publish 6 more into queue_size=4 -> +2 dropped (cumulative 8).
+  for (int i = 15; i <= 20; ++i) {
+    sample.val = i;
+    ASSERT_EQ(umx_pub_publish(pub, &sample), UMX_OK);
+  }
+  ASSERT_EQ(umx_sub_copy(sub, &out), UMX_OK);
+  EXPECT_EQ(out.val, 17);
+  EXPECT_EQ(umx_sub_dropped_count(sub), 8u);
+
+  umx_sub_destroy(&sub);
+  umx_pub_destroy(&pub);
+
+  // 5) C++ Subscription::dropped_count() wrapper check.
+  umx::Subscription<umx::msg::umx_test_queue_poll> cpp_sub;
+  EXPECT_EQ(cpp_sub.dropped_count(), 0u);
+  ASSERT_TRUE(cpp_sub.Subscribe());
+  EXPECT_EQ(cpp_sub.dropped_count(), 0u);
 }
 
 }  // namespace UmxTest

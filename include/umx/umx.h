@@ -68,6 +68,7 @@ struct umx_metadata {
   uint16_t queue_size;            /**< maximum number of queued samples */
   uint8_t durability;             /**< umx_durability_t (default: UMX_DURABILITY_DURABLE) */
   uint32_t name_hash;             /**< compile-time FNV-1a 32-bit hash of name */
+  uint32_t type_hash;             /**< compile-time FNV-1a 32-bit hash of wire layout (fields + size) */
 #ifdef __cplusplus
   mutable std::atomic<void *> instances[UMX_MULTI_MAX_INSTANCES]{};
 #else
@@ -95,6 +96,14 @@ namespace umx {
 /// Compile-time FNV-1a 32-bit hash of a NUL-terminated topic name.
 constexpr uint32_t topic_hash(const char *str, uint32_t h = 2166136261u) {
   return *str ? topic_hash(str + 1, (h ^ static_cast<uint8_t>(*str)) * 16777619u) : h;
+}
+/// Compile-time FNV-1a 32-bit hash of a topic type's wire layout (fields + size + size_no_padding).
+constexpr uint32_t type_hash(const char *fields, uint16_t size, uint16_t size_no_padding) {
+  return topic_hash(
+      fields ? fields : "",
+      (((2166136261u ^ static_cast<uint32_t>(size)) * 16777619u) ^
+       static_cast<uint32_t>(size_no_padding)) *
+          16777619u);
 }
 namespace msg {
 template <const umx_metadata &>
@@ -175,7 +184,7 @@ struct TypeMap;
   UMX_CHECK_TOPIC_TYPE(_struct);                                                                                             \
   const struct umx_metadata umx::msg::_name = {                                                                             \
       #_name, sizeof(_struct), _size_no_padding, _fields, _queue_size, static_cast<uint8_t>(_durability),                    \
-      umx::topic_hash(#_name), {}};                                                                                         \
+      umx::topic_hash(#_name), umx::type_hash(_fields, sizeof(_struct), _size_no_padding), {}};                             \
   const struct umx_metadata *__umx_##_name = &umx::msg::_name;                                                              \
   struct hack
 #define UMX_DEFINE_SELECT(_1, _2, _3, _4, _5, _6, NAME, ...) NAME
@@ -435,6 +444,18 @@ umx_err umx_sub_copy_once(const struct umx_metadata *meta, void *buffer);
  * using this handle.
  */
 bool umx_sub_check_update(umx_sub_t sub);
+
+/**
+ * Return the cumulative number of samples dropped (overrun) for this subscriber.
+ *
+ * Incremented whenever umx_sub_copy() detects that one or more unread samples
+ * were overwritten in the ring buffer before this subscriber could consume them.
+ * Thread-safe; returns 0 if sub is invalid.
+ *
+ * @param sub subscription handle (passed by value)
+ * @return total number of dropped samples observed by this subscriber
+ */
+uint64_t umx_sub_dropped_count(umx_sub_t sub);
 
 /**
  * Obtain a borrowed umx_ev_source_t view for a UMX subscriber handle.

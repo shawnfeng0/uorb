@@ -27,6 +27,7 @@ using namespace umx;
 struct ReceiverLocal final : public umx::ev::EventSource {
   DeviceNode &dev;
   unsigned last_generation;
+  std::atomic<uint64_t> dropped_count{0};
   detail::WaiterEntry waiter_entry;
   std::atomic<bool> waiter_registered{false};
 
@@ -69,7 +70,14 @@ struct ReceiverLocal final : public umx::ev::EventSource {
     }
   }
 
-  bool Copy(void *buffer) { return dev.Copy(buffer, &last_generation); }
+  bool Copy(void *buffer) {
+    uint64_t dropped = 0;
+    const bool ok = dev.Copy(buffer, &last_generation, &dropped);
+    if (dropped > 0) {
+      dropped_count.fetch_add(dropped, std::memory_order_relaxed);
+    }
+    return ok;
+  }
   unsigned updates_available() const { return dev.updates_available(last_generation); }
 };
 
@@ -239,6 +247,15 @@ bool umx_sub_check_update(umx_sub_t sub) {
   auto &r = *reinterpret_cast<ReceiverLocal *>(sub._handle);
 
   return r.updates_available() > 0;
+}
+
+uint64_t umx_sub_dropped_count(umx_sub_t sub) {
+  if (!sub._handle) {
+    return 0;
+  }
+
+  auto &r = *reinterpret_cast<ReceiverLocal *>(sub._handle);
+  return r.dropped_count.load(std::memory_order_relaxed);
 }
 
 umx_ev_source_t umx_sub_event_source(umx_sub_t sub) {

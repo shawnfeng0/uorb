@@ -45,6 +45,11 @@ class SubscriptionBase {
   /// Check if there is a new update.
   bool Updated() { return Subscribe() && umx_sub_check_update(handle_); }
 
+  /// Cumulative number of samples dropped (overrun) before this subscriber read them.
+  uint64_t dropped_count() const {
+    return handle_._handle ? umx_sub_dropped_count(handle_) : 0;
+  }
+
   /// Update the struct if new data is available.
   /// Dispatches to Derived::Updated() and Derived::Copy() via CRTP.
   bool Update(ValueType *dst) {
