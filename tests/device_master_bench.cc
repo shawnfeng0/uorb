@@ -8,7 +8,7 @@
 // Run:    cmake --build <bld> --target uorb_bench && <bld>/tests/uorb_bench
 //         Optional: BENCH_THREADS=8 <bld>/tests/uorb_bench
 
-#include <uevent/uevent.h>
+#include <umx_ev/umx_ev.h>
 #include <uorb/topics/orb_test.h>
 #include <uorb/uorb.h>
 #include <uorb/uorb.h>
@@ -213,33 +213,33 @@ static void run_mixed(int num_threads, int duration_ms) {
   orb_pub_destroy(&pub);
 }
 
-// orb_uevent_base throughput on many subscriptions with timeout=0.
-static void run_uevent_poll_many_subs(
+// orb_umx_ev_base throughput on many subscriptions with timeout=0.
+static void run_umx_ev_poll_many_subs(
     int num_subs, int duration_ms,
-    const char *label = "uevent_poll timeout=0 (many subs)") {
+    const char *label = "umx_ev_poll timeout=0 (many subs)") {
   orb_pub_t pub = ORB_PUB_INITIALIZER;
   orb_pub_create_multi(&pub, ORB_ID(orb_test), nullptr);
-  uevent_t poll = UEVENT_INITIALIZER;
-  uevent_create(&poll);
+  umx_ev_t poll = UMX_EV_INITIALIZER;
+  umx_ev_create(&poll);
 
   std::vector<orb_sub_t> subs(num_subs, ORB_SUB_INITIALIZER);
-  std::vector<uevent_source_t> sources(num_subs, UEVENT_SOURCE_INITIALIZER);
+  std::vector<umx_ev_source_t> sources(num_subs, UMX_EV_SOURCE_INITIALIZER);
 
   for (int i = 0; i < num_subs; ++i) {
     orb_sub_create_multi(&subs[i], ORB_ID(orb_test), 0);
     sources[i] = orb_sub_event_source(subs[i]);
-    uevent_add(&poll, &sources[i], 0);
+    umx_ev_add(&poll, &sources[i], 0);
   }
 
   orb_test_s msg{};
   orb_pub_publish(pub, &msg);
 
-  std::vector<uevent_source_t> ready(num_subs, UEVENT_SOURCE_INITIALIZER);
+  std::vector<umx_ev_source_t> ready(num_subs, UMX_EV_SOURCE_INITIALIZER);
   const auto t0 = std::chrono::steady_clock::now();
   long long loops = 0;
   long long ready_total = 0;
   while (elapsed_ms(t0) < duration_ms) {
-    const int n = uevent_loop(&poll, ready.data(), num_subs, 0);
+    const int n = umx_ev_loop(&poll, ready.data(), num_subs, 0);
     if (n > 0) {
       if (g_consume_all) {
         for (int i = 0; i < n; ++i) {
@@ -264,33 +264,33 @@ static void run_uevent_poll_many_subs(
   print_ready_hint(num_subs, loops, ready_total, ms);
 
   for (int i = 0; i < num_subs; ++i) {
-    uevent_remove(&poll, &sources[i]);
+    umx_ev_remove(&poll, &sources[i]);
     orb_sub_destroy(&subs[i]);
   }
-  uevent_destroy(&poll);
+  umx_ev_destroy(&poll);
   orb_pub_destroy(&pub);
 }
 
-// Blocking uevent_poll: publisher thread publishes, consumer blocks on wait.
-static void run_uevent_poll_blocking(int num_subs, int duration_ms) {
+// Blocking umx_ev_poll: publisher thread publishes, consumer blocks on wait.
+static void run_umx_ev_poll_blocking(int num_subs, int duration_ms) {
   orb_pub_t pub = ORB_PUB_INITIALIZER;
   orb_pub_create_multi(&pub, ORB_ID(orb_test), nullptr);
-  uevent_t poll = UEVENT_INITIALIZER;
-  uevent_create(&poll);
+  umx_ev_t poll = UMX_EV_INITIALIZER;
+  umx_ev_create(&poll);
 
   std::vector<orb_sub_t> subs(num_subs, ORB_SUB_INITIALIZER);
-  std::vector<uevent_source_t> sources(num_subs, UEVENT_SOURCE_INITIALIZER);
+  std::vector<umx_ev_source_t> sources(num_subs, UMX_EV_SOURCE_INITIALIZER);
   for (int i = 0; i < num_subs; ++i) {
     orb_sub_create_multi(&subs[i], ORB_ID(orb_test), 0);
     sources[i] = orb_sub_event_source(subs[i]);
-    uevent_add(&poll, &sources[i], 0);
+    umx_ev_add(&poll, &sources[i], 0);
   }
 
   // Drain initial state.
   orb_test_s msg{};
   orb_pub_publish(pub, &msg);
-  std::vector<uevent_source_t> ready(num_subs, UEVENT_SOURCE_INITIALIZER);
-  uevent_loop(&poll, ready.data(), num_subs, 0);
+  std::vector<umx_ev_source_t> ready(num_subs, UMX_EV_SOURCE_INITIALIZER);
+  umx_ev_loop(&poll, ready.data(), num_subs, 0);
   for (int i = 0; i < num_subs; ++i) orb_sub_copy(subs[i], &msg);
 
   std::atomic<bool> running{true};
@@ -307,7 +307,7 @@ static void run_uevent_poll_blocking(int num_subs, int duration_ms) {
   const auto t0 = std::chrono::steady_clock::now();
   long long loops = 0;
   while (elapsed_ms(t0) < duration_ms) {
-    const int n = uevent_loop(&poll, ready.data(), num_subs, 100);
+    const int n = umx_ev_loop(&poll, ready.data(), num_subs, 100);
     if (n > 0) {
       for (int i = 0; i < n; ++i) {
         for (int j = 0; j < num_subs; ++j) {
@@ -323,14 +323,14 @@ static void run_uevent_poll_blocking(int num_subs, int duration_ms) {
 
   running = false;
   publisher.join();
-  print_result("blocking uevent_poll (pub+wait+copy)", num_subs, loops,
+  print_result("blocking umx_ev_poll (pub+wait+copy)", num_subs, loops,
                elapsed_ms(t0));
 
   for (int i = 0; i < num_subs; ++i) {
-    uevent_remove(&poll, &sources[i]);
+    umx_ev_remove(&poll, &sources[i]);
     orb_sub_destroy(&subs[i]);
   }
-  uevent_destroy(&poll);
+  umx_ev_destroy(&poll);
   orb_pub_destroy(&pub);
 }
 
@@ -386,11 +386,11 @@ int main() {
     }
   }
 
-  if (mode_enabled(mode, "uevent_poll")) {
+  if (mode_enabled(mode, "umx_ev_poll")) {
     if (!g_csv_output) printf("\n");
     print_header();
     for (int subs : {1, 8, 32, 128}) {
-      run_uevent_poll_many_subs(subs, duration_ms);
+      run_umx_ev_poll_many_subs(subs, duration_ms);
     }
   }
 
@@ -401,8 +401,8 @@ int main() {
     }
     print_header();
     for (int n : {1, 8, 32, 128}) {
-      run_uevent_poll_many_subs(n, duration_ms,
-                               "compare_poll/uevent_poll timeout=0");
+      run_umx_ev_poll_many_subs(n, duration_ms,
+                               "compare_poll/umx_ev_poll timeout=0");
     }
   }
 
@@ -413,7 +413,7 @@ int main() {
     }
     print_header();
     for (int n : {1, 8, 32, 128}) {
-      run_uevent_poll_blocking(n, duration_ms);
+      run_umx_ev_poll_blocking(n, duration_ms);
     }
   }
 

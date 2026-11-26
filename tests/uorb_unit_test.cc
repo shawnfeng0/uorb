@@ -34,7 +34,7 @@
 #include "uorb_unit_test.h"
 
 #include <gtest/gtest.h>
-#include <uevent/uevent.h>
+#include <umx_ev/umx_ev.h>
 #include <uorb/publication_multi.h>
 #include <uorb/subscription_interval.h>
 
@@ -173,35 +173,35 @@ TEST_F(UnitTest, destroy_resets_handles_and_is_idempotent) {
   EXPECT_EQ(subscription._handle, nullptr);
 }
 
-TEST_F(UnitTest, uevent_poll_rejects_invalid_arguments) {
+TEST_F(UnitTest, umx_ev_poll_rejects_invalid_arguments) {
   orb_sub_t subscription = ORB_SUB_INITIALIZER;
   EXPECT_EQ(orb_sub_create(&subscription, ORB_ID(orb_test)), ORB_OK);
   ASSERT_NE(subscription._handle, nullptr);
-  uevent_source_t src = orb_sub_event_source(subscription);
-  uevent_source_t ready[1] = {UEVENT_SOURCE_INITIALIZER};
+  umx_ev_source_t src = orb_sub_event_source(subscription);
+  umx_ev_source_t ready[1] = {UMX_EV_SOURCE_INITIALIZER};
 
-  EXPECT_EQ(uevent_add(nullptr, &src, 0), UEVENT_ERR_INVALID);
+  EXPECT_EQ(umx_ev_add(nullptr, &src, 0), UMX_EV_ERR_INVALID);
 
-  uevent_t fake_base = {reinterpret_cast<void *>(0x1)};
-  EXPECT_EQ(uevent_add(&fake_base, nullptr, 0), UEVENT_ERR_INVALID);
+  umx_ev_t fake_base = {reinterpret_cast<void *>(0x1)};
+  EXPECT_EQ(umx_ev_add(&fake_base, nullptr, 0), UMX_EV_ERR_INVALID);
 
-  EXPECT_EQ(uevent_remove(nullptr, &src), UEVENT_ERR_INVALID);
+  EXPECT_EQ(umx_ev_remove(nullptr, &src), UMX_EV_ERR_INVALID);
 
-  EXPECT_EQ(uevent_remove(&fake_base, nullptr), UEVENT_ERR_INVALID);
+  EXPECT_EQ(umx_ev_remove(&fake_base, nullptr), UMX_EV_ERR_INVALID);
 
-  EXPECT_EQ(uevent_loop(nullptr, ready, 1, 0), UEVENT_ERR_INVALID);
+  EXPECT_EQ(umx_ev_loop(nullptr, ready, 1, 0), UMX_EV_ERR_INVALID);
 
-  uevent_t base = UEVENT_INITIALIZER;
-  uevent_create(&base);
+  umx_ev_t base = UMX_EV_INITIALIZER;
+  umx_ev_create(&base);
   ASSERT_NE(base._handle, nullptr);
 
-  EXPECT_EQ(uevent_loop(&base, nullptr, 1, 0), UEVENT_ERR_INVALID);
+  EXPECT_EQ(umx_ev_loop(&base, nullptr, 1, 0), UMX_EV_ERR_INVALID);
 
-  EXPECT_EQ(uevent_loop(&base, ready, 0, 0), UEVENT_ERR_INVALID);
+  EXPECT_EQ(umx_ev_loop(&base, ready, 0, 0), UMX_EV_ERR_INVALID);
 
-  EXPECT_EQ(uevent_loopbreak(nullptr), UEVENT_ERR_INVALID);
+  EXPECT_EQ(umx_ev_loopbreak(nullptr), UMX_EV_ERR_INVALID);
 
-  uevent_destroy(&base);
+  umx_ev_destroy(&base);
   orb_sub_destroy(&subscription);
 }
 
@@ -721,16 +721,16 @@ TEST_F(UnitTest, queue_poll_notify) {
   }};
 
   int next_expected_val = 0;
-  uevent_t poll = UEVENT_INITIALIZER;
-  uevent_create(&poll);
+  umx_ev_t poll = UMX_EV_INITIALIZER;
+  umx_ev_create(&poll);
   ASSERT_NE(poll._handle, nullptr);
-  uevent_source_t src = orb_sub_event_source(sfd);
+  umx_ev_source_t src = orb_sub_event_source(sfd);
   ASSERT_NE(src._handle, nullptr);
-  ASSERT_EQ(uevent_add(&poll, &src, 0), 0);
+  ASSERT_EQ(umx_ev_add(&poll, &src, 0), 0);
 
   while (!thread_should_exit.load()) {
-    uevent_source_t ready[1] = {UEVENT_SOURCE_INITIALIZER};
-    int poll_ret = uevent_loop(&poll, ready, 1, 500);
+    umx_ev_source_t ready[1] = {UMX_EV_SOURCE_INITIALIZER};
+    int poll_ret = umx_ev_loop(&poll, ready, 1, 500);
     ASSERT_GE(poll_ret, 0) << "poll error (" << poll_ret << "," << errno << ")";
 
     if (thread_should_exit.load()) {
@@ -746,8 +746,8 @@ TEST_F(UnitTest, queue_poll_notify) {
     }
   }
 
-  ASSERT_EQ(uevent_remove(&poll, &src), 0);
-  uevent_destroy(&poll);
+  ASSERT_EQ(umx_ev_remove(&poll, &src), 0);
+  umx_ev_destroy(&poll);
   test_queue_thread.join();
 
   orb_sub_destroy(&sfd);
@@ -767,17 +767,17 @@ TEST_F(UnitTest, poll_timeout_semantics) {
     ASSERT_EQ(orb_sub_copy(sub, &drain), ORB_OK);
   }
 
-  uevent_t poll = UEVENT_INITIALIZER;
-  uevent_create(&poll);
+  umx_ev_t poll = UMX_EV_INITIALIZER;
+  umx_ev_create(&poll);
   ASSERT_NE(poll._handle, nullptr);
-  uevent_source_t src = orb_sub_event_source(sub);
+  umx_ev_source_t src = orb_sub_event_source(sub);
   ASSERT_NE(src._handle, nullptr);
-  ASSERT_EQ(uevent_add(&poll, &src, 0), 0);
+  ASSERT_EQ(umx_ev_add(&poll, &src, 0), 0);
 
-  uevent_source_t ready[1] = {UEVENT_SOURCE_INITIALIZER};
+  umx_ev_source_t ready[1] = {UMX_EV_SOURCE_INITIALIZER};
 
   const auto zero_start = std::chrono::steady_clock::now();
-  EXPECT_EQ(uevent_loop(&poll, ready, 1, 0), 0);
+  EXPECT_EQ(umx_ev_loop(&poll, ready, 1, 0), 0);
   const auto zero_elapsed_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now() - zero_start)
@@ -796,7 +796,7 @@ TEST_F(UnitTest, poll_timeout_semantics) {
   });
 
   const auto neg_start = std::chrono::steady_clock::now();
-  EXPECT_EQ(uevent_loop(&poll, ready, 1, -5), 1);
+  EXPECT_EQ(umx_ev_loop(&poll, ready, 1, -5), 1);
   const auto neg_elapsed_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now() - neg_start)
@@ -805,8 +805,8 @@ TEST_F(UnitTest, poll_timeout_semantics) {
   EXPECT_EQ(ready[0]._handle, src._handle);
 
   publisher.join();
-  ASSERT_EQ(uevent_remove(&poll, &src), 0);
-  uevent_destroy(&poll);
+  ASSERT_EQ(umx_ev_remove(&poll, &src), 0);
+  umx_ev_destroy(&poll);
   orb_pub_destroy(&pub);
   orb_sub_destroy(&sub);
 }
@@ -1289,23 +1289,23 @@ TEST_F(UnitTest, cpp_convenience_publish_copy_and_event_source) {
     sub.Copy(&received);
   }
 
-  uevent_t base = UEVENT_INITIALIZER;
-  ASSERT_EQ(uevent_create(&base), UEVENT_OK);
-  uevent_source_t src = sub.event_source();
+  umx_ev_t base = UMX_EV_INITIALIZER;
+  ASSERT_EQ(umx_ev_create(&base), UMX_EV_OK);
+  umx_ev_source_t src = sub.event_source();
   ASSERT_NE(src._handle, nullptr);
-  ASSERT_EQ(uevent_add(&base, &src, 0), UEVENT_OK);
+  ASSERT_EQ(umx_ev_add(&base, &src, 0), UMX_EV_OK);
 
   sent.val = 8442;
   ASSERT_EQ(uorb::publish<uorb::msg::orb_test>(sent), ORB_OK);
 
-  uevent_source_t ready[1] = {UEVENT_SOURCE_INITIALIZER};
-  ASSERT_EQ(uevent_loop(&base, ready, 1, 100), 1);
+  umx_ev_source_t ready[1] = {UMX_EV_SOURCE_INITIALIZER};
+  ASSERT_EQ(umx_ev_loop(&base, ready, 1, 100), 1);
   EXPECT_EQ(ready[0]._handle, src._handle);
   ASSERT_TRUE(sub.Update(&received));
   EXPECT_EQ(received.val, 8442);
 
-  ASSERT_EQ(uevent_remove(&base, &src), UEVENT_OK);
-  uevent_destroy(&base);
+  ASSERT_EQ(umx_ev_remove(&base, &src), UMX_EV_OK);
+  umx_ev_destroy(&base);
 }
 
 TEST_F(UnitTest, generated_msg_respects_orb_durability_constant) {

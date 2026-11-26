@@ -1,6 +1,6 @@
 /**
  * @file async_dispatcher.h
- * Asynchronous background-thread topic dispatcher built on uorb + uevent.
+ * Asynchronous background-thread topic dispatcher built on uorb + umx_ev.
  *
  * Decouples publish notification from user callback execution: publisher
  * threads only perform an O(1) wakeup signal while callbacks execute
@@ -18,7 +18,7 @@
 #ifdef __cplusplus
 
 #include <pthread.h>
-#include <uevent/uevent.h>
+#include <umx_ev/umx_ev.h>
 #include <uorb/event_loop.h>
 #include <uorb/uorb.h>
 
@@ -33,7 +33,7 @@ namespace uorb {
 /**
  * AsyncDispatcher: thread-safe asynchronous callback dispatcher for uORB topics.
  *
- * Owns a single POSIX worker thread backed by uevent (spawned only when the
+ * Owns a single POSIX worker thread backed by umx_ev (spawned only when the
  * caller explicitly invokes Start()). Callbacks always execute on the worker
  * thread with no uORB or dispatcher locks held, so callbacks may freely
  * Publish() any topic (including the same topic), Copy() any topic, acquire
@@ -158,7 +158,7 @@ class AsyncDispatcher {
       return kInvalidToken;
     }
 
-    uevent_source_t source = orb_sub_event_source(sub);
+    umx_ev_source_t source = orb_sub_event_source(sub);
     if (!source._handle) {
       orb_sub_destroy(&sub);
       return kInvalidToken;
@@ -211,15 +211,15 @@ class AsyncDispatcher {
   Token AddTimer(uint32_t period_ms, Callback &&cb, bool periodic = true) {
     if (!base_._handle || period_ms == 0) return kInvalidToken;
 
-    uevent_source_t source = UEVENT_SOURCE_INITIALIZER;
-    if (uevent_timer_source_create(&source, period_ms, periodic) != 0) {
+    umx_ev_source_t source = UMX_EV_SOURCE_INITIALIZER;
+    if (umx_ev_timer_source_create(&source, period_ms, periodic) != 0) {
       return kInvalidToken;
     }
 
     using Callable = typename std::decay<Callback>::type;
     auto *entry = new (std::nothrow) TimerEntry<Callable>(source, std::forward<Callback>(cb));
     if (!entry) {
-      uevent_source_destroy(&source);
+      umx_ev_source_destroy(&source);
       return kInvalidToken;
     }
 
@@ -258,13 +258,13 @@ class AsyncDispatcher {
   static constexpr uint32_t kMaxDrainIterations = 64u;
 
   struct EntryBase {
-    EntryBase(orb_sub_t s, uevent_source_t src, ConsumePolicy p)
+    EntryBase(orb_sub_t s, umx_ev_source_t src, ConsumePolicy p)
         : sub(s), source(src), policy(p) {}
     virtual ~EntryBase() = default;
     virtual void Dispatch(const std::atomic<bool> &stop_requested) = 0;
 
     orb_sub_t sub;
-    uevent_source_t source;
+    umx_ev_source_t source;
     Token token{kInvalidToken};
     EntryBase *next{nullptr};
     ConsumePolicy policy{ConsumePolicy::kSingle};
@@ -277,7 +277,7 @@ class AsyncDispatcher {
   template <typename MsgType, typename Callable>
   struct TypedEntry final : EntryBase {
     template <typename G>
-    TypedEntry(orb_sub_t s, uevent_source_t src, ConsumePolicy p, G &&g)
+    TypedEntry(orb_sub_t s, umx_ev_source_t src, ConsumePolicy p, G &&g)
         : EntryBase(s, src, p), cb(std::forward<G>(g)) {}
 
     void Dispatch(const std::atomic<bool> &stop_requested) override {
@@ -329,7 +329,7 @@ class AsyncDispatcher {
   template <typename Callable>
   struct TimerEntry final : EntryBase {
     template <typename G>
-    TimerEntry(uevent_source_t src, G &&g)
+    TimerEntry(umx_ev_source_t src, G &&g)
         : EntryBase(ORB_SUB_INITIALIZER, src, ConsumePolicy::kSingle),
           cb(std::forward<G>(g)) {}
 
@@ -353,7 +353,7 @@ class AsyncDispatcher {
     kStopping,
   };
 
-  uevent_t base_ = UEVENT_INITIALIZER;
+  umx_ev_t base_ = UMX_EV_INITIALIZER;
   pthread_mutex_t mu_{};
   pthread_cond_t done_cv_{};
   pthread_t worker_tid_{};

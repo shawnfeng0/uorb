@@ -1,6 +1,6 @@
 #pragma once
 
-#include <uevent/uevent_source.h>
+#include <umx_ev/umx_ev_source.h>
 #include <uorb/uorb.h>
 
 #include <atomic>
@@ -16,10 +16,10 @@ class UnitTest;
 namespace uorb {
 namespace detail {
 
-// Intrusive waiter entry linking a uORB subscriber's uevent::EventSource into
+// Intrusive waiter entry linking a uORB subscriber's umx::ev::EventSource into
 // DeviceNode's publish notification list (zero heap allocation, O(1) add/remove).
 struct WaiterEntry {
-  uevent::EventSource *source{nullptr};
+  umx::ev::EventSource *source{nullptr};
   intrusive_list::list_node node{};
 };
 

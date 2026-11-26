@@ -2,11 +2,12 @@
 // Copyright (c) 2025 shawnfeng. All rights reserved.
 //
 
-#include <uevent/uevent_source.h>
+#include <umx_ev/umx_ev_source.h>
 
 #include "event_poll.h"
 
-namespace uevent {
+namespace umx {
+namespace ev {
 
 void EventSource::notify_waiters() {
   if (!wakeup_.load(std::memory_order_acquire)) {
@@ -31,4 +32,5 @@ void EventSource::ClearWakeup() {
   pthread_mutex_unlock(&notify_mu_);
 }
 
-}  // namespace uevent
+}  // namespace ev
+}  // namespace umx

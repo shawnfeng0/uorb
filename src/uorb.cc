@@ -21,10 +21,10 @@ std::atomic<orb_free_fn> Allocator::free_fn_{nullptr};
 using namespace uorb;
 
 // ReceiverLocal: internal struct representing a uORB subscription.
-// Inherits uevent::EventSource directly so any subscriber handle can be added
-// to a uevent loop via orb_sub_event_source() with zero extra allocation
+// Inherits umx::ev::EventSource directly so any subscriber handle can be added
+// to a umx_ev loop via orb_sub_event_source() with zero extra allocation
 // and zero synchronous user-callback hooks.
-struct ReceiverLocal final : public uevent::EventSource {
+struct ReceiverLocal final : public umx::ev::EventSource {
   DeviceNode &dev;
   unsigned last_generation;
   detail::WaiterEntry waiter_entry;
@@ -44,23 +44,23 @@ struct ReceiverLocal final : public uevent::EventSource {
     dev.remove_subscriber();
   }
 
-  bool is_owned_by_uevent() const override { return false; }
+  bool is_owned_by_umx_ev() const override { return false; }
 
   bool is_ready() const override { return updates_available() > 0; }
 
-  uevent_err SetWakeup(uevent::EventPoll *poll) override {
-    const uevent_err err = EventSource::SetWakeup(poll);
-    if (err != UEVENT_OK) {
+  umx_ev_err SetWakeup(umx::ev::EventPoll *poll) override {
+    const umx_ev_err err = EventSource::SetWakeup(poll);
+    if (err != UMX_EV_OK) {
       return err;
     }
     if (!waiter_registered.exchange(true, std::memory_order_acq_rel)) {
       if (!dev.RegisterWaiter(&waiter_entry)) {
         waiter_registered.store(false, std::memory_order_release);
         ClearWakeup();
-        return UEVENT_ERR_INVALID;
+        return UMX_EV_ERR_INVALID;
       }
     }
-    return UEVENT_OK;
+    return UMX_EV_OK;
   }
 
   void OnRemoved() override {
@@ -241,13 +241,13 @@ bool orb_sub_check_update(orb_sub_t sub) {
   return r.updates_available() > 0;
 }
 
-uevent_source_t orb_sub_event_source(orb_sub_t sub) {
-  uevent_source_t src = UEVENT_SOURCE_INITIALIZER;
+umx_ev_source_t orb_sub_event_source(orb_sub_t sub) {
+  umx_ev_source_t src = UMX_EV_SOURCE_INITIALIZER;
   if (!sub._handle) {
     return src;
   }
   auto *r = reinterpret_cast<ReceiverLocal *>(sub._handle);
-  src._handle = static_cast<uevent::EventSource *>(r);
+  src._handle = static_cast<umx::ev::EventSource *>(r);
   return src;
 }
 

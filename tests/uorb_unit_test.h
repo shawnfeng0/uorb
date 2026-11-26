@@ -35,7 +35,7 @@
 
 #include <gtest/gtest.h>
 #include <unistd.h>
-#include <uevent/uevent.h>
+#include <umx_ev/umx_ev.h>
 #include <uorb/topics/orb_test.h>
 #include <uorb/topics/orb_test_large.h>
 #include <uorb/topics/orb_test_medium.h>
@@ -137,14 +137,14 @@ void uORBTest::UnitTest::latency_test(const orb_metadata *T) {
     orb_sub_copy(test_multi_sub_medium, &pub_data_large);
     orb_sub_copy(test_multi_sub_large, &pub_data_large);
 
-    uevent_t poll = UEVENT_INITIALIZER;
-    uevent_create(&poll);
-    uevent_source_t src1 = orb_sub_event_source(test_multi_sub);
-    uevent_source_t src2 = orb_sub_event_source(test_multi_sub_medium);
-    uevent_source_t src3 = orb_sub_event_source(test_multi_sub_large);
-    uevent_add(&poll, &src1, 0);
-    uevent_add(&poll, &src2, 0);
-    uevent_add(&poll, &src3, 0);
+    umx_ev_t poll = UMX_EV_INITIALIZER;
+    umx_ev_create(&poll);
+    umx_ev_source_t src1 = orb_sub_event_source(test_multi_sub);
+    umx_ev_source_t src2 = orb_sub_event_source(test_multi_sub_medium);
+    umx_ev_source_t src3 = orb_sub_event_source(test_multi_sub_large);
+    umx_ev_add(&poll, &src1, 0);
+    umx_ev_add(&poll, &src2, 0);
+    umx_ev_add(&poll, &src3, 0);
 
     const unsigned max_runs = 1000;
     int current_value = pub_data_large.val;
@@ -156,10 +156,10 @@ void uORBTest::UnitTest::latency_test(const orb_metadata *T) {
 
     for (unsigned i = 0; i < max_runs; i++) {
       /* wait for up to 500ms for data */
-      uevent_source_t ready[3] = {UEVENT_SOURCE_INITIALIZER,
-                                   UEVENT_SOURCE_INITIALIZER,
-                                   UEVENT_SOURCE_INITIALIZER};
-      int pret = uevent_loop(&poll, ready, 3, 500);
+      umx_ev_source_t ready[3] = {UMX_EV_SOURCE_INITIALIZER,
+                                   UMX_EV_SOURCE_INITIALIZER,
+                                   UMX_EV_SOURCE_INITIALIZER};
+      int pret = umx_ev_loop(&poll, ready, 3, 500);
 
       for (int j = 0; j < pret; ++j) {
         if (ready[j]._handle == src1._handle) {
@@ -194,10 +194,10 @@ void uORBTest::UnitTest::latency_test(const orb_metadata *T) {
       }
     }
 
-    uevent_remove(&poll, &src1);
-    uevent_remove(&poll, &src2);
-    uevent_remove(&poll, &src3);
-    uevent_destroy(&poll);
+    umx_ev_remove(&poll, &src1);
+    umx_ev_remove(&poll, &src2);
+    umx_ev_remove(&poll, &src3);
+    umx_ev_destroy(&poll);
 
     orb_sub_destroy(&test_multi_sub);
     orb_sub_destroy(&test_multi_sub_medium);

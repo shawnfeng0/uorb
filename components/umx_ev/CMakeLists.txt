@@ -1,13 +1,13 @@
 cmake_minimum_required(VERSION 3.5)
-project(uevent C CXX)
+project(umx_ev C CXX)
 
-# uevent library - generic event loop, independent of uORB
-add_library(uevent STATIC
-    src/uevent.cc
-    src/uevent_source.cc
+# umx_ev library - generic event loop, independent of uORB
+add_library(umx_ev STATIC
+    src/umx_ev.cc
+    src/umx_ev_source.cc
 )
 
-target_include_directories(uevent
+target_include_directories(umx_ev
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>

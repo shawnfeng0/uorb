@@ -6,7 +6,7 @@
 #include <pthread.h>
 #include <unistd.h>
 
-#include "uevent/uevent.h"
+#include "umx_ev/umx_ev.h"
 #include "uorb/topics/example_string.h"
 
 void *thread_publisher(void *arg) {
@@ -36,15 +36,15 @@ void *thread_subscriber(void *unused) {
   orb_sub_t sub_example_string = ORB_SUB_INITIALIZER;
   orb_sub_create(&sub_example_string, ORB_ID(example_string));
 
-  uevent_t poll = UEVENT_INITIALIZER;
-  uevent_create(&poll);
-  uevent_source_t src = orb_sub_event_source(sub_example_string);
-  uevent_add(&poll, &src, 0);
+  umx_ev_t poll = UMX_EV_INITIALIZER;
+  umx_ev_create(&poll);
+  umx_ev_source_t src = orb_sub_event_source(sub_example_string);
+  umx_ev_add(&poll, &src, 0);
   int timeout = 2000;
 
   while (true) {
-    uevent_source_t ready[1] = {UEVENT_SOURCE_INITIALIZER};
-    if (0 < uevent_loop(&poll, ready, 1, timeout)) {
+    umx_ev_source_t ready[1] = {UMX_EV_SOURCE_INITIALIZER};
+    if (0 < umx_ev_loop(&poll, ready, 1, timeout)) {
       struct example_string_s example_string;
       orb_sub_copy(sub_example_string, &example_string);
       printf("Receive msg: \"%s\"\n", example_string.str);
@@ -54,8 +54,8 @@ void *thread_subscriber(void *unused) {
     }
   }
 
-  uevent_remove(&poll, &src);
-  uevent_destroy(&poll);
+  umx_ev_remove(&poll, &src);
+  umx_ev_destroy(&poll);
   orb_sub_destroy(&sub_example_string);
 
   printf("subscription over\n");

@@ -10,7 +10,8 @@
 
 #include <pthread.h>
 
-namespace uevent {
+namespace umx {
+namespace ev {
 namespace base {
 
 /// The standard Mutex type.
@@ -107,5 +108,6 @@ class UniqueLock {
 };
 
 }  // namespace base
-}  // namespace uevent
+}  // namespace ev
+}  // namespace umx
 

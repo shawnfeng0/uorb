@@ -9,8 +9,8 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/msg)
 
 set(TEST_SOURCE
         uorb_unit_test.cc
-        ${CMAKE_CURRENT_SOURCE_DIR}/../components/uevent/tests/condition_variable_test.cc
-        ${CMAKE_CURRENT_SOURCE_DIR}/../components/uevent/tests/uevent_test.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/../components/umx_ev/tests/condition_variable_test.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/../components/umx_ev/tests/umx_ev_test.cc
         uorb_event_source_test.cc
         event_loop_test.cc
         event_poll_internal_test.cc
@@ -19,7 +19,7 @@ add_executable(${PROJECT_NAME} ${TEST_SOURCE})
 target_link_libraries(${PROJECT_NAME} PRIVATE GTest::gtest_main uorb uorb_unittests_msgs)
 target_include_directories(${PROJECT_NAME} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../src
-        ${CMAKE_CURRENT_SOURCE_DIR}/../components/uevent/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../components/umx_ev/src
         )
 
 add_test(NAME ${PROJECT_NAME} COMMAND ${PROJECT_NAME})
@@ -29,5 +29,5 @@ add_executable(uorb_bench device_master_bench.cc)
 target_link_libraries(uorb_bench PRIVATE uorb uorb_unittests_msgs)
 target_include_directories(uorb_bench PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../src
-        ${CMAKE_CURRENT_SOURCE_DIR}/../components/uevent/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../components/umx_ev/src
         )

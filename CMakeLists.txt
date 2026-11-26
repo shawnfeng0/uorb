@@ -21,12 +21,12 @@ message(STATUS "uORB version: ${UORB_GIT_TAG}")
 add_compile_options(-Wextra -Wall)
 
 # =============================================================================
-# Library 1: uevent (generic event/wait primitive, independent of uORB)
+# Library 1: umx_ev (generic event/wait primitive, independent of uORB)
 # =============================================================================
-add_subdirectory(components/uevent)
+add_subdirectory(components/umx_ev)
 
 # =============================================================================
-# Library 2: uorb (pub/sub + EventLoop/AsyncDispatcher built on uevent)
+# Library 2: uorb (pub/sub + EventLoop/AsyncDispatcher built on umx_ev)
 # =============================================================================
 add_library(uorb STATIC
         src/async_dispatcher.cc
@@ -37,14 +37,14 @@ add_library(uorb STATIC
 target_include_directories(uorb PUBLIC include)
 target_include_directories(uorb PRIVATE src)
 target_compile_definitions(uorb PRIVATE UORB_GIT_TAG="${UORB_GIT_TAG}")
-target_link_libraries(uorb PUBLIC uevent PRIVATE pthread)
+target_link_libraries(uorb PUBLIC umx_ev PRIVATE pthread)
 
 # =============================================================================
 # Install (disabled for embedded builds)
 # =============================================================================
-# install(TARGETS uevent uorb
+# install(TARGETS umx_ev uorb
 #         ARCHIVE DESTINATION lib)
-# install(DIRECTORY components/uevent/include/uevent DESTINATION include)
+# install(DIRECTORY components/umx_ev/include/umx_ev DESTINATION include)
 # install(DIRECTORY include/uorb DESTINATION include)
 
 # =============================================================================
@@ -62,6 +62,6 @@ if (UORB_BUILD_TESTS)
     include(cmake/googletest.cmake)
     enable_testing()
 
-    # Unified test executable (uorb core, uevent, and uorb_uevent bridge tests)
+    # Unified test executable (uorb core and umx_ev tests)
     add_subdirectory(tests)
 endif ()

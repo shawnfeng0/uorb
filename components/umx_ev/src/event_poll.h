@@ -3,15 +3,16 @@
 //
 #pragma once
 
-#include <uevent/uevent_source.h>
+#include <umx_ev/umx_ev_source.h>
 
 #include <atomic>
 #include <cstddef>
 
-#include "uevent_base/mutex.h"
-#include "uevent_base/condition_variable.h"
+#include "umx_ev_base/mutex.h"
+#include "umx_ev_base/condition_variable.h"
 
-namespace uevent {
+namespace umx {
+namespace ev {
 
 class EventPoll {
  public:
@@ -48,21 +49,21 @@ class EventPoll {
   EventPoll(const EventPoll &) = delete;
   EventPoll &operator=(const EventPoll &) = delete;
 
-  uevent_err Add(EventSource &source, int timeout_ms = 0) {
+  umx_ev_err Add(EventSource &source, int timeout_ms = 0) {
     return Add(source, timeout_ms, source.user_data());
   }
 
-  uevent_err Add(EventSource &source, int timeout_ms, uevent_data_t data) {
+  umx_ev_err Add(EventSource &source, int timeout_ms, umx_ev_data_t data) {
     if (source.HasWakeup(this)) {
       base::LockGuard<base::Mutex> lk(mu_);
       source.set_user_data(data);
-      return UEVENT_OK;
+      return UMX_EV_OK;
     }
     if (source.HasWakeup()) {
-      return UEVENT_ERR_BUSY;
+      return UMX_EV_ERR_BUSY;
     }
-    const uevent_err wakeup_err = source.SetWakeup(this);
-    if (wakeup_err != UEVENT_OK) return wakeup_err;
+    const umx_ev_err wakeup_err = source.SetWakeup(this);
+    if (wakeup_err != UMX_EV_OK) return wakeup_err;
 
     bool needs_notify = false;
     {
@@ -94,12 +95,12 @@ class EventPoll {
     if (needs_notify) {
       cv_.notify_one();
     }
-    return UEVENT_OK;
+    return UMX_EV_OK;
   }
 
-  uevent_err Remove(EventSource &source) {
+  umx_ev_err Remove(EventSource &source) {
     if (!source.HasWakeup(this)) {
-      return source.HasWakeup() ? UEVENT_ERR_BUSY : UEVENT_ERR_INVALID;
+      return source.HasWakeup() ? UMX_EV_ERR_BUSY : UMX_EV_ERR_INVALID;
     }
     {
       base::LockGuard<base::Mutex> lk(mu_);
@@ -113,12 +114,12 @@ class EventPoll {
       RemoveReadyLocked(&source);
     }
     source.OnRemoved();
-    return UEVENT_OK;
+    return UMX_EV_OK;
   }
 
   int Wait(EventSource *ready[], int max_ready, const int timeout_ms) {
     if (!ready || max_ready <= 0) {
-      return UEVENT_ERR_INVALID;
+      return UMX_EV_ERR_INVALID;
     }
     return WaitImpl(max_ready, timeout_ms, [ready](int idx, EventSource *s) {
       ready[idx] = s;
@@ -128,9 +129,9 @@ class EventPoll {
   // Copies both the source handle and user_data while mu_ is held, preventing
   // use-after-free if another thread removes and destroys the EventSource
   // immediately after Wait() releases mu_.
-  int WaitSources(uevent_source_t *ready, int max_ready, const int timeout_ms) {
+  int WaitSources(umx_ev_source_t *ready, int max_ready, const int timeout_ms) {
     if (!ready || max_ready <= 0) {
-      return UEVENT_ERR_INVALID;
+      return UMX_EV_ERR_INVALID;
     }
     return WaitImpl(max_ready, timeout_ms, [ready](int idx, EventSource *s) {
       ready[idx]._handle = s;
@@ -176,7 +177,7 @@ class EventPoll {
     base::UniqueLock<base::Mutex> lk(mu_);
     if (stop_) {
       stop_ = false;
-      return UEVENT_ERR_CANCELED;
+      return UMX_EV_ERR_CANCELED;
     }
 
     bool has_loop_deadline = false;
@@ -424,5 +425,6 @@ class EventPoll {
   std::atomic<bool> stop_{false};
 };
 
-}  // namespace uevent
+}  // namespace ev
+}  // namespace umx
 

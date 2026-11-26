@@ -5,7 +5,7 @@
 #include "uorb_tcp_listener.h"
 
 #include <uorb/uorb.h>
-#include <uevent/uevent.h>
+#include <umx_ev/umx_ev.h>
 
 #include <csignal>
 #include <thread>
@@ -65,18 +65,18 @@ static void CmdListener(uorb::listener::Fd &fd,
   }
   std::vector<uint8_t> data(meta->o_size);
 
-  uevent_t poll = UEVENT_INITIALIZER;
-  uevent_create(&poll);
-  uevent_source_t source = orb_sub_event_source(sub);
-  uevent_add(&poll, &source, 0);
+  umx_ev_t poll = UMX_EV_INITIALIZER;
+  umx_ev_create(&poll);
+  umx_ev_source_t source = orb_sub_event_source(sub);
+  umx_ev_add(&poll, &source, 0);
 
   uorb::listener::DataPrinter data_printer(*meta);
   orb_abstime_us last_write_timestamp{};
   const int timeout_ms = 1000;
   uint32_t current_timeout_ms = 0;
   do {
-    uevent_source_t ready[1] = {UEVENT_SOURCE_INITIALIZER};
-    if (uevent_loop(&poll, ready, 1, timeout_ms) > 0) {
+    umx_ev_source_t ready[1] = {UMX_EV_SOURCE_INITIALIZER};
+    if (umx_ev_loop(&poll, ready, 1, timeout_ms) > 0) {
       if (orb_sub_check_update(sub) &&
           orb_sub_copy(sub, data.data()) == ORB_OK) {
         if (orb_elapsed_time_us(last_write_timestamp) > 100 * 1000) {
@@ -103,8 +103,8 @@ static void CmdListener(uorb::listener::Fd &fd,
     }
   } while (true);
 
-  uevent_remove(&poll, &source);
-  uevent_destroy(&poll);
+  umx_ev_remove(&poll, &source);
+  umx_ev_destroy(&poll);
   orb_sub_destroy(&sub);
 }
 

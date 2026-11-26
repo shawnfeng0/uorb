@@ -10,7 +10,7 @@
 
 #ifdef __cplusplus
 
-#include <uevent/uevent.h>
+#include <umx_ev/umx_ev.h>
 #include <uorb/uorb.h>
 
 #include <atomic>
@@ -43,7 +43,7 @@ class EventLoop {
   using ConsumePolicy = uorb::ConsumePolicy;
   static constexpr Token kInvalidToken = 0;
 
-  EventLoop() { uevent_create(&base_); }
+  EventLoop() { umx_ev_create(&base_); }
   ~EventLoop() {
     EntryBase *cur = entries_head_;
     entries_head_ = nullptr;
@@ -53,7 +53,7 @@ class EventLoop {
       cur = next;
     }
     if (base_._handle) {
-      uevent_destroy(&base_);
+      umx_ev_destroy(&base_);
     }
   }
 
@@ -70,7 +70,7 @@ class EventLoop {
     orb_sub_t sub = ORB_SUB_INITIALIZER;
     if (orb_sub_create_multi(&sub, &meta, instance) != ORB_OK) return kInvalidToken;
 
-    uevent_source_t source = orb_sub_event_source(sub);
+    umx_ev_source_t source = orb_sub_event_source(sub);
     if (!source._handle) {
       orb_sub_destroy(&sub);
       return kInvalidToken;
@@ -104,15 +104,15 @@ class EventLoop {
   Token AddTimer(uint32_t period_ms, Callback &&cb, bool periodic = true) {
     if (!base_._handle || period_ms == 0) return kInvalidToken;
 
-    uevent_source_t source = UEVENT_SOURCE_INITIALIZER;
-    if (uevent_timer_source_create(&source, period_ms, periodic) != 0) {
+    umx_ev_source_t source = UMX_EV_SOURCE_INITIALIZER;
+    if (umx_ev_timer_source_create(&source, period_ms, periodic) != 0) {
       return kInvalidToken;
     }
 
     using Callable = typename std::decay<Callback>::type;
     auto *entry = new (std::nothrow) TimerEntry<Callable>(source, std::forward<Callback>(cb));
     if (!entry) {
-      uevent_source_destroy(&source);
+      umx_ev_source_destroy(&source);
       return kInvalidToken;
     }
 
@@ -142,8 +142,8 @@ class EventLoop {
   int RunOnce(int timeout_ms = -1) {
     if (!base_._handle || quit_requested_.load()) return -1;
 
-    uevent_source_t ready[32];
-    int n = uevent_loop(&base_, ready, 32, timeout_ms);
+    umx_ev_source_t ready[32];
+    int n = umx_ev_loop(&base_, ready, 32, timeout_ms);
     if (n <= 0) return n;
 
     for (int i = 0; i < n; ++i) {
@@ -183,20 +183,20 @@ class EventLoop {
 
   void Quit() {
     quit_requested_.store(true);
-    if (base_._handle) uevent_loopbreak(&base_);
+    if (base_._handle) umx_ev_loopbreak(&base_);
   }
 
  private:
   static constexpr uint32_t kMaxDrainIterations = 64u;
 
   struct EntryBase {
-    EntryBase(orb_sub_t s, uevent_source_t src, ConsumePolicy p)
+    EntryBase(orb_sub_t s, umx_ev_source_t src, ConsumePolicy p)
         : sub(s), source(src), policy(p) {}
     virtual ~EntryBase() = default;
     virtual void Dispatch(const std::atomic<bool> &quit_requested) = 0;
 
     orb_sub_t sub;
-    uevent_source_t source;
+    umx_ev_source_t source;
     Token token{kInvalidToken};
     EntryBase *next{nullptr};
     ConsumePolicy policy{ConsumePolicy::kSingle};
@@ -207,7 +207,7 @@ class EventLoop {
   template <typename MsgType, typename Callable>
   struct TypedEntry final : EntryBase {
     template <typename G>
-    TypedEntry(orb_sub_t s, uevent_source_t src, ConsumePolicy p, G &&g)
+    TypedEntry(orb_sub_t s, umx_ev_source_t src, ConsumePolicy p, G &&g)
         : EntryBase(s, src, p), cb(std::forward<G>(g)) {}
 
     void Dispatch(const std::atomic<bool> &quit_requested) override {
@@ -258,7 +258,7 @@ class EventLoop {
   template <typename Callable>
   struct TimerEntry final : EntryBase {
     template <typename G>
-    TimerEntry(uevent_source_t src, G &&g)
+    TimerEntry(umx_ev_source_t src, G &&g)
         : EntryBase(ORB_SUB_INITIALIZER, src, ConsumePolicy::kSingle),
           cb(std::forward<G>(g)) {}
 
@@ -274,11 +274,11 @@ class EventLoop {
     }
     entry->token = tok;
     entry->source.data.u64 = tok;
-    if (uevent_add(&base_, &entry->source, 0) != 0) {
+    if (umx_ev_add(&base_, &entry->source, 0) != 0) {
       if (entry->sub._handle) {
         orb_sub_destroy(&entry->sub);
       } else {
-        uevent_source_destroy(&entry->source);
+        umx_ev_source_destroy(&entry->source);
       }
       delete entry;
       return kInvalidToken;
@@ -311,17 +311,17 @@ class EventLoop {
 
   void DestroyEntry(EntryBase *entry) {
     if (base_._handle) {
-      uevent_remove(&base_, &entry->source);
+      umx_ev_remove(&base_, &entry->source);
     }
     if (entry->sub._handle) {
       orb_sub_destroy(&entry->sub);
     } else {
-      uevent_source_destroy(&entry->source);
+      umx_ev_source_destroy(&entry->source);
     }
     delete entry;
   }
 
-  uevent_t base_ = UEVENT_INITIALIZER;
+  umx_ev_t base_ = UMX_EV_INITIALIZER;
   EntryBase *entries_head_{nullptr};
   Token next_token_{0};
   std::atomic<bool> quit_requested_{false};

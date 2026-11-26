@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <thread>
 
-#include "uevent/uevent.h"
+#include "umx_ev/umx_ev.h"
 #include "uorb/publication.h"
 #include "uorb/subscription_interval.h"
 #include "uorb/topics/sensor_accel.h"
@@ -37,16 +37,16 @@ int main() {
   printf("uORB version: %s\n", orb_version() );
 
   uorb::SubscriptionInterval<uorb::msg::sensor_accel> subscription(500 * 1000);
-  uevent_t poll = UEVENT_INITIALIZER;
-  uevent_create(&poll);
-  uevent_source_t src = subscription.event_source();
-  uevent_add(&poll, &src, 0);
+  umx_ev_t poll = UMX_EV_INITIALIZER;
+  umx_ev_create(&poll);
+  umx_ev_source_t src = subscription.event_source();
+  umx_ev_add(&poll, &src, 0);
 
   std::thread publisher(publish_accel_samples);
 
   for (;;) {
-    uevent_source_t ready[1] = {UEVENT_SOURCE_INITIALIZER};
-    const int poll_result = uevent_loop(&poll, ready, 1, 1000);
+    umx_ev_source_t ready[1] = {UMX_EV_SOURCE_INITIALIZER};
+    const int poll_result = umx_ev_loop(&poll, ready, 1, 1000);
     if (poll_result <= 0) {
       break;
     }
@@ -60,7 +60,7 @@ int main() {
   }
 
   publisher.join();
-  uevent_remove(&poll, &src);
-  uevent_destroy(&poll);
+  umx_ev_remove(&poll, &src);
+  umx_ev_destroy(&poll);
   return 0;
 }

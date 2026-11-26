@@ -8,7 +8,7 @@
 #include <sstream>
 #include <thread>
 
-#include "uevent/uevent.h"
+#include "umx_ev/umx_ev.h"
 #include "uorb/publication.h"
 #include "uorb/publication_multi.h"
 #include "uorb/subscription.h"
@@ -67,14 +67,14 @@ template <const orb_metadata &T>
 
   int timeout_ms = 2000;
 
-  uevent_t poll = UEVENT_INITIALIZER;
-  uevent_create(&poll);
-  uevent_source_t src = subscription_data.event_source();
-  uevent_add(&poll, &src, 0);
+  umx_ev_t poll = UMX_EV_INITIALIZER;
+  umx_ev_create(&poll);
+  umx_ev_source_t src = subscription_data.event_source();
+  umx_ev_add(&poll, &src, 0);
 
   while (true) {
-    uevent_source_t ready[1] = {UEVENT_SOURCE_INITIALIZER};
-    if (0 < uevent_loop(&poll, ready, 1, timeout_ms)) {
+    umx_ev_source_t ready[1] = {UMX_EV_SOURCE_INITIALIZER};
+    if (0 < umx_ev_loop(&poll, ready, 1, timeout_ms)) {
       if (subscription_data.Update()) {
         //        auto data = sub_example_string.data();
         //        printf("timestamp: %" PRIu64 "[us]", data.timestamp "\n");

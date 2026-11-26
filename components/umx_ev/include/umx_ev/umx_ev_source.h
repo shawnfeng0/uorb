@@ -1,12 +1,13 @@
 #pragma once
 
-#include <uevent/uevent.h>
+#include <umx_ev/umx_ev.h>
 
 #include <atomic>
 #include <pthread.h>
 #include <time.h>
 
-namespace uevent {
+namespace umx {
+namespace ev {
 
 class EventPoll;
 
@@ -14,7 +15,7 @@ class EventPoll;
  * EventSource: internal abstract base for anything that can be polled by
  * EventPoll.
  *
- * Users do not subclass this directly — use uevent_source_create() (C API)
+ * Users do not subclass this directly — use umx_ev_source_create() (C API)
  * to create custom event sources. This class is an internal implementation
  * detail shared by CEventSource (C callback wrapper) and EventPoll.
  */
@@ -32,16 +33,16 @@ class EventSource {
   EventSource &operator=(const EventSource &) = delete;
   EventSource &operator=(EventSource &&) = delete;
 
-  virtual uevent_err SetWakeup(EventPoll *poll) {
+  virtual umx_ev_err SetWakeup(EventPoll *poll) {
     if (!poll) {
-      return UEVENT_ERR_INVALID;
+      return UMX_EV_ERR_INVALID;
     }
     auto *expected = static_cast<EventPoll *>(nullptr);
     if (!wakeup_.compare_exchange_strong(expected, poll, std::memory_order_acq_rel)) {
-      if (expected == poll) return UEVENT_OK;
-      return UEVENT_ERR_BUSY;
+      if (expected == poll) return UMX_EV_OK;
+      return UMX_EV_ERR_BUSY;
     }
-    return UEVENT_OK;
+    return UMX_EV_OK;
   }
 
   virtual bool RemoveWakeup() {
@@ -76,13 +77,13 @@ class EventSource {
     in_ready_queue_.store(v, std::memory_order_release);
   }
 
-  uevent_data_t user_data() const { return user_data_; }
-  void set_user_data(uevent_data_t data) { user_data_ = data; }
+  umx_ev_data_t user_data() const { return user_data_; }
+  void set_user_data(umx_ev_data_t data) { user_data_ = data; }
 
   virtual bool is_ready() const = 0;
 
   // Optional manual-trigger hooks (implemented by ManualEventSource).
-  // Avoids RTTI so uevent stays compatible with -fno-rtti builds.
+  // Avoids RTTI so umx_ev stays compatible with -fno-rtti builds.
   virtual bool Trigger() { return false; }
   virtual bool Reset() { return false; }
 
@@ -90,11 +91,11 @@ class EventSource {
   virtual uint32_t timer_period_ms() const { return 0; }
   virtual bool timer_periodic() const { return false; }
 
-  // Returns true if uevent_source_destroy() should delete this instance.
+  // Returns true if umx_ev_source_destroy() should delete this instance.
   // Borrowed EventSource views owned by another object (e.g. a uORB subscriber)
-  // override this to return false so uevent_source_destroy() only clears the
+  // override this to return false so umx_ev_source_destroy() only clears the
   // handle without double-freeing the owner.
-  virtual bool is_owned_by_uevent() const { return true; }
+  virtual bool is_owned_by_umx_ev() const { return true; }
 
   // Wake the EventPoll blocked in Wait(). Call this from the event-producing
   // path (e.g., publisher thread). Thread-safe.
@@ -110,7 +111,7 @@ class EventSource {
   ;  // serializes notify_waiters() vs ClearWakeup()
   std::atomic<EventPoll *> wakeup_{nullptr};
   std::atomic<bool> in_ready_queue_{false};
-  uevent_data_t user_data_{nullptr};
+  umx_ev_data_t user_data_{nullptr};
 
   // Intrusive doubly-linked list links owned by EventPoll (guarded by EventPoll::mu_).
   EventSource *poll_prev_{nullptr};
@@ -127,4 +128,5 @@ class EventSource {
   bool timeout_fired_{false};
 };
 
-}  // namespace uevent
+}  // namespace ev
+}  // namespace umx

@@ -5,7 +5,7 @@
  ****************************************************************************/
 
 #include <gtest/gtest.h>
-#include <uevent/uevent.h>
+#include <umx_ev/umx_ev.h>
 #include <uorb/publication.h>
 #include <uorb/async_dispatcher.h>
 #include <uorb/event_loop.h>
@@ -238,27 +238,27 @@ TEST(EventLoopTest, CallbackCanQuitLoop) {
 TEST(EventLoopTest, SubscriptionCannotBindToMultipleEventPolls) {
   uorb::SubscriptionData<uorb::msg::orb_test> sub;
 
-  uevent_t base_a = UEVENT_INITIALIZER;
-  ASSERT_EQ(uevent_create(&base_a), 0);
+  umx_ev_t base_a = UMX_EV_INITIALIZER;
+  ASSERT_EQ(umx_ev_create(&base_a), 0);
   ASSERT_NE(base_a._handle, nullptr);
 
-  uevent_t base_b = UEVENT_INITIALIZER;
-  ASSERT_EQ(uevent_create(&base_b), 0);
+  umx_ev_t base_b = UMX_EV_INITIALIZER;
+  ASSERT_EQ(umx_ev_create(&base_b), 0);
   ASSERT_NE(base_b._handle, nullptr);
 
-  uevent_source_t source = sub.event_source();
+  umx_ev_source_t source = sub.event_source();
   ASSERT_NE(source._handle, nullptr);
 
-  ASSERT_EQ(uevent_add(&base_a, &source, 0), 0);
+  ASSERT_EQ(umx_ev_add(&base_a, &source, 0), 0);
 
-  EXPECT_EQ(uevent_add(&base_b, &source, 0), UEVENT_ERR_BUSY);
+  EXPECT_EQ(umx_ev_add(&base_b, &source, 0), UMX_EV_ERR_BUSY);
 
-  EXPECT_EQ(uevent_remove(&base_a, &source), 0);
-  EXPECT_EQ(uevent_add(&base_b, &source, 0), 0);
-  EXPECT_EQ(uevent_remove(&base_b, &source), 0);
+  EXPECT_EQ(umx_ev_remove(&base_a, &source), 0);
+  EXPECT_EQ(umx_ev_add(&base_b, &source, 0), 0);
+  EXPECT_EQ(umx_ev_remove(&base_b, &source), 0);
 
-  uevent_destroy(&base_a);
-  uevent_destroy(&base_b);
+  umx_ev_destroy(&base_a);
+  umx_ev_destroy(&base_b);
 }
 
 // RunOnce uses a fixed-size ready[32] array. When more than 32 subscriptions

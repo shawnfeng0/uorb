@@ -10,7 +10,7 @@
 #include <stdint.h>
 #include <time.h>
 
-#include <uevent/uevent.h>
+#include <umx_ev/umx_ev.h>
 
 #ifdef __cplusplus
 #include <atomic>
@@ -350,7 +350,7 @@ orb_err orb_sub_create(orb_sub_t *sub, const struct orb_metadata *meta);
  * Subscribe to a multi-instance of a topic.
  *
  * The returned value is a subscriber handle that can be passed to
- * orb_sub_event_source() to wait for updates via uevent, as well as
+ * orb_sub_event_source() to wait for updates via umx_ev, as well as
  * orb_sub_copy() and orb_sub_check_update().
  *
  * If there were any publications of the topic prior to the subscription,
@@ -437,21 +437,21 @@ orb_err orb_sub_copy_once(const struct orb_metadata *meta, void *buffer);
 bool orb_sub_check_update(orb_sub_t sub);
 
 /**
- * Obtain a borrowed uevent_source_t view for a uORB subscriber handle.
+ * Obtain a borrowed umx_ev_source_t view for a uORB subscriber handle.
  *
  * The returned event source is owned by the subscriber handle (zero extra
- * allocation) and can be added directly to a uevent loop via uevent_add().
+ * allocation) and can be added directly to a umx_ev loop via umx_ev_add().
  * When new data is published to the subscriber's topic, the event source is
- * woken and reported as ready in uevent_loop().
+ * woken and reported as ready in umx_ev_loop().
  *
- * Lifetime: remove the source from its uevent base via uevent_remove() before
- * calling orb_sub_destroy(). Calling uevent_source_destroy() on a
+ * Lifetime: remove the source from its umx_ev base via umx_ev_remove() before
+ * calling orb_sub_destroy(). Calling umx_ev_source_destroy() on a
  * borrowed subscriber source is unnecessary (and safely ignored).
  *
  * @param sub subscription handle (passed by value)
- * @return initialized uevent_source_t, or UEVENT_SOURCE_INITIALIZER if sub is invalid
+ * @return initialized umx_ev_source_t, or UMX_EV_SOURCE_INITIALIZER if sub is invalid
  */
-uevent_source_t orb_sub_event_source(orb_sub_t sub);
+umx_ev_source_t orb_sub_event_source(orb_sub_t sub);
 
 /**
  * Check if a topic has already been created and published (advertised)

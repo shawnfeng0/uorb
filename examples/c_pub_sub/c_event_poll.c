@@ -1,10 +1,10 @@
 #include <stdio.h>
-// Demonstrates the C uevent_* API with two subscriptions.
+// Demonstrates the C umx_ev_* API with two subscriptions.
 
 #include <pthread.h>
 #include <unistd.h>
 
-#include "uevent/uevent.h"
+#include "umx_ev/umx_ev.h"
 #include "uorb/topics/example_string.h"
 #include "uorb/topics/sensor_accel.h"
 
@@ -54,14 +54,14 @@ int main(void) {
   orb_sub_t accel_sub = ORB_SUB_INITIALIZER;
   orb_sub_create(&string_sub, ORB_ID(example_string));
   orb_sub_create(&accel_sub, ORB_ID(sensor_accel));
-  uevent_t base = UEVENT_INITIALIZER;
-  uevent_create(&base);
+  umx_ev_t base = UMX_EV_INITIALIZER;
+  umx_ev_create(&base);
 
   if (!string_sub._handle || !accel_sub._handle || !base._handle) {
     printf("Failed to create subscriptions or event base\n");
     orb_sub_destroy(&string_sub);
     orb_sub_destroy(&accel_sub);
-    uevent_destroy(&base);
+    umx_ev_destroy(&base);
     return 1;
   }
 
@@ -70,13 +70,13 @@ int main(void) {
     SRC_SENSOR_ACCEL = 2,
   };
 
-  uevent_source_t string_src = orb_sub_event_source(string_sub);
-  uevent_source_t accel_src = orb_sub_event_source(accel_sub);
+  umx_ev_source_t string_src = orb_sub_event_source(string_sub);
+  umx_ev_source_t accel_src = orb_sub_event_source(accel_sub);
   string_src.data.u32 = SRC_EXAMPLE_STRING;
   accel_src.data.u32 = SRC_SENSOR_ACCEL;
-  if (uevent_add(&base, &string_src, 0) != 0 || uevent_add(&base, &accel_src, 0) != 0) {
+  if (umx_ev_add(&base, &string_src, 0) != 0 || umx_ev_add(&base, &accel_src, 0) != 0) {
     printf("Failed to add event sources\n");
-    uevent_destroy(&base);
+    umx_ev_destroy(&base);
     orb_sub_destroy(&string_sub);
     orb_sub_destroy(&accel_sub);
     return 1;
@@ -88,8 +88,8 @@ int main(void) {
   pthread_create(&accel_publisher, NULL, publish_sensor_accel, NULL);
 
   for (;;) {
-    uevent_source_t ready[2] = {UEVENT_SOURCE_INITIALIZER};
-    const int ready_count = uevent_loop(&base, ready, 2, 1000);
+    umx_ev_source_t ready[2] = {UMX_EV_SOURCE_INITIALIZER};
+    const int ready_count = umx_ev_loop(&base, ready, 2, 1000);
     if (ready_count <= 0) {
       break;
     }
@@ -120,9 +120,9 @@ int main(void) {
   pthread_join(string_publisher, NULL);
   pthread_join(accel_publisher, NULL);
 
-  uevent_remove(&base, &string_src);
-  uevent_remove(&base, &accel_src);
-  uevent_destroy(&base);
+  umx_ev_remove(&base, &string_src);
+  umx_ev_remove(&base, &accel_src);
+  umx_ev_destroy(&base);
   orb_sub_destroy(&string_sub);
   orb_sub_destroy(&accel_sub);
   return 0;

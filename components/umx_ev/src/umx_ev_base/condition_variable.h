@@ -7,9 +7,10 @@
 #include <stdint.h>
 #include <time.h>
 
-#include "uevent_base/mutex.h"
+#include "umx_ev_base/mutex.h"
 
-namespace uevent {
+namespace umx {
+namespace ev {
 namespace base {
 
 class ConditionVariableTest;
@@ -135,4 +136,5 @@ class ConditionVariable {
 };
 
 }  // namespace base
-}  // namespace uevent
+}  // namespace ev
+}  // namespace umx

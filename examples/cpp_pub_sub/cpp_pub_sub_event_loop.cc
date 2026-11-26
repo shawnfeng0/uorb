@@ -13,7 +13,7 @@
 #include <cstdio>
 #include <thread>
 
-#include "uevent/uevent.h"
+#include "umx_ev/umx_ev.h"
 #include "uorb/publication.h"
 #include "uorb/topics/example_string.h"
 #include "uorb/topics/sensor_accel.h"

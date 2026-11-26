@@ -37,8 +37,8 @@ class SubscriptionBase {
     return Subscribe() ? handle_ : orb_sub_t{nullptr};
   }
 
-  /// Return a borrowed uevent_source_t view for waiting on this subscription via uevent.
-  uevent_source_t event_source() {
+  /// Return a borrowed umx_ev_source_t view for waiting on this subscription via umx_ev.
+  umx_ev_source_t event_source() {
     return orb_sub_event_source(handle());
   }
 

@@ -16,7 +16,7 @@ constexpr AsyncDispatcher::Token AsyncDispatcher::kInvalidToken;
 AsyncDispatcher::AsyncDispatcher() {
   pthread_mutex_init(&mu_, nullptr);
   pthread_cond_init(&done_cv_, nullptr);
-  uevent_create(&base_);
+  umx_ev_create(&base_);
 }
 
 AsyncDispatcher::~AsyncDispatcher() {
@@ -34,7 +34,7 @@ AsyncDispatcher::~AsyncDispatcher() {
   }
 
   if (base_._handle) {
-    uevent_destroy(&base_);
+    umx_ev_destroy(&base_);
   }
 
 #ifdef __APPLE__
@@ -139,7 +139,7 @@ void AsyncDispatcher::Stop() {
     if (state_ == WorkerState::kRunning && pthread_equal(pthread_self(), worker_tid_)) {
       stop_requested_.store(true, std::memory_order_release);
       pthread_mutex_unlock(&mu_);
-      if (base_._handle) uevent_loopbreak(&base_);
+      if (base_._handle) umx_ev_loopbreak(&base_);
       return;
     }
     tid = worker_tid_;
@@ -151,7 +151,7 @@ void AsyncDispatcher::Stop() {
   pthread_mutex_unlock(&mu_);
 
   if (should_join) {
-    if (base_._handle) uevent_loopbreak(&base_);
+    if (base_._handle) umx_ev_loopbreak(&base_);
     pthread_join(tid, nullptr);
 
     pthread_mutex_lock(&mu_);
@@ -204,14 +204,14 @@ AsyncDispatcher::Token AsyncDispatcher::RegisterEntry(EntryBase *entry) {
   entry->token = token;
   entry->source.data.u64 = token;
   LinkEntryLocked(entry);
-  const int add_rc = uevent_add(&base_, &entry->source, 0);
+  const int add_rc = umx_ev_add(&base_, &entry->source, 0);
   if (add_rc != 0) {
     UnlinkEntryLocked(token);
     pthread_mutex_unlock(&mu_);
     if (entry->sub._handle) {
       orb_sub_destroy(&entry->sub);
     } else {
-      uevent_source_destroy(&entry->source);
+      umx_ev_source_destroy(&entry->source);
     }
     delete entry;
     return kInvalidToken;
@@ -240,9 +240,9 @@ void AsyncDispatcher::WorkerLoop() {
 #endif
   }
 
-  uevent_source_t ready[32];
+  umx_ev_source_t ready[32];
   for (;;) {
-    int n = uevent_loop(&base_, ready, 32, -1);
+    int n = umx_ev_loop(&base_, ready, 32, -1);
     if (n < 0) {
       if (stop_requested_.load(std::memory_order_acquire)) {
         break;
@@ -327,12 +327,12 @@ AsyncDispatcher::EntryBase *AsyncDispatcher::UnlinkEntryLocked(Token token) {
 
 void AsyncDispatcher::DestroyEntry(EntryBase *entry) {
   if (base_._handle) {
-    uevent_remove(&base_, &entry->source);
+    umx_ev_remove(&base_, &entry->source);
   }
   if (entry->sub._handle) {
     orb_sub_destroy(&entry->sub);
   } else {
-    uevent_source_destroy(&entry->source);
+    umx_ev_source_destroy(&entry->source);
   }
   delete entry;
 }

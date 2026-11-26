@@ -1,11 +1,11 @@
 /****************************************************************************
  *
- * uORB + uevent EventSource integration tests.
+ * uORB + umx_ev EventSource integration tests.
  *
  ****************************************************************************/
 
 #include <gtest/gtest.h>
-#include <uevent/uevent.h>
+#include <umx_ev/umx_ev.h>
 #include <uorb/topics/orb_test.h>
 #include <uorb/topics/orb_test_medium.h>
 #include <uorb/uorb.h>
@@ -20,16 +20,16 @@ TEST(UorbEventSourceTest, EventSourceFromSubscriber) {
   EXPECT_EQ(orb_sub_create(&sub, ORB_ID(orb_test)), ORB_OK);
   ASSERT_NE(sub._handle, nullptr);
 
-  uevent_source_t src = orb_sub_event_source(sub);
+  umx_ev_source_t src = orb_sub_event_source(sub);
   ASSERT_NE(src._handle, nullptr);
 
-  // Calling uevent_source_destroy() on a borrowed subscriber source must be a
+  // Calling umx_ev_source_destroy() on a borrowed subscriber source must be a
   // safe no-op (resets handle without deleting ReceiverLocal).
-  uevent_source_destroy(&src);
+  umx_ev_source_destroy(&src);
   EXPECT_EQ(src._handle, nullptr);
 
   // Subscriber must remain valid and usable afterwards.
-  uevent_source_t src2 = orb_sub_event_source(sub);
+  umx_ev_source_t src2 = orb_sub_event_source(sub);
   EXPECT_NE(src2._handle, nullptr);
 
   orb_sub_destroy(&sub);
@@ -37,33 +37,33 @@ TEST(UorbEventSourceTest, EventSourceFromSubscriber) {
 
 TEST(UorbEventSourceTest, EventSourceFromNullSubscriberReturnsEmpty) {
   orb_sub_t empty_sub = ORB_SUB_INITIALIZER;
-  uevent_source_t src = orb_sub_event_source(empty_sub);
+  umx_ev_source_t src = orb_sub_event_source(empty_sub);
   EXPECT_EQ(src._handle, nullptr);
 }
 
-// ---- Source lifecycle with uevent_add/remove ----
+// ---- Source lifecycle with umx_ev_add/remove ----
 
 TEST(UorbEventSourceTest, SourceAddRemoveLoop) {
   orb_sub_t sub = ORB_SUB_INITIALIZER;
   EXPECT_EQ(orb_sub_create(&sub, ORB_ID(orb_test)), ORB_OK);
   ASSERT_NE(sub._handle, nullptr);
 
-  uevent_source_t src = orb_sub_event_source(sub);
+  umx_ev_source_t src = orb_sub_event_source(sub);
   ASSERT_NE(src._handle, nullptr);
 
-  uevent_t base = UEVENT_INITIALIZER;
-  ASSERT_EQ(uevent_create(&base), 0);
+  umx_ev_t base = UMX_EV_INITIALIZER;
+  ASSERT_EQ(umx_ev_create(&base), 0);
   ASSERT_NE(base._handle, nullptr);
 
   // Add, loop (no data), remove — should work repeatedly
   for (int i = 0; i < 5; ++i) {
-    ASSERT_EQ(uevent_add(&base, &src, 0), 0);
-    uevent_source_t ready[1] = {UEVENT_SOURCE_INITIALIZER};
-    uevent_loop(&base, ready, 1, 0);
-    ASSERT_EQ(uevent_remove(&base, &src), 0);
+    ASSERT_EQ(umx_ev_add(&base, &src, 0), 0);
+    umx_ev_source_t ready[1] = {UMX_EV_SOURCE_INITIALIZER};
+    umx_ev_loop(&base, ready, 1, 0);
+    ASSERT_EQ(umx_ev_remove(&base, &src), 0);
   }
 
-  uevent_destroy(&base);
+  umx_ev_destroy(&base);
   orb_sub_destroy(&sub);
 }
 
@@ -84,17 +84,17 @@ TEST(UorbEventSourceTest, PublishTriggersReady) {
     orb_sub_copy(sub, &drain);
   }
 
-  uevent_source_t src = orb_sub_event_source(sub);
+  umx_ev_source_t src = orb_sub_event_source(sub);
   ASSERT_NE(src._handle, nullptr);
 
-  uevent_t base = UEVENT_INITIALIZER;
-  ASSERT_EQ(uevent_create(&base), 0);
+  umx_ev_t base = UMX_EV_INITIALIZER;
+  ASSERT_EQ(umx_ev_create(&base), 0);
   ASSERT_NE(base._handle, nullptr);
-  ASSERT_EQ(uevent_add(&base, &src, 0), 0);
+  ASSERT_EQ(umx_ev_add(&base, &src, 0), 0);
 
   // No data initially
-  uevent_source_t ready[1] = {UEVENT_SOURCE_INITIALIZER};
-  EXPECT_EQ(uevent_loop(&base, ready, 1, 0), 0);
+  umx_ev_source_t ready[1] = {UMX_EV_SOURCE_INITIALIZER};
+  EXPECT_EQ(umx_ev_loop(&base, ready, 1, 0), 0);
 
   // Publish
   orb_test_s msg{};
@@ -102,7 +102,7 @@ TEST(UorbEventSourceTest, PublishTriggersReady) {
   ASSERT_EQ(orb_pub_publish(pub, &msg), ORB_OK);
 
   // Loop should return the source
-  ASSERT_EQ(uevent_loop(&base, ready, 1, 100), 1);
+  ASSERT_EQ(umx_ev_loop(&base, ready, 1, 100), 1);
   EXPECT_EQ(ready[0]._handle, src._handle);
 
   // Copy data
@@ -110,10 +110,10 @@ TEST(UorbEventSourceTest, PublishTriggersReady) {
   EXPECT_EQ(msg.val, 42);
 
   // No more data
-  EXPECT_EQ(uevent_loop(&base, ready, 1, 0), 0);
+  EXPECT_EQ(umx_ev_loop(&base, ready, 1, 0), 0);
 
-  ASSERT_EQ(uevent_remove(&base, &src), 0);
-  uevent_destroy(&base);
+  ASSERT_EQ(umx_ev_remove(&base, &src), 0);
+  umx_ev_destroy(&base);
   orb_sub_destroy(&sub);
   orb_pub_destroy(&pub);
 }
@@ -135,13 +135,13 @@ TEST(UorbEventSourceTest, PublishFromThreadWakesBlockingLoop) {
     orb_sub_copy(sub, &drain);
   }
 
-  uevent_source_t src = orb_sub_event_source(sub);
+  umx_ev_source_t src = orb_sub_event_source(sub);
   ASSERT_NE(src._handle, nullptr);
 
-  uevent_t base = UEVENT_INITIALIZER;
-  ASSERT_EQ(uevent_create(&base), 0);
+  umx_ev_t base = UMX_EV_INITIALIZER;
+  ASSERT_EQ(umx_ev_create(&base), 0);
   ASSERT_NE(base._handle, nullptr);
-  ASSERT_EQ(uevent_add(&base, &src, 0), 0);
+  ASSERT_EQ(umx_ev_add(&base, &src, 0), 0);
 
   std::thread publisher([&]() {
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
@@ -150,9 +150,9 @@ TEST(UorbEventSourceTest, PublishFromThreadWakesBlockingLoop) {
     orb_pub_publish(pub, &msg);
   });
 
-  uevent_source_t ready[1] = {UEVENT_SOURCE_INITIALIZER};
+  umx_ev_source_t ready[1] = {UMX_EV_SOURCE_INITIALIZER};
   auto t0 = std::chrono::steady_clock::now();
-  ASSERT_EQ(uevent_loop(&base, ready, 1, -1), 1);
+  ASSERT_EQ(umx_ev_loop(&base, ready, 1, -1), 1);
   auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                      std::chrono::steady_clock::now() - t0)
                      .count();
@@ -161,8 +161,8 @@ TEST(UorbEventSourceTest, PublishFromThreadWakesBlockingLoop) {
 
   publisher.join();
 
-  ASSERT_EQ(uevent_remove(&base, &src), 0);
-  uevent_destroy(&base);
+  ASSERT_EQ(umx_ev_remove(&base, &src), 0);
+  umx_ev_destroy(&base);
   orb_sub_destroy(&sub);
   orb_pub_destroy(&pub);
 }
@@ -190,24 +190,24 @@ TEST(UorbEventSourceTest, MultipleTopicsMultipleSources) {
   for (int i = 0; i < 8 && orb_sub_check_update(sub1); ++i) orb_sub_copy(sub1, &drain1);
   for (int i = 0; i < 8 && orb_sub_check_update(sub2); ++i) orb_sub_copy(sub2, &drain2);
 
-  uevent_source_t src1 = orb_sub_event_source(sub1);
-  uevent_source_t src2 = orb_sub_event_source(sub2);
+  umx_ev_source_t src1 = orb_sub_event_source(sub1);
+  umx_ev_source_t src2 = orb_sub_event_source(sub2);
   ASSERT_NE(src1._handle, nullptr);
   ASSERT_NE(src2._handle, nullptr);
 
-  uevent_t base = UEVENT_INITIALIZER;
-  ASSERT_EQ(uevent_create(&base), 0);
+  umx_ev_t base = UMX_EV_INITIALIZER;
+  ASSERT_EQ(umx_ev_create(&base), 0);
   ASSERT_NE(base._handle, nullptr);
-  ASSERT_EQ(uevent_add(&base, &src1, 0), 0);
-  ASSERT_EQ(uevent_add(&base, &src2, 0), 0);
+  ASSERT_EQ(umx_ev_add(&base, &src1, 0), 0);
+  ASSERT_EQ(umx_ev_add(&base, &src2, 0), 0);
 
   // Publish to topic 1 only
   orb_test_s msg1{};
   msg1.val = 111;
   orb_pub_publish(pub1, &msg1);
 
-  uevent_source_t ready[2] = {UEVENT_SOURCE_INITIALIZER};
-  int n = uevent_loop(&base, ready, 2, 100);
+  umx_ev_source_t ready[2] = {UMX_EV_SOURCE_INITIALIZER};
+  int n = umx_ev_loop(&base, ready, 2, 100);
   ASSERT_EQ(n, 1);
   EXPECT_EQ(ready[0]._handle, src1._handle);
   // Copy to clear readiness
@@ -219,7 +219,7 @@ TEST(UorbEventSourceTest, MultipleTopicsMultipleSources) {
   msg2.val = 222;
   orb_pub_publish(pub2, &msg2);
 
-  n = uevent_loop(&base, ready, 2, 100);
+  n = umx_ev_loop(&base, ready, 2, 100);
   ASSERT_EQ(n, 1);
   EXPECT_EQ(ready[0]._handle, src2._handle);
   // Copy to clear readiness
@@ -232,12 +232,12 @@ TEST(UorbEventSourceTest, MultipleTopicsMultipleSources) {
   msg2.val = 444;
   orb_pub_publish(pub2, &msg2);
 
-  n = uevent_loop(&base, ready, 2, 100);
+  n = umx_ev_loop(&base, ready, 2, 100);
   ASSERT_EQ(n, 2);
 
-  ASSERT_EQ(uevent_remove(&base, &src1), 0);
-  ASSERT_EQ(uevent_remove(&base, &src2), 0);
-  uevent_destroy(&base);
+  ASSERT_EQ(umx_ev_remove(&base, &src1), 0);
+  ASSERT_EQ(umx_ev_remove(&base, &src2), 0);
+  umx_ev_destroy(&base);
   orb_sub_destroy(&sub1);
   orb_sub_destroy(&sub2);
   orb_pub_destroy(&pub1);
@@ -259,30 +259,30 @@ TEST(UorbEventSourceTest, FullLifecycleMultipleCycles) {
   orb_test_s drain{};
   for (int i = 0; i < 8 && orb_sub_check_update(sub); ++i) orb_sub_copy(sub, &drain);
 
-  uevent_t base = UEVENT_INITIALIZER;
-  ASSERT_EQ(uevent_create(&base), 0);
+  umx_ev_t base = UMX_EV_INITIALIZER;
+  ASSERT_EQ(umx_ev_create(&base), 0);
   ASSERT_NE(base._handle, nullptr);
 
   for (int cycle = 0; cycle < 10; ++cycle) {
-    uevent_source_t src = orb_sub_event_source(sub);
+    umx_ev_source_t src = orb_sub_event_source(sub);
     ASSERT_NE(src._handle, nullptr);
-    ASSERT_EQ(uevent_add(&base, &src, 0), 0);
+    ASSERT_EQ(umx_ev_add(&base, &src, 0), 0);
 
     orb_test_s msg{};
     msg.val = cycle * 10;
     ASSERT_EQ(orb_pub_publish(pub, &msg), ORB_OK);
 
-    uevent_source_t ready[1] = {UEVENT_SOURCE_INITIALIZER};
-    ASSERT_EQ(uevent_loop(&base, ready, 1, 100), 1);
+    umx_ev_source_t ready[1] = {UMX_EV_SOURCE_INITIALIZER};
+    ASSERT_EQ(umx_ev_loop(&base, ready, 1, 100), 1);
     EXPECT_EQ(ready[0]._handle, src._handle);
 
     ASSERT_EQ(orb_sub_copy(sub, &msg), ORB_OK);
     EXPECT_EQ(msg.val, cycle * 10);
 
-    ASSERT_EQ(uevent_remove(&base, &src), 0);
+    ASSERT_EQ(umx_ev_remove(&base, &src), 0);
   }
 
-  uevent_destroy(&base);
+  umx_ev_destroy(&base);
   orb_sub_destroy(&sub);
   orb_pub_destroy(&pub);
 }
@@ -311,20 +311,20 @@ TEST(UorbEventSourceTest, MultiInstanceEventSource) {
     orb_sub_copy(sub_multi, &drain);
   }
 
-  uevent_source_t src = orb_sub_event_source(sub_multi);
+  umx_ev_source_t src = orb_sub_event_source(sub_multi);
   ASSERT_NE(src._handle, nullptr);
 
-  uevent_t base = UEVENT_INITIALIZER;
-  ASSERT_EQ(uevent_create(&base), 0);
+  umx_ev_t base = UMX_EV_INITIALIZER;
+  ASSERT_EQ(umx_ev_create(&base), 0);
   ASSERT_NE(base._handle, nullptr);
-  ASSERT_EQ(uevent_add(&base, &src, 0), 0);
+  ASSERT_EQ(umx_ev_add(&base, &src, 0), 0);
 
   orb_test_s msg{};
   msg.val = 777;
   ASSERT_EQ(orb_pub_publish(pub1, &msg), ORB_OK);
 
-  uevent_source_t ready[1] = {UEVENT_SOURCE_INITIALIZER};
-  ASSERT_EQ(uevent_loop(&base, ready, 1, 100), 1);
+  umx_ev_source_t ready[1] = {UMX_EV_SOURCE_INITIALIZER};
+  ASSERT_EQ(umx_ev_loop(&base, ready, 1, 100), 1);
   EXPECT_EQ(ready[0]._handle, src._handle);
 
   orb_test_s recv{};
@@ -333,10 +333,10 @@ TEST(UorbEventSourceTest, MultiInstanceEventSource) {
 
   msg.val = 888;
   ASSERT_EQ(orb_pub_publish(pub0, &msg), ORB_OK);
-  EXPECT_EQ(uevent_loop(&base, ready, 1, 0), 0);
+  EXPECT_EQ(umx_ev_loop(&base, ready, 1, 0), 0);
 
-  ASSERT_EQ(uevent_remove(&base, &src), 0);
-  uevent_destroy(&base);
+  ASSERT_EQ(umx_ev_remove(&base, &src), 0);
+  umx_ev_destroy(&base);
   orb_sub_destroy(&sub_multi);
   orb_pub_destroy(&pub1);
   orb_pub_destroy(&pub0);
@@ -358,13 +358,13 @@ TEST(UorbEventSourceTest, BurstPublishCoalescing) {
     orb_sub_copy(sub, &drain);
   }
 
-  uevent_source_t src = orb_sub_event_source(sub);
+  umx_ev_source_t src = orb_sub_event_source(sub);
   ASSERT_NE(src._handle, nullptr);
 
-  uevent_t base = UEVENT_INITIALIZER;
-  ASSERT_EQ(uevent_create(&base), 0);
+  umx_ev_t base = UMX_EV_INITIALIZER;
+  ASSERT_EQ(umx_ev_create(&base), 0);
   ASSERT_NE(base._handle, nullptr);
-  ASSERT_EQ(uevent_add(&base, &src, 0), 0);
+  ASSERT_EQ(umx_ev_add(&base, &src, 0), 0);
 
   const int burst_count = 1000;
   const int last_val = burst_count - 1;
@@ -374,16 +374,16 @@ TEST(UorbEventSourceTest, BurstPublishCoalescing) {
     ASSERT_EQ(orb_pub_publish(pub, &msg), ORB_OK);
   }
 
-  uevent_source_t ready[1] = {UEVENT_SOURCE_INITIALIZER};
-  int n = uevent_loop(&base, ready, 1, 0);
+  umx_ev_source_t ready[1] = {UMX_EV_SOURCE_INITIALIZER};
+  int n = umx_ev_loop(&base, ready, 1, 0);
   EXPECT_GE(n, 1);
 
   orb_test_s recv{};
   ASSERT_EQ(orb_sub_copy(sub, &recv), ORB_OK);
   EXPECT_EQ(recv.val, last_val);
 
-  ASSERT_EQ(uevent_remove(&base, &src), 0);
-  uevent_destroy(&base);
+  ASSERT_EQ(umx_ev_remove(&base, &src), 0);
+  umx_ev_destroy(&base);
   orb_sub_destroy(&sub);
   orb_pub_destroy(&pub);
 }
@@ -411,26 +411,26 @@ TEST(UorbEventSourceTest, FanOutManySubscribers) {
     }
   }
 
-  uevent_source_t srcs[kN];
+  umx_ev_source_t srcs[kN];
   for (int i = 0; i < kN; ++i) {
     srcs[i] = orb_sub_event_source(subs[i]);
     ASSERT_NE(srcs[i]._handle, nullptr);
   }
 
-  uevent_t base = UEVENT_INITIALIZER;
-  ASSERT_EQ(uevent_create(&base), 0);
+  umx_ev_t base = UMX_EV_INITIALIZER;
+  ASSERT_EQ(umx_ev_create(&base), 0);
   ASSERT_NE(base._handle, nullptr);
   for (int i = 0; i < kN; ++i) {
-    ASSERT_EQ(uevent_add(&base, &srcs[i], 0), 0);
+    ASSERT_EQ(umx_ev_add(&base, &srcs[i], 0), 0);
   }
 
   orb_test_s msg{};
   msg.val = 12345;
   ASSERT_EQ(orb_pub_publish(pub, &msg), ORB_OK);
 
-  uevent_source_t ready[kN];
-  for (int i = 0; i < kN; ++i) ready[i] = UEVENT_SOURCE_INITIALIZER;
-  int n = uevent_loop(&base, ready, kN, 100);
+  umx_ev_source_t ready[kN];
+  for (int i = 0; i < kN; ++i) ready[i] = UMX_EV_SOURCE_INITIALIZER;
+  int n = umx_ev_loop(&base, ready, kN, 100);
   ASSERT_EQ(n, kN);
 
   for (int i = 0; i < kN; ++i) {
@@ -448,9 +448,9 @@ TEST(UorbEventSourceTest, FanOutManySubscribers) {
   }
 
   for (int i = 0; i < kN; ++i) {
-    ASSERT_EQ(uevent_remove(&base, &srcs[i]), 0);
+    ASSERT_EQ(umx_ev_remove(&base, &srcs[i]), 0);
   }
-  uevent_destroy(&base);
+  umx_ev_destroy(&base);
   for (int i = 0; i < kN; ++i) {
     orb_sub_destroy(&subs[i]);
   }
