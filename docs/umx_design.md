@@ -137,3 +137,16 @@
 5. **Step 4 — 跨进程唤醒（SHM Bell + `waiter_count` + `futex`/`os_sync`）+ `flock` 崩溃自愈（含 `SIGKILL` 后自动归还 `HeldTable` 持有块测试）**
 6. **Step 5 — L3 顶层 API（`Node` / `Publisher<T>` / `Subscriber<T>` / `BytesPublisher` / `BytesSubscriber` / 三合一 `EventLoop` / `AsyncDispatcher` + 纯 C API）**
 7. **Step 6 — 基于双通道的轻量 RPC（`Client` / `Server`，含 `req_id` + `deadline_ns` + Fail-Fast + 进程内 & 跨进程双验证）**
+
+---
+
+## 6. 跨平台自动化验证矩阵
+
+所有核心提交均在以下 4 平台验证矩阵下持续回归（Linux / Zephyr / NuttX 均托管在 `linux-dev` Lima VM 中，零硬件依赖、不污染 macOS 宿主机）：
+
+| 平台 | 运行环境 | `UMX_ENABLE_SHM` | 验证重点 |
+| :--- | :--- | :---: | :--- |
+| **macOS (`arm64`)** | 宿主机原生（Clang ASan + TSan） | `ON` | 全量单测、SHM `F_PREALLOCATE`、`os_sync_wait_on_address`、跨进程 `fork` / `SIGKILL` |
+| **Linux (`aarch64`)** | `linux-dev` Lima VM（Clang/GCC ASan + TSan） | `ON` | 全量单测、`/dev/shm` `posix_fallocate` 防 `SIGBUS`、`futex` 唤醒、跨进程 `fork` / `SIGKILL` |
+| **Zephyr RTOS** | `linux-dev` + `qemu_cortex_m3`（ARM 交叉编译 + `CONFIG_POSIX_API=y`） | `OFF` | 验证 `umx_pal` / `umx_ev` / `InlineRing` / `ZeroCopyRing`（进程内）在真实 MCU + Zephyr POSIX 下的零异常/零 RTTI/低内存运行 |
+| **NuttX RTOS** | `linux-dev` + `qemu-armv7a` / `rv-virt`（交叉编译 + 原生 POSIX） | `OFF` | 验证 `umx_pal` / `umx_ev` / `umx` 在 NuttX 原生 POSIX 调度器与时钟下的完整行为 |
