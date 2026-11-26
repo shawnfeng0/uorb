@@ -4,14 +4,14 @@
 // Publish and Copy operations and prints a summary so we have a
 // baseline before considering lock-strategy changes (see TODO P3-8).
 //
-// Build:  included via tests/CMakeLists.txt (target uorb_bench)
-// Run:    cmake --build <bld> --target uorb_bench && <bld>/tests/uorb_bench
-//         Optional: BENCH_THREADS=8 <bld>/tests/uorb_bench
+// Build:  included via tests/CMakeLists.txt (target umx_bench)
+// Run:    cmake --build <bld> --target umx_bench && <bld>/tests/umx_bench
+//         Optional: BENCH_THREADS=8 <bld>/tests/umx_bench
 
 #include <umx_ev/umx_ev.h>
-#include <uorb/topics/orb_test.h>
-#include <uorb/uorb.h>
-#include <uorb/uorb.h>
+#include <umx/topics/umx_test.h>
+#include <umx/umx.h>
+#include <umx/umx.h>
 
 #include <atomic>
 #include <chrono>
@@ -80,8 +80,8 @@ static bool compare_poll_mode_enabled(const char *selected_mode) {
 // Benchmark body
 // ---------------------------------------------------------------------------
 
-// Worker that continuously calls orb_sub_create / check_update /
-// orb_sub_destroy in a tight loop.
+// Worker that continuously calls umx_sub_create / check_update /
+// umx_sub_destroy in a tight loop.
 //
 // The subscription path funnels through DeviceMaster::GetDeviceNode (via
 // OpenDeviceNode) on every create call, giving a realistic lock-pressure
@@ -90,8 +90,8 @@ static bool compare_poll_mode_enabled(const char *selected_mode) {
 static void run_subscribe_lookup(int num_threads, int duration_ms) {
   // Pre-advertise so the node already exists (we're measuring lookup, not
   // creation).
-  orb_pub_t pub = ORB_PUB_INITIALIZER;
-  orb_pub_create_multi(&pub, ORB_ID(orb_test), nullptr);
+  umx_pub_t pub = UMX_PUB_INITIALIZER;
+  umx_pub_create_multi(&pub, UMX_ID(umx_test), nullptr);
 
   std::atomic<bool> running{true};
   std::atomic<long long> total_ops{0};
@@ -99,10 +99,10 @@ static void run_subscribe_lookup(int num_threads, int duration_ms) {
   auto worker = [&]() {
     long long ops = 0;
     while (running.load(std::memory_order_relaxed)) {
-      orb_sub_t sub = ORB_SUB_INITIALIZER;
-      orb_sub_create_multi(&sub, ORB_ID(orb_test), 0);
-      orb_sub_check_update(sub);
-      orb_sub_destroy(&sub);
+      umx_sub_t sub = UMX_SUB_INITIALIZER;
+      umx_sub_create_multi(&sub, UMX_ID(umx_test), 0);
+      umx_sub_check_update(sub);
+      umx_sub_destroy(&sub);
       ++ops;
     }
     total_ops.fetch_add(ops, std::memory_order_relaxed);
@@ -122,22 +122,22 @@ static void run_subscribe_lookup(int num_threads, int duration_ms) {
   print_result("subscribe lookup (create+check+destroy)", num_threads,
                total_ops.load(), ms);
 
-  orb_pub_destroy(&pub);
+  umx_pub_destroy(&pub);
 }
 
 // Pure publish throughput — all threads publish; no subscribers waiting.
 static void run_publish(int num_threads, int duration_ms) {
-  orb_pub_t pub = ORB_PUB_INITIALIZER;
-  orb_pub_create_multi(&pub, ORB_ID(orb_test), nullptr);
+  umx_pub_t pub = UMX_PUB_INITIALIZER;
+  umx_pub_create_multi(&pub, UMX_ID(umx_test), nullptr);
 
   std::atomic<bool> running{true};
   std::atomic<long long> total_ops{0};
 
   auto worker = [&]() {
-    orb_test_s msg{};
+    umx_test_s msg{};
     long long ops = 0;
     while (running.load(std::memory_order_relaxed)) {
-      orb_pub_publish(pub, &msg);
+      umx_pub_publish(pub, &msg);
       ++ops;
     }
     total_ops.fetch_add(ops, std::memory_order_relaxed);
@@ -157,13 +157,13 @@ static void run_publish(int num_threads, int duration_ms) {
   print_result("publish (N writers, 1 shared pub handle)", num_threads,
                total_ops.load(), ms);
 
-  orb_pub_destroy(&pub);
+  umx_pub_destroy(&pub);
 }
 
 // Mixed: half threads publish, half subscribe and copy.
 static void run_mixed(int num_threads, int duration_ms) {
-  orb_pub_t pub = ORB_PUB_INITIALIZER;
-  orb_pub_create_multi(&pub, ORB_ID(orb_test), nullptr);
+  umx_pub_t pub = UMX_PUB_INITIALIZER;
+  umx_pub_create_multi(&pub, UMX_ID(umx_test), nullptr);
 
   std::atomic<bool> running{true};
   std::atomic<long long> pub_ops{0};
@@ -173,26 +173,26 @@ static void run_mixed(int num_threads, int duration_ms) {
   int sub_threads = num_threads - pub_threads;
 
   auto pub_worker = [&]() {
-    orb_test_s msg{};
+    umx_test_s msg{};
     long long ops = 0;
     while (running.load(std::memory_order_relaxed)) {
-      orb_pub_publish(pub, &msg);
+      umx_pub_publish(pub, &msg);
       ++ops;
     }
     pub_ops.fetch_add(ops, std::memory_order_relaxed);
   };
 
   auto sub_worker = [&]() {
-    orb_sub_t sub = ORB_SUB_INITIALIZER;
-    orb_sub_create_multi(&sub, ORB_ID(orb_test), 0);
-    orb_test_s msg{};
+    umx_sub_t sub = UMX_SUB_INITIALIZER;
+    umx_sub_create_multi(&sub, UMX_ID(umx_test), 0);
+    umx_test_s msg{};
     long long ops = 0;
     while (running.load(std::memory_order_relaxed)) {
-      orb_sub_copy(sub, &msg);
+      umx_sub_copy(sub, &msg);
       ++ops;
     }
     sub_ops.fetch_add(ops, std::memory_order_relaxed);
-    orb_sub_destroy(&sub);
+    umx_sub_destroy(&sub);
   };
 
   std::vector<std::thread> threads;
@@ -210,29 +210,29 @@ static void run_mixed(int num_threads, int duration_ms) {
   print_result("mixed pub+sub copy", num_threads,
                pub_ops.load() + sub_ops.load(), ms);
 
-  orb_pub_destroy(&pub);
+  umx_pub_destroy(&pub);
 }
 
-// orb_umx_ev_base throughput on many subscriptions with timeout=0.
+// umx_umx_ev_base throughput on many subscriptions with timeout=0.
 static void run_umx_ev_poll_many_subs(
     int num_subs, int duration_ms,
     const char *label = "umx_ev_poll timeout=0 (many subs)") {
-  orb_pub_t pub = ORB_PUB_INITIALIZER;
-  orb_pub_create_multi(&pub, ORB_ID(orb_test), nullptr);
+  umx_pub_t pub = UMX_PUB_INITIALIZER;
+  umx_pub_create_multi(&pub, UMX_ID(umx_test), nullptr);
   umx_ev_t poll = UMX_EV_INITIALIZER;
   umx_ev_create(&poll);
 
-  std::vector<orb_sub_t> subs(num_subs, ORB_SUB_INITIALIZER);
+  std::vector<umx_sub_t> subs(num_subs, UMX_SUB_INITIALIZER);
   std::vector<umx_ev_source_t> sources(num_subs, UMX_EV_SOURCE_INITIALIZER);
 
   for (int i = 0; i < num_subs; ++i) {
-    orb_sub_create_multi(&subs[i], ORB_ID(orb_test), 0);
-    sources[i] = orb_sub_event_source(subs[i]);
+    umx_sub_create_multi(&subs[i], UMX_ID(umx_test), 0);
+    sources[i] = umx_sub_event_source(subs[i]);
     umx_ev_add(&poll, &sources[i], 0);
   }
 
-  orb_test_s msg{};
-  orb_pub_publish(pub, &msg);
+  umx_test_s msg{};
+  umx_pub_publish(pub, &msg);
 
   std::vector<umx_ev_source_t> ready(num_subs, UMX_EV_SOURCE_INITIALIZER);
   const auto t0 = std::chrono::steady_clock::now();
@@ -245,15 +245,15 @@ static void run_umx_ev_poll_many_subs(
         for (int i = 0; i < n; ++i) {
           for (int j = 0; j < num_subs; ++j) {
             if (ready[i]._handle == sources[j]._handle) {
-              orb_sub_copy(subs[j], &msg);
+              umx_sub_copy(subs[j], &msg);
               break;
             }
           }
         }
       } else {
-        orb_sub_copy(subs[0], &msg);
+        umx_sub_copy(subs[0], &msg);
       }
-      orb_pub_publish(pub, &msg);
+      umx_pub_publish(pub, &msg);
       ++loops;
       ready_total += n;
     }
@@ -265,41 +265,41 @@ static void run_umx_ev_poll_many_subs(
 
   for (int i = 0; i < num_subs; ++i) {
     umx_ev_remove(&poll, &sources[i]);
-    orb_sub_destroy(&subs[i]);
+    umx_sub_destroy(&subs[i]);
   }
   umx_ev_destroy(&poll);
-  orb_pub_destroy(&pub);
+  umx_pub_destroy(&pub);
 }
 
 // Blocking umx_ev_poll: publisher thread publishes, consumer blocks on wait.
 static void run_umx_ev_poll_blocking(int num_subs, int duration_ms) {
-  orb_pub_t pub = ORB_PUB_INITIALIZER;
-  orb_pub_create_multi(&pub, ORB_ID(orb_test), nullptr);
+  umx_pub_t pub = UMX_PUB_INITIALIZER;
+  umx_pub_create_multi(&pub, UMX_ID(umx_test), nullptr);
   umx_ev_t poll = UMX_EV_INITIALIZER;
   umx_ev_create(&poll);
 
-  std::vector<orb_sub_t> subs(num_subs, ORB_SUB_INITIALIZER);
+  std::vector<umx_sub_t> subs(num_subs, UMX_SUB_INITIALIZER);
   std::vector<umx_ev_source_t> sources(num_subs, UMX_EV_SOURCE_INITIALIZER);
   for (int i = 0; i < num_subs; ++i) {
-    orb_sub_create_multi(&subs[i], ORB_ID(orb_test), 0);
-    sources[i] = orb_sub_event_source(subs[i]);
+    umx_sub_create_multi(&subs[i], UMX_ID(umx_test), 0);
+    sources[i] = umx_sub_event_source(subs[i]);
     umx_ev_add(&poll, &sources[i], 0);
   }
 
   // Drain initial state.
-  orb_test_s msg{};
-  orb_pub_publish(pub, &msg);
+  umx_test_s msg{};
+  umx_pub_publish(pub, &msg);
   std::vector<umx_ev_source_t> ready(num_subs, UMX_EV_SOURCE_INITIALIZER);
   umx_ev_loop(&poll, ready.data(), num_subs, 0);
-  for (int i = 0; i < num_subs; ++i) orb_sub_copy(subs[i], &msg);
+  for (int i = 0; i < num_subs; ++i) umx_sub_copy(subs[i], &msg);
 
   std::atomic<bool> running{true};
 
   std::thread publisher([&]() {
-    orb_test_s m{};
+    umx_test_s m{};
     while (running.load(std::memory_order_relaxed)) {
       m.val++;
-      orb_pub_publish(pub, &m);
+      umx_pub_publish(pub, &m);
       std::this_thread::yield();
     }
   });
@@ -312,7 +312,7 @@ static void run_umx_ev_poll_blocking(int num_subs, int duration_ms) {
       for (int i = 0; i < n; ++i) {
         for (int j = 0; j < num_subs; ++j) {
           if (ready[i]._handle == sources[j]._handle) {
-            orb_sub_copy(subs[j], &msg);
+            umx_sub_copy(subs[j], &msg);
             break;
           }
         }
@@ -328,10 +328,10 @@ static void run_umx_ev_poll_blocking(int num_subs, int duration_ms) {
 
   for (int i = 0; i < num_subs; ++i) {
     umx_ev_remove(&poll, &sources[i]);
-    orb_sub_destroy(&subs[i]);
+    umx_sub_destroy(&subs[i]);
   }
   umx_ev_destroy(&poll);
-  orb_pub_destroy(&pub);
+  umx_pub_destroy(&pub);
 }
 
 // ---------------------------------------------------------------------------
@@ -354,7 +354,7 @@ int main() {
   if (g_csv_output) {
     printf("benchmark,threads,mops,ops,elapsed_ms\n");
   } else {
-    printf("uORB DeviceMaster benchmark  (hardware_concurrency=%u)\n",
+    printf("UMX DeviceMaster benchmark  (hardware_concurrency=%u)\n",
            std::thread::hardware_concurrency());
     printf("mode=%s, duration=%dms per scenario, consume_all=%d\n\n",
            mode, duration_ms, g_consume_all ? 1 : 0);

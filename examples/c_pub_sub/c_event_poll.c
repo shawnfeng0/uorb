@@ -5,62 +5,62 @@
 #include <unistd.h>
 
 #include "umx_ev/umx_ev.h"
-#include "uorb/topics/example_string.h"
-#include "uorb/topics/sensor_accel.h"
+#include "umx/topics/example_string.h"
+#include "umx/topics/sensor_accel.h"
 
 static void *publish_example_string(void *unused) {
   (void)unused;
-  orb_pub_t publisher = ORB_PUB_INITIALIZER;
-  orb_pub_create(&publisher, ORB_ID(example_string));
+  umx_pub_t publisher = UMX_PUB_INITIALIZER;
+  umx_pub_create(&publisher, UMX_ID(example_string));
 
   for (int message_index = 0; message_index < 5; ++message_index) {
     struct example_string_s message = {0};
-    message.timestamp = orb_absolute_time_us();
+    message.timestamp = umx_absolute_time_us();
     snprintf((char *)message.str, EXAMPLE_STRING_STRING_LENGTH, "string %d", message_index);
-    orb_pub_publish(publisher, &message);
+    umx_pub_publish(publisher, &message);
     usleep(200 * 1000);
   }
 
-  orb_pub_destroy(&publisher);
+  umx_pub_destroy(&publisher);
   return NULL;
 }
 
 static void *publish_sensor_accel(void *unused) {
   (void)unused;
-  orb_pub_t publisher = ORB_PUB_INITIALIZER;
-  orb_pub_create(&publisher, ORB_ID(sensor_accel));
+  umx_pub_t publisher = UMX_PUB_INITIALIZER;
+  umx_pub_create(&publisher, UMX_ID(sensor_accel));
 
   for (int sample_index = 0; sample_index < 5; ++sample_index) {
     struct sensor_accel_s sample = {0};
-    sample.timestamp = orb_absolute_time_us();
+    sample.timestamp = umx_absolute_time_us();
     sample.timestamp_sample = sample.timestamp;
     sample.device_id = 1;
     sample.x = sample_index * 0.1f;
     sample.y = sample_index * 0.2f;
     sample.z = sample_index * 0.3f;
     sample.temperature = 25.0f + sample_index;
-    orb_pub_publish(publisher, &sample);
+    umx_pub_publish(publisher, &sample);
     usleep(350 * 1000);
   }
 
-  orb_pub_destroy(&publisher);
+  umx_pub_destroy(&publisher);
   return NULL;
 }
 
 int main(void) {
-  printf("uORB version: %s\n", orb_version() );
+  printf("UMX version: %s\n", umx_version() );
 
-  orb_sub_t string_sub = ORB_SUB_INITIALIZER;
-  orb_sub_t accel_sub = ORB_SUB_INITIALIZER;
-  orb_sub_create(&string_sub, ORB_ID(example_string));
-  orb_sub_create(&accel_sub, ORB_ID(sensor_accel));
+  umx_sub_t string_sub = UMX_SUB_INITIALIZER;
+  umx_sub_t accel_sub = UMX_SUB_INITIALIZER;
+  umx_sub_create(&string_sub, UMX_ID(example_string));
+  umx_sub_create(&accel_sub, UMX_ID(sensor_accel));
   umx_ev_t base = UMX_EV_INITIALIZER;
   umx_ev_create(&base);
 
   if (!string_sub._handle || !accel_sub._handle || !base._handle) {
     printf("Failed to create subscriptions or event base\n");
-    orb_sub_destroy(&string_sub);
-    orb_sub_destroy(&accel_sub);
+    umx_sub_destroy(&string_sub);
+    umx_sub_destroy(&accel_sub);
     umx_ev_destroy(&base);
     return 1;
   }
@@ -70,15 +70,15 @@ int main(void) {
     SRC_SENSOR_ACCEL = 2,
   };
 
-  umx_ev_source_t string_src = orb_sub_event_source(string_sub);
-  umx_ev_source_t accel_src = orb_sub_event_source(accel_sub);
+  umx_ev_source_t string_src = umx_sub_event_source(string_sub);
+  umx_ev_source_t accel_src = umx_sub_event_source(accel_sub);
   string_src.data.u32 = SRC_EXAMPLE_STRING;
   accel_src.data.u32 = SRC_SENSOR_ACCEL;
   if (umx_ev_add(&base, &string_src, 0) != 0 || umx_ev_add(&base, &accel_src, 0) != 0) {
     printf("Failed to add event sources\n");
     umx_ev_destroy(&base);
-    orb_sub_destroy(&string_sub);
-    orb_sub_destroy(&accel_sub);
+    umx_sub_destroy(&string_sub);
+    umx_sub_destroy(&accel_sub);
     return 1;
   }
 
@@ -98,14 +98,14 @@ int main(void) {
       switch (ready[ready_index].data.u32) {
         case SRC_EXAMPLE_STRING: {
           struct example_string_s message = {0};
-          if (orb_sub_copy(string_sub, &message) == ORB_OK) {
+          if (umx_sub_copy(string_sub, &message) == UMX_OK) {
             printf("example_string: %s\n", message.str);
           }
           break;
         }
         case SRC_SENSOR_ACCEL: {
           struct sensor_accel_s sample = {0};
-          if (orb_sub_copy(accel_sub, &sample) == ORB_OK) {
+          if (umx_sub_copy(accel_sub, &sample) == UMX_OK) {
             printf("sensor_accel: (%.2f, %.2f, %.2f), temp: %.2f\n", sample.x,
                    sample.y, sample.z, sample.temperature);
           }
@@ -123,7 +123,7 @@ int main(void) {
   umx_ev_remove(&base, &string_src);
   umx_ev_remove(&base, &accel_src);
   umx_ev_destroy(&base);
-  orb_sub_destroy(&string_sub);
-  orb_sub_destroy(&accel_sub);
+  umx_sub_destroy(&string_sub);
+  umx_sub_destroy(&accel_sub);
   return 0;
 }

@@ -1,4 +1,4 @@
-project(uorb_examples)
+project(umx_examples)
 
 # Generate orb message
 add_subdirectory(msg)

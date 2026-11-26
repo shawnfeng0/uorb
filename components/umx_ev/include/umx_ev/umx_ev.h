@@ -1,6 +1,6 @@
 /**
  * @file umx_ev.h
- * Generic event loop C API. Independent of uORB — knows nothing about
+ * Generic event loop C API. Independent of UMX — knows nothing about
  * topics, subscriptions, or publications.
  */
 

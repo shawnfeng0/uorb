@@ -33,8 +33,8 @@ jobs:
         run: |
           cmake -B ${{ github.workspace }}/build \
             -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
-            -DUORB_BUILD_TESTS=ON \
-            -DUORB_BUILD_EXAMPLES=ON \
+            -DUMX_BUILD_TESTS=ON \
+            -DUMX_BUILD_EXAMPLES=ON \
             -DINSTALL_GTEST=OFF \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++
@@ -56,25 +56,25 @@ jobs:
           mkdir -p ${{ github.workspace }}/consumer
           cat > ${{ github.workspace }}/consumer/CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.12)
-          project(uorb_consumer LANGUAGES CXX)
+          project(umx_consumer LANGUAGES CXX)
           set(CMAKE_CXX_STANDARD 14)
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
-          add_executable(uorb_consumer main.cc)
-          target_include_directories(uorb_consumer PRIVATE "${UORB_INSTALL_PREFIX}/include")
-          target_link_libraries(uorb_consumer PRIVATE "${UORB_INSTALL_PREFIX}/lib/libuorb.a" pthread)
+          add_executable(umx_consumer main.cc)
+          target_include_directories(umx_consumer PRIVATE "${UMX_INSTALL_PREFIX}/include")
+          target_link_libraries(umx_consumer PRIVATE "${UMX_INSTALL_PREFIX}/lib/libuorb.a" pthread)
           EOF
           cat > ${{ github.workspace }}/consumer/main.cc <<'EOF'
-          #include <uorb/uorb.h>
+          #include <umx/umx.h>
 
           int main() {
-            return orb_exists(nullptr, 0) ? 1 : 0;
+            return umx_exists(nullptr, 0) ? 1 : 0;
           }
           EOF
           cmake -S ${{ github.workspace }}/consumer -B ${{ github.workspace }}/consumer-build \
-            -DUORB_INSTALL_PREFIX=${{ github.workspace }}/package \
+            -DUMX_INSTALL_PREFIX=${{ github.workspace }}/package \
             -DCMAKE_CXX_COMPILER=clang++
           cmake --build ${{ github.workspace }}/consumer-build --parallel
-          ${{ github.workspace }}/consumer-build/uorb_consumer
+          ${{ github.workspace }}/consumer-build/umx_consumer
 
       - name: Create package archive
         run: |

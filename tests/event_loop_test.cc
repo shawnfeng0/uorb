@@ -1,20 +1,20 @@
 /****************************************************************************
  *
- * Unit tests for uorb::EventLoop.
+ * Unit tests for umx::EventLoop.
  *
  ****************************************************************************/
 
 #include <gtest/gtest.h>
 #include <umx_ev/umx_ev.h>
-#include <uorb/publication.h>
-#include <uorb/async_dispatcher.h>
-#include <uorb/event_loop.h>
-#include <uorb/subscription.h>
-#include <uorb/topics/orb_test.h>
-#include <uorb/topics/orb_test_large.h>
-#include <uorb/topics/orb_test_medium.h>
-#include <uorb/topics/orb_test_queue_poll.h>
-#include <uorb/topics/orb_test_volatile.h>
+#include <umx/publication.h>
+#include <umx/async_dispatcher.h>
+#include <umx/event_loop.h>
+#include <umx/subscription.h>
+#include <umx/topics/umx_test.h>
+#include <umx/topics/umx_test_large.h>
+#include <umx/topics/umx_test_medium.h>
+#include <umx/topics/umx_test_queue_poll.h>
+#include <umx/topics/umx_test_volatile.h>
 
 #include <atomic>
 #include <cerrno>
@@ -23,7 +23,7 @@
 #include <thread>
 #include <vector>
 
-namespace uORBTest {
+namespace UmxTest {
 
 // Upper bound on how many pre-existing updates we try to drain from a freshly
 // created subscription before running a test. Other tests in the same binary
@@ -32,7 +32,7 @@ namespace uORBTest {
 // small and bounded, so a small fixed cap is plenty.
 static constexpr int kMaxDrainIterations = 4;
 
-void DrainPendingEvents(uorb::EventLoop &loop) {
+void DrainPendingEvents(umx::EventLoop &loop) {
   for (int i = 0; i < kMaxDrainIterations && loop.RunOnce(0) > 0; ++i) {
   }
 }
@@ -40,7 +40,7 @@ void DrainPendingEvents(uorb::EventLoop &loop) {
 // RunOnce() on an EventLoop that has no entries should return 0 immediately,
 // regardless of the timeout value.
 TEST(EventLoopTest, RunOnceEmptyReturnsZero) {
-  uorb::EventLoop loop;
+  umx::EventLoop loop;
   ASSERT_TRUE(loop);
   EXPECT_EQ(loop.RunOnce(0), 0);
   EXPECT_EQ(loop.RunOnce(10), 0);
@@ -49,7 +49,7 @@ TEST(EventLoopTest, RunOnceEmptyReturnsZero) {
 // Run() should return false immediately when there are no registered entries
 // (nothing to wait for).
 TEST(EventLoopTest, RunExitsWhenEmpty) {
-  uorb::EventLoop loop;
+  umx::EventLoop loop;
   ASSERT_TRUE(loop);
   EXPECT_FALSE(loop.Run());
 }
@@ -57,13 +57,13 @@ TEST(EventLoopTest, RunExitsWhenEmpty) {
 // Subscribe() creates a subscription owned by the loop and dispatches the
 // callback when data is published.
 TEST(EventLoopTest, SubscribeReceivesPublishedData) {
-  uorb::EventLoop loop;
+  umx::EventLoop loop;
   ASSERT_TRUE(loop);
 
   std::atomic<int> received_val{-1};
   std::atomic<int> call_count{0};
 
-  ASSERT_TRUE(loop.Subscribe<uorb::msg::orb_test>([&](const orb_test_s &msg) {
+  ASSERT_TRUE(loop.Subscribe<umx::msg::umx_test>([&](const umx_test_s &msg) {
     received_val = msg.val;
     ++call_count;
   }));
@@ -74,9 +74,9 @@ TEST(EventLoopTest, SubscribeReceivesPublishedData) {
   call_count = 0;
   received_val = -1;
 
-  uorb::PublicationData<uorb::msg::orb_test> pub;
+  umx::PublicationData<umx::msg::umx_test> pub;
   pub.data().val = 42;
-  ASSERT_EQ(pub.Publish(), ORB_OK);
+  ASSERT_EQ(pub.Publish(), UMX_OK);
 
   // One message is pending; RunOnce should deliver it.
   const int n = loop.RunOnce(1000);
@@ -87,10 +87,10 @@ TEST(EventLoopTest, SubscribeReceivesPublishedData) {
 
 // RunOnce() with a timeout and no pending data returns 0.
 TEST(EventLoopTest, RunOnceTimeoutNoData) {
-  uorb::EventLoop loop;
+  umx::EventLoop loop;
   ASSERT_TRUE(loop);
 
-  ASSERT_TRUE(loop.Subscribe<uorb::msg::orb_test>([](const orb_test_s &) {}));
+  ASSERT_TRUE(loop.Subscribe<umx::msg::umx_test>([](const umx_test_s &) {}));
 
   // Other test cases may already have published to this topic. A brand new
   // subscription sees the most recent data as "updated", so drain any pending
@@ -109,11 +109,11 @@ TEST(EventLoopTest, RunOnceTimeoutNoData) {
 // Quit() is thread-safe and causes Run() to return true, and RunOnce()
 // to return -1 thereafter ("sticky" semantics).
 TEST(EventLoopTest, QuitStopsLoopFromOtherThread) {
-  uorb::EventLoop loop;
+  umx::EventLoop loop;
   ASSERT_TRUE(loop);
 
   // Need at least one entry, otherwise Run() exits immediately with false.
-  ASSERT_TRUE(loop.Subscribe<uorb::msg::orb_test>([](const orb_test_s &) {}));
+  ASSERT_TRUE(loop.Subscribe<umx::msg::umx_test>([](const umx_test_s &) {}));
 
   std::thread quitter([&] {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -131,9 +131,9 @@ TEST(EventLoopTest, QuitStopsLoopFromOtherThread) {
 // After Run() returns due to Quit(), calling Run() again resets quit_requested_
 // and the loop can be restarted.
 TEST(EventLoopTest, RunCanBeRestartedAfterQuit) {
-  uorb::EventLoop loop;
+  umx::EventLoop loop;
   ASSERT_TRUE(loop);
-  ASSERT_TRUE(loop.Subscribe<uorb::msg::orb_test>([](const orb_test_s &) {}));
+  ASSERT_TRUE(loop.Subscribe<umx::msg::umx_test>([](const umx_test_s &) {}));
 
   // First cycle: start Run, quit from another thread.
   std::thread quitter1([&] {
@@ -157,29 +157,29 @@ TEST(EventLoopTest, RunCanBeRestartedAfterQuit) {
 
 // Multiple subscribers on different topics each get their own callback.
 TEST(EventLoopTest, MultipleSubscriptionsDispatchIndependently) {
-  uorb::EventLoop loop;
+  umx::EventLoop loop;
   ASSERT_TRUE(loop);
 
   std::atomic<int> a_calls{0};
   std::atomic<int> b_calls{0};
 
-  ASSERT_TRUE(loop.Subscribe<uorb::msg::orb_test>(
-      [&](const orb_test_s &) { ++a_calls; }));
-  ASSERT_TRUE(loop.Subscribe<uorb::msg::orb_test_medium>(
-      [&](const orb_test_medium_s &) { ++b_calls; }));
+  ASSERT_TRUE(loop.Subscribe<umx::msg::umx_test>(
+      [&](const umx_test_s &) { ++a_calls; }));
+  ASSERT_TRUE(loop.Subscribe<umx::msg::umx_test_medium>(
+      [&](const umx_test_medium_s &) { ++b_calls; }));
 
   // Drain any pre-existing updates, then reset counters.
   DrainPendingEvents(loop);
   a_calls = 0;
   b_calls = 0;
 
-  uorb::PublicationData<uorb::msg::orb_test> pub_a;
-  uorb::PublicationData<uorb::msg::orb_test_medium> pub_b;
+  umx::PublicationData<umx::msg::umx_test> pub_a;
+  umx::PublicationData<umx::msg::umx_test_medium> pub_b;
 
   pub_a.data().val = 1;
-  ASSERT_EQ(pub_a.Publish(), ORB_OK);
+  ASSERT_EQ(pub_a.Publish(), UMX_OK);
   pub_b.data().val = 2;
-  ASSERT_EQ(pub_b.Publish(), ORB_OK);
+  ASSERT_EQ(pub_b.Publish(), UMX_OK);
 
   // Drain up to two events. A single RunOnce may return both, or we may need
   // two calls depending on scheduler behavior.
@@ -197,25 +197,25 @@ TEST(EventLoopTest, MultipleSubscriptionsDispatchIndependently) {
 // If this test leaks or crashes, sanitizers / later tests will catch it.
 TEST(EventLoopTest, DestructorCleansUpOwnedSubscriptions) {
   {
-    uorb::EventLoop loop;
+    umx::EventLoop loop;
     ASSERT_TRUE(loop);
-    ASSERT_TRUE(loop.Subscribe<uorb::msg::orb_test_medium>(
-        [](const orb_test_medium_s &) {}));
-    ASSERT_TRUE(loop.Subscribe<uorb::msg::orb_test>(
-        [](const orb_test_s &) {}));
+    ASSERT_TRUE(loop.Subscribe<umx::msg::umx_test_medium>(
+        [](const umx_test_medium_s &) {}));
+    ASSERT_TRUE(loop.Subscribe<umx::msg::umx_test>(
+        [](const umx_test_s &) {}));
     // Intentionally do not unregister: destructor should clean up.
   }
   // If we reach here without crashing or leaking, the destructor worked.
 }
 
 TEST(EventLoopTest, CallbackCanQuitLoop) {
-  uorb::EventLoop loop;
+  umx::EventLoop loop;
   ASSERT_TRUE(loop);
 
   std::atomic<int> call_count{0};
   bool armed = false;
-  ASSERT_TRUE(loop.Subscribe<uorb::msg::orb_test_large>(
-      [&](const orb_test_large_s &) {
+  ASSERT_TRUE(loop.Subscribe<umx::msg::umx_test_large>(
+      [&](const umx_test_large_s &) {
         if (!armed) return;
         ++call_count;
         loop.Quit();
@@ -226,9 +226,9 @@ TEST(EventLoopTest, CallbackCanQuitLoop) {
   armed = true;
   call_count = 0;
 
-  uorb::PublicationData<uorb::msg::orb_test_large> pub;
+  umx::PublicationData<umx::msg::umx_test_large> pub;
   pub.data().val = 808;
-  ASSERT_EQ(pub.Publish(), ORB_OK);
+  ASSERT_EQ(pub.Publish(), UMX_OK);
 
   EXPECT_EQ(loop.RunOnce(1000), 1);
   EXPECT_EQ(call_count.load(), 1);
@@ -236,7 +236,7 @@ TEST(EventLoopTest, CallbackCanQuitLoop) {
 }
 
 TEST(EventLoopTest, SubscriptionCannotBindToMultipleEventPolls) {
-  uorb::SubscriptionData<uorb::msg::orb_test> sub;
+  umx::SubscriptionData<umx::msg::umx_test> sub;
 
   umx_ev_t base_a = UMX_EV_INITIALIZER;
   ASSERT_EQ(umx_ev_create(&base_a), 0);
@@ -265,7 +265,7 @@ TEST(EventLoopTest, SubscriptionCannotBindToMultipleEventPolls) {
 // are ready, a single call can dispatch at most 32; subsequent calls pick up
 // the remainder.
 TEST(EventLoopTest, RunOnceExceedsReadyCapacity) {
-  uorb::EventLoop loop;
+  umx::EventLoop loop;
   ASSERT_TRUE(loop);
 
   constexpr int kNumSubs = 35;
@@ -274,16 +274,16 @@ TEST(EventLoopTest, RunOnceExceedsReadyCapacity) {
   // Subscribe 35 times to the same topic. Each Subscribe() creates an
   // independent subscriber with its own event source.
   for (int i = 0; i < kNumSubs; ++i) {
-    ASSERT_TRUE(loop.Subscribe<uorb::msg::orb_test>(
-        [&](const orb_test_s &) { ++call_count; }));
+    ASSERT_TRUE(loop.Subscribe<umx::msg::umx_test>(
+        [&](const umx_test_s &) { ++call_count; }));
   }
 
   DrainPendingEvents(loop);
   call_count = 0;
 
-  uorb::PublicationData<uorb::msg::orb_test> pub;
+  umx::PublicationData<umx::msg::umx_test> pub;
   pub.data().val = 1;
-  ASSERT_EQ(pub.Publish(), ORB_OK);
+  ASSERT_EQ(pub.Publish(), UMX_OK);
 
   // First RunOnce should return at most 32 (limited by ready[32]).
   int first = loop.RunOnce(100);
@@ -304,9 +304,9 @@ TEST(EventLoopTest, RunOnceExceedsReadyCapacity) {
 
 // Quit() is idempotent: calling it multiple times must be safe.
 TEST(EventLoopTest, QuitCalledMultipleTimes) {
-  uorb::EventLoop loop;
+  umx::EventLoop loop;
   ASSERT_TRUE(loop);
-  ASSERT_TRUE(loop.Subscribe<uorb::msg::orb_test>([](const orb_test_s &) {}));
+  ASSERT_TRUE(loop.Subscribe<umx::msg::umx_test>([](const umx_test_s &) {}));
 
   loop.Quit();
   loop.Quit();
@@ -320,14 +320,14 @@ TEST(EventLoopTest, QuitCalledMultipleTimes) {
 // Subscribe() does not check quit_requested_, so new entries can be added
 // even after Quit(). RunOnce must still return -1 (sticky).
 TEST(EventLoopTest, SubscribeAfterQuit) {
-  uorb::EventLoop loop;
+  umx::EventLoop loop;
   ASSERT_TRUE(loop);
-  ASSERT_TRUE(loop.Subscribe<uorb::msg::orb_test>([](const orb_test_s &) {}));
+  ASSERT_TRUE(loop.Subscribe<umx::msg::umx_test>([](const umx_test_s &) {}));
 
   loop.Quit();
 
   // Subscribe() should still succeed — it doesn't check quit_requested_.
-  EXPECT_TRUE(loop.Subscribe<uorb::msg::orb_test>([](const orb_test_s &) {}));
+  EXPECT_TRUE(loop.Subscribe<umx::msg::umx_test>([](const umx_test_s &) {}));
 
   // RunOnce must return -1 immediately (quit_requested_ is sticky).
   EXPECT_EQ(loop.RunOnce(0), -1);
@@ -337,16 +337,16 @@ TEST(EventLoopTest, SubscribeAfterQuit) {
 // A callback that re-publishes to the same topic. The re-published message
 // is delivered on the next RunOnce call.
 TEST(EventLoopTest, CallbackPublishesSameTopic) {
-  uorb::EventLoop loop;
+  umx::EventLoop loop;
   ASSERT_TRUE(loop);
 
   std::atomic<int> call_count{0};
   std::atomic<bool> already_republished{false};
 
-  ASSERT_TRUE(loop.Subscribe<uorb::msg::orb_test>([&](const orb_test_s &) {
+  ASSERT_TRUE(loop.Subscribe<umx::msg::umx_test>([&](const umx_test_s &) {
     ++call_count;
     if (!already_republished.exchange(true)) {
-      uorb::PublicationData<uorb::msg::orb_test> pub;
+      umx::PublicationData<umx::msg::umx_test> pub;
       pub.data().val = 99;
       pub.Publish();
     }
@@ -357,9 +357,9 @@ TEST(EventLoopTest, CallbackPublishesSameTopic) {
   already_republished = false;
 
   // Publish initial message.
-  uorb::PublicationData<uorb::msg::orb_test> pub;
+  umx::PublicationData<umx::msg::umx_test> pub;
   pub.data().val = 1;
-  ASSERT_EQ(pub.Publish(), ORB_OK);
+  ASSERT_EQ(pub.Publish(), UMX_OK);
 
   // First RunOnce dispatches the callback (count=1, re-publishes).
   EXPECT_EQ(loop.RunOnce(1000), 1);
@@ -377,32 +377,32 @@ TEST(EventLoopTest, CallbackPublishesSameTopic) {
 // another subscription. This is safe because EventPoll::Wait releases its
 // mutex before returning the ready array.
 TEST(EventLoopTest, CallbackCallsRunOnce) {
-  uorb::EventLoop loop;
+  umx::EventLoop loop;
   ASSERT_TRUE(loop);
 
   std::atomic<int> first_calls{0};
   std::atomic<int> second_calls{0};
 
-  ASSERT_TRUE(loop.Subscribe<uorb::msg::orb_test>([&](const orb_test_s &) {
+  ASSERT_TRUE(loop.Subscribe<umx::msg::umx_test>([&](const umx_test_s &) {
     ++first_calls;
     // Re-entrant call to drain any pending events on the second topic.
     loop.RunOnce(0);
   }));
-  ASSERT_TRUE(loop.Subscribe<uorb::msg::orb_test_medium>(
-      [&](const orb_test_medium_s &) { ++second_calls; }));
+  ASSERT_TRUE(loop.Subscribe<umx::msg::umx_test_medium>(
+      [&](const umx_test_medium_s &) { ++second_calls; }));
 
   DrainPendingEvents(loop);
   first_calls = 0;
   second_calls = 0;
 
   // Publish to both topics.
-  uorb::PublicationData<uorb::msg::orb_test> pub_a;
+  umx::PublicationData<umx::msg::umx_test> pub_a;
   pub_a.data().val = 1;
-  ASSERT_EQ(pub_a.Publish(), ORB_OK);
+  ASSERT_EQ(pub_a.Publish(), UMX_OK);
 
-  uorb::PublicationData<uorb::msg::orb_test_medium> pub_b;
+  umx::PublicationData<umx::msg::umx_test_medium> pub_b;
   pub_b.data().val = 2;
-  ASSERT_EQ(pub_b.Publish(), ORB_OK);
+  ASSERT_EQ(pub_b.Publish(), UMX_OK);
 
   // RunOnce dispatches the first callback, which calls RunOnce(0) to
   // dispatch the second callback.
@@ -415,23 +415,23 @@ TEST(EventLoopTest, CallbackCallsRunOnce) {
 // Stress test: 100 subscriptions to the same topic, single publish, all
 // callbacks must fire across multiple RunOnce(0) calls.
 TEST(EventLoopTest, ManySubscriptionsStress) {
-  uorb::EventLoop loop;
+  umx::EventLoop loop;
   ASSERT_TRUE(loop);
 
   constexpr int kNumSubs = 100;
   std::atomic<int> call_count{0};
 
   for (int i = 0; i < kNumSubs; ++i) {
-    ASSERT_TRUE(loop.Subscribe<uorb::msg::orb_test>(
-        [&](const orb_test_s &) { ++call_count; }));
+    ASSERT_TRUE(loop.Subscribe<umx::msg::umx_test>(
+        [&](const umx_test_s &) { ++call_count; }));
   }
 
   DrainPendingEvents(loop);
   call_count = 0;
 
-  uorb::PublicationData<uorb::msg::orb_test> pub;
+  umx::PublicationData<umx::msg::umx_test> pub;
   pub.data().val = 7;
-  ASSERT_EQ(pub.Publish(), ORB_OK);
+  ASSERT_EQ(pub.Publish(), UMX_OK);
 
   // Repeatedly call RunOnce(0) until no more events are ready.
   for (int i = 0; i < 10; ++i) {
@@ -444,22 +444,22 @@ TEST(EventLoopTest, ManySubscriptionsStress) {
 
 // Subscribe() accepts move-only callables (no std::function copyability requirement).
 TEST(EventLoopTest, SubscribeAcceptsMoveOnlyCallback) {
-  uorb::EventLoop loop;
+  umx::EventLoop loop;
   ASSERT_TRUE(loop);
 
   std::unique_ptr<int> state(new int(10));
   int observed = 0;
-  ASSERT_TRUE(loop.Subscribe<uorb::msg::orb_test>(
-      [ptr = std::move(state), &observed](const orb_test_s &msg) {
+  ASSERT_TRUE(loop.Subscribe<umx::msg::umx_test>(
+      [ptr = std::move(state), &observed](const umx_test_s &msg) {
         observed = msg.val + *ptr;
       }));
 
   DrainPendingEvents(loop);
   observed = 0;
 
-  uorb::PublicationData<uorb::msg::orb_test> pub;
+  umx::PublicationData<umx::msg::umx_test> pub;
   pub.data().val = 32;
-  ASSERT_EQ(pub.Publish(), ORB_OK);
+  ASSERT_EQ(pub.Publish(), UMX_OK);
 
   ASSERT_EQ(loop.RunOnce(100), 1);
   EXPECT_EQ(observed, 42);
@@ -470,7 +470,7 @@ TEST(EventLoopTest, SubscribeAcceptsMoveOnlyCallback) {
 // ---------------------------------------------------------------------------
 
 TEST(AsyncDispatcherTest, StartStopRestartAndOffPublisherThreadDelivery) {
-  uorb::AsyncDispatcher dispatcher;
+  umx::AsyncDispatcher dispatcher;
   ASSERT_TRUE(dispatcher);
   EXPECT_FALSE(dispatcher.IsRunning());
 
@@ -478,22 +478,22 @@ TEST(AsyncDispatcherTest, StartStopRestartAndOffPublisherThreadDelivery) {
   std::atomic<bool> on_different_thread{false};
   const std::thread::id main_tid = std::this_thread::get_id();
 
-  const auto tok = dispatcher.Subscribe<uorb::msg::orb_test_volatile>(
-      [&](const orb_test_volatile_s &msg) {
+  const auto tok = dispatcher.Subscribe<umx::msg::umx_test_volatile>(
+      [&](const umx_test_volatile_s &msg) {
         on_different_thread.store(std::this_thread::get_id() != main_tid,
                                   std::memory_order_release);
         received_val.store(msg.val, std::memory_order_release);
       });
-  ASSERT_NE(tok, uorb::AsyncDispatcher::kInvalidToken);
+  ASSERT_NE(tok, umx::AsyncDispatcher::kInvalidToken);
 
   ASSERT_TRUE(dispatcher.Start());
   EXPECT_TRUE(dispatcher.IsRunning());
   // Start() is idempotent.
   EXPECT_TRUE(dispatcher.Start());
 
-  orb_test_volatile_s sent{};
+  umx_test_volatile_s sent{};
   sent.val = 123;
-  ASSERT_EQ(uorb::publish<uorb::msg::orb_test_volatile>(sent), ORB_OK);
+  ASSERT_EQ(umx::publish<umx::msg::umx_test_volatile>(sent), UMX_OK);
 
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (received_val.load(std::memory_order_acquire) != 123 &&
@@ -512,7 +512,7 @@ TEST(AsyncDispatcherTest, StartStopRestartAndOffPublisherThreadDelivery) {
   EXPECT_TRUE(dispatcher.IsRunning());
 
   sent.val = 456;
-  ASSERT_EQ(uorb::publish<uorb::msg::orb_test_volatile>(sent), ORB_OK);
+  ASSERT_EQ(umx::publish<umx::msg::umx_test_volatile>(sent), UMX_OK);
   const auto deadline2 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (received_val.load(std::memory_order_acquire) != 456 &&
          std::chrono::steady_clock::now() < deadline2) {
@@ -526,26 +526,26 @@ TEST(AsyncDispatcherTest, StartStopRestartAndOffPublisherThreadDelivery) {
 // Re-publishing the same topic 100 times in a chain runs iteratively on the
 // dispatcher worker thread with O(1) stack depth and zero deadlocks.
 TEST(AsyncDispatcherTest, LongPublishChainRunsIterativelyWithoutDeadlock) {
-  uorb::AsyncDispatcher dispatcher;
+  umx::AsyncDispatcher dispatcher;
   ASSERT_TRUE(dispatcher);
   ASSERT_TRUE(dispatcher.Start());
 
   constexpr int kTarget = 100;
   std::atomic<int> count{0};
-  const auto tok = dispatcher.Subscribe<uorb::msg::orb_test_volatile>(
-      [&](const orb_test_volatile_s &msg) {
+  const auto tok = dispatcher.Subscribe<umx::msg::umx_test_volatile>(
+      [&](const umx_test_volatile_s &msg) {
         const int n = count.fetch_add(1, std::memory_order_acq_rel) + 1;
         if (n < kTarget) {
-          orb_test_volatile_s next = msg;
+          umx_test_volatile_s next = msg;
           next.val += 1;
-          EXPECT_EQ(uorb::publish<uorb::msg::orb_test_volatile>(next), ORB_OK);
+          EXPECT_EQ(umx::publish<umx::msg::umx_test_volatile>(next), UMX_OK);
         }
       });
-  ASSERT_NE(tok, uorb::AsyncDispatcher::kInvalidToken);
+  ASSERT_NE(tok, umx::AsyncDispatcher::kInvalidToken);
 
-  orb_test_volatile_s start_msg{};
+  umx_test_volatile_s start_msg{};
   start_msg.val = 1;
-  ASSERT_EQ(uorb::publish<uorb::msg::orb_test_volatile>(start_msg), ORB_OK);
+  ASSERT_EQ(umx::publish<umx::msg::umx_test_volatile>(start_msg), UMX_OK);
 
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
   while (count.load(std::memory_order_acquire) < kTarget &&
@@ -559,7 +559,7 @@ TEST(AsyncDispatcherTest, LongPublishChainRunsIterativelyWithoutDeadlock) {
 // returning, and self-Unsubscribe() + dynamic Subscribe() inside a callback must
 // work without deadlocking.
 TEST(AsyncDispatcherTest, CrossThreadDrainAndSelfUnsubscribeInsideCallback) {
-  uorb::AsyncDispatcher dispatcher;
+  umx::AsyncDispatcher dispatcher;
   ASSERT_TRUE(dispatcher);
   ASSERT_TRUE(dispatcher.Start());
 
@@ -568,18 +568,18 @@ TEST(AsyncDispatcherTest, CrossThreadDrainAndSelfUnsubscribeInsideCallback) {
   std::atomic<bool> finished{false};
   int *captured_state = new int(77);
 
-  const auto slow_tok = dispatcher.Subscribe<uorb::msg::orb_test_volatile>(
-      [&](const orb_test_volatile_s &) {
+  const auto slow_tok = dispatcher.Subscribe<umx::msg::umx_test_volatile>(
+      [&](const umx_test_volatile_s &) {
         entered.store(true, std::memory_order_release);
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
         EXPECT_EQ(*captured_state, 77);
         finished.store(true, std::memory_order_release);
       });
-  ASSERT_NE(slow_tok, uorb::AsyncDispatcher::kInvalidToken);
+  ASSERT_NE(slow_tok, umx::AsyncDispatcher::kInvalidToken);
 
-  orb_test_volatile_s m{};
+  umx_test_volatile_s m{};
   m.val = 1;
-  ASSERT_EQ(uorb::publish<uorb::msg::orb_test_volatile>(m), ORB_OK);
+  ASSERT_EQ(umx::publish<umx::msg::umx_test_volatile>(m), UMX_OK);
 
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (!entered.load(std::memory_order_acquire) &&
@@ -592,26 +592,26 @@ TEST(AsyncDispatcherTest, CrossThreadDrainAndSelfUnsubscribeInsideCallback) {
   delete captured_state;
 
   // 2) Self-Unsubscribe + dynamic Subscribe from inside a callback
-  std::atomic<uorb::AsyncDispatcher::Token> self_tok{uorb::AsyncDispatcher::kInvalidToken};
+  std::atomic<umx::AsyncDispatcher::Token> self_tok{umx::AsyncDispatcher::kInvalidToken};
   std::atomic<int> first_calls{0};
   std::atomic<int> second_calls{0};
 
-  const auto tok = dispatcher.Subscribe<uorb::msg::orb_test_volatile>(
-      [&](const orb_test_volatile_s &) {
+  const auto tok = dispatcher.Subscribe<umx::msg::umx_test_volatile>(
+      [&](const umx_test_volatile_s &) {
         first_calls.fetch_add(1, std::memory_order_acq_rel);
         const auto t = self_tok.load(std::memory_order_acquire);
         EXPECT_TRUE(dispatcher.Unsubscribe(t));
-        const auto next_tok = dispatcher.Subscribe<uorb::msg::orb_test_volatile>(
-            [&](const orb_test_volatile_s &) {
+        const auto next_tok = dispatcher.Subscribe<umx::msg::umx_test_volatile>(
+            [&](const umx_test_volatile_s &) {
               second_calls.fetch_add(1, std::memory_order_acq_rel);
             });
-        EXPECT_NE(next_tok, uorb::AsyncDispatcher::kInvalidToken);
+        EXPECT_NE(next_tok, umx::AsyncDispatcher::kInvalidToken);
       });
-  ASSERT_NE(tok, uorb::AsyncDispatcher::kInvalidToken);
+  ASSERT_NE(tok, umx::AsyncDispatcher::kInvalidToken);
   self_tok.store(tok, std::memory_order_release);
 
   m.val = 2;
-  ASSERT_EQ(uorb::publish<uorb::msg::orb_test_volatile>(m), ORB_OK);
+  ASSERT_EQ(umx::publish<umx::msg::umx_test_volatile>(m), UMX_OK);
   const auto deadline2 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (first_calls.load(std::memory_order_acquire) < 1 &&
          std::chrono::steady_clock::now() < deadline2) {
@@ -623,7 +623,7 @@ TEST(AsyncDispatcherTest, CrossThreadDrainAndSelfUnsubscribeInsideCallback) {
   // then publish again: only the dynamically subscribed callback should fire.
   std::this_thread::sleep_for(std::chrono::milliseconds(10));
   m.val = 3;
-  ASSERT_EQ(uorb::publish<uorb::msg::orb_test_volatile>(m), ORB_OK);
+  ASSERT_EQ(umx::publish<umx::msg::umx_test_volatile>(m), UMX_OK);
   const auto deadline3 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (second_calls.load(std::memory_order_acquire) < 1 &&
          std::chrono::steady_clock::now() < deadline3) {
@@ -637,24 +637,24 @@ TEST(AsyncDispatcherTest, CrossThreadDrainAndSelfUnsubscribeInsideCallback) {
 // exited worker thread and restart cleanly; concurrent Start()/Stop() calls
 // must serialize without spawning duplicate workers or corrupting state.
 TEST(AsyncDispatcherTest, SelfStopInsideCallbackThenRestartAndConcurrentStartStop) {
-  uorb::AsyncDispatcher dispatcher;
+  umx::AsyncDispatcher dispatcher;
   ASSERT_TRUE(dispatcher);
   ASSERT_TRUE(dispatcher.Start());
 
   std::atomic<int> received{0};
   std::atomic<bool> stop_on_next{true};
-  const auto tok = dispatcher.Subscribe<uorb::msg::orb_test_volatile>(
-      [&](const orb_test_volatile_s &msg) {
+  const auto tok = dispatcher.Subscribe<umx::msg::umx_test_volatile>(
+      [&](const umx_test_volatile_s &msg) {
         received.store(msg.val, std::memory_order_release);
         if (stop_on_next.exchange(false, std::memory_order_acq_rel)) {
           dispatcher.Stop();
         }
       });
-  ASSERT_NE(tok, uorb::AsyncDispatcher::kInvalidToken);
+  ASSERT_NE(tok, umx::AsyncDispatcher::kInvalidToken);
 
-  orb_test_volatile_s m{};
+  umx_test_volatile_s m{};
   m.val = 11;
-  ASSERT_EQ(uorb::publish<uorb::msg::orb_test_volatile>(m), ORB_OK);
+  ASSERT_EQ(umx::publish<umx::msg::umx_test_volatile>(m), UMX_OK);
 
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (dispatcher.IsRunning() && std::chrono::steady_clock::now() < deadline) {
@@ -669,7 +669,7 @@ TEST(AsyncDispatcherTest, SelfStopInsideCallbackThenRestartAndConcurrentStartSto
   EXPECT_TRUE(dispatcher.IsRunning());
 
   m.val = 22;
-  ASSERT_EQ(uorb::publish<uorb::msg::orb_test_volatile>(m), ORB_OK);
+  ASSERT_EQ(umx::publish<umx::msg::umx_test_volatile>(m), UMX_OK);
   const auto deadline2 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (received.load(std::memory_order_acquire) != 22 &&
          std::chrono::steady_clock::now() < deadline2) {
@@ -692,9 +692,9 @@ TEST(AsyncDispatcherTest, SelfStopInsideCallbackThenRestartAndConcurrentStartSto
   });
   std::thread t3([&]() {
     for (int i = 0; i < 20; ++i) {
-      orb_test_volatile_s msg{};
+      umx_test_volatile_s msg{};
       msg.val = 100 + i;
-      uorb::publish<uorb::msg::orb_test_volatile>(msg);
+      umx::publish<umx::msg::umx_test_volatile>(msg);
       std::this_thread::yield();
     }
   });
@@ -706,7 +706,7 @@ TEST(AsyncDispatcherTest, SelfStopInsideCallbackThenRestartAndConcurrentStartSto
   ASSERT_TRUE(dispatcher.Start());
   EXPECT_TRUE(dispatcher.IsRunning());
   m.val = 999;
-  ASSERT_EQ(uorb::publish<uorb::msg::orb_test_volatile>(m), ORB_OK);
+  ASSERT_EQ(umx::publish<umx::msg::umx_test_volatile>(m), UMX_OK);
   const auto deadline3 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (received.load(std::memory_order_acquire) != 999 &&
          std::chrono::steady_clock::now() < deadline3) {
@@ -720,7 +720,7 @@ TEST(AsyncDispatcherTest, SelfStopInsideCallbackThenRestartAndConcurrentStartSto
 }
 
 TEST(AsyncDispatcherTest, ScopedSubscriptionAutoUnsubscribesMoveAndRelease) {
-  uorb::AsyncDispatcher dispatcher;
+  umx::AsyncDispatcher dispatcher;
   ASSERT_TRUE(dispatcher);
   ASSERT_TRUE(dispatcher.Start());
 
@@ -729,8 +729,8 @@ TEST(AsyncDispatcherTest, ScopedSubscriptionAutoUnsubscribesMoveAndRelease) {
   std::atomic<bool> cb_done{false};
 
   {
-    auto guard = dispatcher.SubscribeScoped<uorb::msg::orb_test_volatile>(
-        [&](const orb_test_volatile_s &) {
+    auto guard = dispatcher.SubscribeScoped<umx::msg::umx_test_volatile>(
+        [&](const umx_test_volatile_s &) {
           in_cb.store(true, std::memory_order_release);
           std::this_thread::sleep_for(std::chrono::milliseconds(20));
           calls.fetch_add(1, std::memory_order_acq_rel);
@@ -738,23 +738,23 @@ TEST(AsyncDispatcherTest, ScopedSubscriptionAutoUnsubscribesMoveAndRelease) {
         });
     ASSERT_TRUE(guard);
     const auto tok = guard.token();
-    EXPECT_NE(tok, uorb::AsyncDispatcher::kInvalidToken);
+    EXPECT_NE(tok, umx::AsyncDispatcher::kInvalidToken);
 
     // Move construction & move assignment transfer ownership cleanly.
-    uorb::AsyncDispatcher::ScopedSubscription moved(std::move(guard));
+    umx::AsyncDispatcher::ScopedSubscription moved(std::move(guard));
     EXPECT_FALSE(guard);
     EXPECT_TRUE(moved);
     EXPECT_EQ(moved.token(), tok);
 
-    uorb::AsyncDispatcher::ScopedSubscription assigned;
+    umx::AsyncDispatcher::ScopedSubscription assigned;
     EXPECT_FALSE(assigned);
     assigned = std::move(moved);
     EXPECT_FALSE(moved);
     EXPECT_TRUE(assigned);
 
-    orb_test_volatile_s m{};
+    umx_test_volatile_s m{};
     m.val = 1;
-    ASSERT_EQ(uorb::publish<uorb::msg::orb_test_volatile>(m), ORB_OK);
+    ASSERT_EQ(umx::publish<umx::msg::umx_test_volatile>(m), UMX_OK);
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (!in_cb.load(std::memory_order_acquire) &&
@@ -769,25 +769,25 @@ TEST(AsyncDispatcherTest, ScopedSubscriptionAutoUnsubscribesMoveAndRelease) {
   EXPECT_EQ(calls.load(std::memory_order_acquire), 1);
 
   // Subsequent publishes must not trigger the unsubscribed callback.
-  orb_test_volatile_s m2{};
+  umx_test_volatile_s m2{};
   m2.val = 2;
-  ASSERT_EQ(uorb::publish<uorb::msg::orb_test_volatile>(m2), ORB_OK);
+  ASSERT_EQ(umx::publish<umx::msg::umx_test_volatile>(m2), UMX_OK);
   std::this_thread::sleep_for(std::chrono::milliseconds(15));
   EXPECT_EQ(calls.load(std::memory_order_acquire), 1);
 
   // Release() detaches without unsubscribing.
   std::atomic<int> released_calls{0};
-  uorb::AsyncDispatcher::Token raw_tok = uorb::AsyncDispatcher::kInvalidToken;
+  umx::AsyncDispatcher::Token raw_tok = umx::AsyncDispatcher::kInvalidToken;
   {
-    auto guard2 = dispatcher.SubscribeScoped<uorb::msg::orb_test_volatile>(
-        [&](const orb_test_volatile_s &) {
+    auto guard2 = dispatcher.SubscribeScoped<umx::msg::umx_test_volatile>(
+        [&](const umx_test_volatile_s &) {
           released_calls.fetch_add(1, std::memory_order_acq_rel);
         });
     ASSERT_TRUE(guard2);
     raw_tok = guard2.Release();
     EXPECT_FALSE(guard2);
   }
-  ASSERT_EQ(uorb::publish<uorb::msg::orb_test_volatile>(m2), ORB_OK);
+  ASSERT_EQ(umx::publish<umx::msg::umx_test_volatile>(m2), UMX_OK);
   const auto deadline2 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (released_calls.load(std::memory_order_acquire) < 1 &&
          std::chrono::steady_clock::now() < deadline2) {
@@ -801,13 +801,13 @@ TEST(AsyncDispatcherTest, ScopedSubscriptionAutoUnsubscribesMoveAndRelease) {
 TEST(AsyncDispatcherTest, ThreadConfigAndConsumePolicies) {
   // 1) ThreadConfig: custom thread name and stack size.
   {
-    uorb::AsyncDispatcher dispatcher;
+    umx::AsyncDispatcher dispatcher;
     ASSERT_TRUE(dispatcher);
 
     std::atomic<bool> checked_name{false};
     char observed_name[32]{};
-    auto guard = dispatcher.SubscribeScoped<uorb::msg::orb_test_volatile>(
-        [&](const orb_test_volatile_s &) {
+    auto guard = dispatcher.SubscribeScoped<umx::msg::umx_test_volatile>(
+        [&](const umx_test_volatile_s &) {
 #if defined(__APPLE__) || defined(__linux__)
           pthread_getname_np(pthread_self(), observed_name, sizeof(observed_name));
 #endif
@@ -815,14 +815,14 @@ TEST(AsyncDispatcherTest, ThreadConfigAndConsumePolicies) {
         });
     ASSERT_TRUE(guard);
 
-    uorb::AsyncDispatcher::ThreadConfig cfg;
-    cfg.name = "uorb_worker";
+    umx::AsyncDispatcher::ThreadConfig cfg;
+    cfg.name = "umx_worker";
     cfg.stack_size = 256 * 1024;
     ASSERT_TRUE(dispatcher.Start(cfg));
 
-    orb_test_volatile_s m{};
+    umx_test_volatile_s m{};
     m.val = 7;
-    ASSERT_EQ(uorb::publish<uorb::msg::orb_test_volatile>(m), ORB_OK);
+    ASSERT_EQ(umx::publish<umx::msg::umx_test_volatile>(m), UMX_OK);
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (!checked_name.load(std::memory_order_acquire) &&
@@ -831,55 +831,55 @@ TEST(AsyncDispatcherTest, ThreadConfigAndConsumePolicies) {
     }
     EXPECT_TRUE(checked_name.load());
 #if defined(__APPLE__) || defined(__linux__)
-    EXPECT_STREQ(observed_name, "uorb_worker");
+    EXPECT_STREQ(observed_name, "umx_worker");
 #endif
     dispatcher.Stop();
   }
 
-  // 2) ConsumePolicy::kLatestOnly vs kDrainAll on a queued topic (orb_test_queue_poll).
+  // 2) ConsumePolicy::kLatestOnly vs kDrainAll on a queued topic (umx_test_queue_poll).
   {
-    uorb::AsyncDispatcher dispatcher;
+    umx::AsyncDispatcher dispatcher;
     ASSERT_TRUE(dispatcher);
 
     // Subscribe BEFORE Start() so queued samples accumulate cleanly before the first wakeup.
     std::atomic<int> latest_calls{0};
     std::atomic<int> latest_val{0};
-    auto latest_guard = dispatcher.SubscribeScoped<uorb::msg::orb_test_queue_poll>(
-        [&](const orb_test_queue_poll_s &msg) {
+    auto latest_guard = dispatcher.SubscribeScoped<umx::msg::umx_test_queue_poll>(
+        [&](const umx_test_queue_poll_s &msg) {
           latest_val.store(msg.val, std::memory_order_release);
           latest_calls.fetch_add(1, std::memory_order_acq_rel);
         },
-        0, uorb::AsyncDispatcher::ConsumePolicy::kLatestOnly);
+        0, umx::AsyncDispatcher::ConsumePolicy::kLatestOnly);
     ASSERT_TRUE(latest_guard);
 
     std::vector<int> drained_vals;
     std::atomic<int> drain_count{0};
-    auto drain_guard = dispatcher.SubscribeScoped<uorb::msg::orb_test_queue_poll>(
-        [&](const orb_test_queue_poll_s &msg) {
+    auto drain_guard = dispatcher.SubscribeScoped<umx::msg::umx_test_queue_poll>(
+        [&](const umx_test_queue_poll_s &msg) {
           drained_vals.push_back(msg.val);
           drain_count.fetch_add(1, std::memory_order_acq_rel);
         },
-        0, uorb::AsyncDispatcher::ConsumePolicy::kDrainAll);
+        0, umx::AsyncDispatcher::ConsumePolicy::kDrainAll);
     ASSERT_TRUE(drain_guard);
 
     // Self-unsubscribe mid-drain under kDrainAll must stop immediately after 1st sample.
     std::atomic<int> stop_drain_calls{0};
-    std::atomic<uorb::AsyncDispatcher::Token> stop_drain_tok{
-        uorb::AsyncDispatcher::kInvalidToken};
-    const auto tok = dispatcher.Subscribe<uorb::msg::orb_test_queue_poll>(
-        [&](const orb_test_queue_poll_s &) {
+    std::atomic<umx::AsyncDispatcher::Token> stop_drain_tok{
+        umx::AsyncDispatcher::kInvalidToken};
+    const auto tok = dispatcher.Subscribe<umx::msg::umx_test_queue_poll>(
+        [&](const umx_test_queue_poll_s &) {
           stop_drain_calls.fetch_add(1, std::memory_order_acq_rel);
           dispatcher.Unsubscribe(stop_drain_tok.load(std::memory_order_acquire));
         },
-        0, uorb::AsyncDispatcher::ConsumePolicy::kDrainAll);
-    ASSERT_NE(tok, uorb::AsyncDispatcher::kInvalidToken);
+        0, umx::AsyncDispatcher::ConsumePolicy::kDrainAll);
+    ASSERT_NE(tok, umx::AsyncDispatcher::kInvalidToken);
     stop_drain_tok.store(tok, std::memory_order_release);
 
     // Publish 4 samples into the queue before starting the worker.
     for (int v = 1; v <= 4; ++v) {
-      orb_test_queue_poll_s q{};
+      umx_test_queue_poll_s q{};
       q.val = v;
-      ASSERT_EQ(uorb::publish<uorb::msg::orb_test_queue_poll>(q), ORB_OK);
+      ASSERT_EQ(umx::publish<umx::msg::umx_test_queue_poll>(q), UMX_OK);
     }
 
     ASSERT_TRUE(dispatcher.Start());
@@ -913,12 +913,12 @@ TEST(AsyncDispatcherTest, ThreadConfigAndConsumePolicies) {
 }
 
 TEST(AsyncDispatcherTest, TimersPeriodicOneShotSelfUnsubscribeAndScoped) {
-  uorb::AsyncDispatcher dispatcher;
+  umx::AsyncDispatcher dispatcher;
   ASSERT_TRUE(dispatcher);
   ASSERT_TRUE(dispatcher.Start());
 
   // Invalid period rejected.
-  EXPECT_EQ(dispatcher.AddTimer(0, []() {}), uorb::AsyncDispatcher::kInvalidToken);
+  EXPECT_EQ(dispatcher.AddTimer(0, []() {}), umx::AsyncDispatcher::kInvalidToken);
 
   // One-shot timer fires once.
   std::atomic<int> oneshot_calls{0};
@@ -928,7 +928,7 @@ TEST(AsyncDispatcherTest, TimersPeriodicOneShotSelfUnsubscribeAndScoped) {
 
   // Periodic timer that self-unsubscribes after 3 ticks.
   std::atomic<int> periodic_calls{0};
-  std::atomic<uorb::AsyncDispatcher::Token> self_tok{uorb::AsyncDispatcher::kInvalidToken};
+  std::atomic<umx::AsyncDispatcher::Token> self_tok{umx::AsyncDispatcher::kInvalidToken};
   const auto tok = dispatcher.AddTimer(
       15,
       [&]() {
@@ -938,7 +938,7 @@ TEST(AsyncDispatcherTest, TimersPeriodicOneShotSelfUnsubscribeAndScoped) {
         }
       },
       true);
-  ASSERT_NE(tok, uorb::AsyncDispatcher::kInvalidToken);
+  ASSERT_NE(tok, umx::AsyncDispatcher::kInvalidToken);
   self_tok.store(tok, std::memory_order_release);
 
   // Scoped periodic timer cancelled by scope exit.
@@ -972,35 +972,35 @@ TEST(EventLoopTest, UnsubscribeAddTimerAndMemberFunctionBinding) {
     int last_val{0};
     int msg_calls{0};
     int timer_ticks{0};
-    void OnMsg(const orb_test_volatile_s &m) {
+    void OnMsg(const umx_test_volatile_s &m) {
       last_val = m.val;
       ++msg_calls;
     }
     void OnTick() { ++timer_ticks; }
   };
 
-  uorb::EventLoop loop;
+  umx::EventLoop loop;
   ASSERT_TRUE(loop);
   Receiver recv;
 
-  const auto msg_tok = loop.Subscribe<uorb::msg::orb_test_volatile>(&Receiver::OnMsg, &recv);
-  ASSERT_NE(msg_tok, uorb::EventLoop::kInvalidToken);
+  const auto msg_tok = loop.Subscribe<umx::msg::umx_test_volatile>(&Receiver::OnMsg, &recv);
+  ASSERT_NE(msg_tok, umx::EventLoop::kInvalidToken);
   const auto timer_tok = loop.AddTimer(15, &Receiver::OnTick, &recv, true);
-  ASSERT_NE(timer_tok, uorb::EventLoop::kInvalidToken);
+  ASSERT_NE(timer_tok, umx::EventLoop::kInvalidToken);
 
   // Self-unsubscribing callback.
   int self_calls = 0;
-  uorb::EventLoop::Token self_tok = uorb::EventLoop::kInvalidToken;
-  self_tok = loop.Subscribe<uorb::msg::orb_test_volatile>(
-      [&](const orb_test_volatile_s &) {
+  umx::EventLoop::Token self_tok = umx::EventLoop::kInvalidToken;
+  self_tok = loop.Subscribe<umx::msg::umx_test_volatile>(
+      [&](const umx_test_volatile_s &) {
         ++self_calls;
         EXPECT_TRUE(loop.Unsubscribe(self_tok));
       });
-  ASSERT_NE(self_tok, uorb::EventLoop::kInvalidToken);
+  ASSERT_NE(self_tok, umx::EventLoop::kInvalidToken);
 
-  orb_test_volatile_s m{};
+  umx_test_volatile_s m{};
   m.val = 55;
-  ASSERT_EQ(uorb::publish<uorb::msg::orb_test_volatile>(m), ORB_OK);
+  ASSERT_EQ(umx::publish<umx::msg::umx_test_volatile>(m), UMX_OK);
   EXPECT_GE(loop.RunOnce(100), 1);
   EXPECT_EQ(recv.last_val, 55);
   EXPECT_EQ(recv.msg_calls, 1);
@@ -1008,7 +1008,7 @@ TEST(EventLoopTest, UnsubscribeAddTimerAndMemberFunctionBinding) {
 
   // Publish again: self-unsubscribed callback must not fire; member callback still fires.
   m.val = 66;
-  ASSERT_EQ(uorb::publish<uorb::msg::orb_test_volatile>(m), ORB_OK);
+  ASSERT_EQ(umx::publish<umx::msg::umx_test_volatile>(m), UMX_OK);
   EXPECT_GE(loop.RunOnce(100), 1);
   EXPECT_EQ(recv.last_val, 66);
   EXPECT_EQ(recv.msg_calls, 2);
@@ -1026,25 +1026,25 @@ TEST(AsyncDispatcherTest, MemberFunctionBindingForTopicsAndTimers) {
   struct Handler {
     std::atomic<int> msg_val{0};
     std::atomic<int> ticks{0};
-    void OnMsg(const orb_test_volatile_s &m) {
+    void OnMsg(const umx_test_volatile_s &m) {
       msg_val.store(m.val, std::memory_order_release);
     }
     void OnTimer() { ticks.fetch_add(1, std::memory_order_acq_rel); }
   };
 
-  uorb::AsyncDispatcher dispatcher;
+  umx::AsyncDispatcher dispatcher;
   ASSERT_TRUE(dispatcher);
   ASSERT_TRUE(dispatcher.Start());
 
   Handler h;
-  auto msg_guard = dispatcher.SubscribeScoped<uorb::msg::orb_test_volatile>(&Handler::OnMsg, &h);
+  auto msg_guard = dispatcher.SubscribeScoped<umx::msg::umx_test_volatile>(&Handler::OnMsg, &h);
   auto timer_guard = dispatcher.AddTimerScoped(15, &Handler::OnTimer, &h, true);
   ASSERT_TRUE(msg_guard);
   ASSERT_TRUE(timer_guard);
 
-  orb_test_volatile_s m{};
+  umx_test_volatile_s m{};
   m.val = 88;
-  ASSERT_EQ(uorb::publish<uorb::msg::orb_test_volatile>(m), ORB_OK);
+  ASSERT_EQ(umx::publish<umx::msg::umx_test_volatile>(m), UMX_OK);
 
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while ((h.msg_val.load(std::memory_order_acquire) != 88 ||
@@ -1061,45 +1061,45 @@ TEST(AsyncDispatcherTest, MemberFunctionBindingForTopicsAndTimers) {
 }
 
 TEST(EventLoopTest, ConsumePoliciesSingleLatestOnlyAndDrainAll) {
-  static_assert(std::is_same<uorb::EventLoop::ConsumePolicy, uorb::ConsumePolicy>::value,
-                "EventLoop::ConsumePolicy must alias uorb::ConsumePolicy");
-  static_assert(std::is_same<uorb::AsyncDispatcher::ConsumePolicy, uorb::ConsumePolicy>::value,
-                "AsyncDispatcher::ConsumePolicy must alias uorb::ConsumePolicy");
+  static_assert(std::is_same<umx::EventLoop::ConsumePolicy, umx::ConsumePolicy>::value,
+                "EventLoop::ConsumePolicy must alias umx::ConsumePolicy");
+  static_assert(std::is_same<umx::AsyncDispatcher::ConsumePolicy, umx::ConsumePolicy>::value,
+                "AsyncDispatcher::ConsumePolicy must alias umx::ConsumePolicy");
 
-  uorb::EventLoop loop;
+  umx::EventLoop loop;
   ASSERT_TRUE(loop);
 
   std::vector<int> single_vals;
   std::vector<int> latest_vals;
   std::vector<int> drain_vals;
-  uorb::EventLoop::Token self_unsub_tok = uorb::EventLoop::kInvalidToken;
+  umx::EventLoop::Token self_unsub_tok = umx::EventLoop::kInvalidToken;
   int self_unsub_calls = 0;
 
-  ASSERT_NE(loop.Subscribe<uorb::msg::orb_test_volatile>(
-                [&](const orb_test_volatile_s &m) { single_vals.push_back(m.val); }, 0,
-                uorb::ConsumePolicy::kSingle),
-            uorb::EventLoop::kInvalidToken);
-  ASSERT_NE(loop.Subscribe<uorb::msg::orb_test_volatile>(
-                [&](const orb_test_volatile_s &m) { latest_vals.push_back(m.val); }, 0,
-                uorb::ConsumePolicy::kLatestOnly),
-            uorb::EventLoop::kInvalidToken);
-  ASSERT_NE(loop.Subscribe<uorb::msg::orb_test_volatile>(
-                [&](const orb_test_volatile_s &m) { drain_vals.push_back(m.val); }, 0,
-                uorb::ConsumePolicy::kDrainAll),
-            uorb::EventLoop::kInvalidToken);
-  self_unsub_tok = loop.Subscribe<uorb::msg::orb_test_volatile>(
-      [&](const orb_test_volatile_s &) {
+  ASSERT_NE(loop.Subscribe<umx::msg::umx_test_volatile>(
+                [&](const umx_test_volatile_s &m) { single_vals.push_back(m.val); }, 0,
+                umx::ConsumePolicy::kSingle),
+            umx::EventLoop::kInvalidToken);
+  ASSERT_NE(loop.Subscribe<umx::msg::umx_test_volatile>(
+                [&](const umx_test_volatile_s &m) { latest_vals.push_back(m.val); }, 0,
+                umx::ConsumePolicy::kLatestOnly),
+            umx::EventLoop::kInvalidToken);
+  ASSERT_NE(loop.Subscribe<umx::msg::umx_test_volatile>(
+                [&](const umx_test_volatile_s &m) { drain_vals.push_back(m.val); }, 0,
+                umx::ConsumePolicy::kDrainAll),
+            umx::EventLoop::kInvalidToken);
+  self_unsub_tok = loop.Subscribe<umx::msg::umx_test_volatile>(
+      [&](const umx_test_volatile_s &) {
         ++self_unsub_calls;
         loop.Unsubscribe(self_unsub_tok);
       },
-      0, uorb::ConsumePolicy::kDrainAll);
-  ASSERT_NE(self_unsub_tok, uorb::EventLoop::kInvalidToken);
+      0, umx::ConsumePolicy::kDrainAll);
+  ASSERT_NE(self_unsub_tok, umx::EventLoop::kInvalidToken);
 
   // Publish 4 samples into the depth-4 volatile queue before calling RunOnce().
   for (int i = 1; i <= 4; ++i) {
-    orb_test_volatile_s m{};
+    umx_test_volatile_s m{};
     m.val = i;
-    ASSERT_EQ(uorb::publish<uorb::msg::orb_test_volatile>(m), ORB_OK);
+    ASSERT_EQ(umx::publish<umx::msg::umx_test_volatile>(m), UMX_OK);
   }
 
   ASSERT_EQ(loop.RunOnce(100), 4);
@@ -1123,4 +1123,4 @@ TEST(EventLoopTest, ConsumePoliciesSingleLatestOnlyAndDrainAll) {
   EXPECT_EQ(self_unsub_calls, 1);
 }
 
-}  // namespace uORBTest
+}  // namespace UmxTest

@@ -1,0 +1,73 @@
+#pragma once
+
+#include <umx/subscription.h>
+#include <umx/umx.h>
+
+namespace umx {
+
+/**
+ * Subscription wrapper that throttles updates by a minimum time interval.
+ *
+ * Use this when a publisher may update faster than the consumer needs. The
+ * subscription still tracks the latest topic data, but Update() returns true no
+ * more often than the configured interval.
+ */
+template <const umx_metadata &meta>
+class SubscriptionInterval
+    : public detail::SubscriptionBase<meta, SubscriptionInterval<meta>> {
+  using Base = detail::SubscriptionBase<meta, SubscriptionInterval<meta>>;
+
+ private:
+  template <typename Tp>
+  static constexpr Tp constrain(Tp val, Tp min_val, Tp max_val) {
+    return (val < min_val) ? min_val : ((val > max_val) ? max_val : val);
+  }
+
+ public:
+  using ValueType = typename msg::TypeMap<meta>::type;
+
+  /**
+   * Constructor
+   *
+   * @param interval_us The requested maximum update interval in microseconds.
+   * @param instance The instance for multi sub.
+   */
+  explicit SubscriptionInterval(uint32_t interval_us = 0, uint8_t instance = 0) noexcept
+      : Base(instance), interval_us_(interval_us) {}
+
+  /// Check if there is a new update, throttled by the configured interval.
+  bool Updated() {
+    return Base::Updated() &&
+           (umx_elapsed_time_us(last_update_) >= interval_us_);
+  }
+
+  /// Copy the struct and update the throttle timestamp.
+  bool Copy(ValueType *dst) {
+    if (Base::Copy(dst)) {
+      last_update_ = CalculateNextUpdateTime(last_update_, interval_us_, umx_absolute_time_us());
+      return true;
+    }
+    return false;
+  }
+  bool Copy(ValueType &dst) { return Copy(&dst); }
+
+  uint32_t interval_us() const { return interval_us_; }
+  uint32_t interval_ms() const { return interval_us_ / 1000; }
+  void set_interval_us(uint32_t interval_us) { interval_us_ = interval_us; }
+  void set_interval_ms(uint32_t interval_ms) { interval_us_ = interval_ms * 1000; }
+
+ protected:
+  static constexpr umx_abstime_us CalculateNextUpdateTime(umx_abstime_us last_update,
+                                                          uint32_t interval_us,
+                                                          umx_abstime_us now) {
+    const umx_abstime_us interval = interval_us;
+    const umx_abstime_us minimum_update_time = now > interval ? now - interval : now;
+
+    return constrain(last_update + interval, minimum_update_time, now);
+  }
+
+  umx_abstime_us last_update_{0};  // last update in microseconds
+  uint32_t interval_us_{0};        // maximum update interval in microseconds
+};
+
+}  // namespace umx

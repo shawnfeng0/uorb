@@ -1,21 +1,21 @@
-# 添加uORB库到项目中
+# 添加UMX库到项目中
 
-有两种常见方式可以在项目中使用 uORB：
+有两种常见方式可以在项目中使用 UMX：
 
-* [构建并安装 uORB](#构建并安装-uorb)：适合在外部项目中消费已安装的头文件和库。
-* [从源代码构建 uORB](#从源代码构建uorb)：适合把 uORB 作为子目录引入，并和你的项目一起调试。
+* [构建并安装 UMX](#构建并安装-umx)：适合在外部项目中消费已安装的头文件和库。
+* [从源代码构建 UMX](#从源代码构建umx)：适合把 UMX 作为子目录引入，并和你的项目一起调试。
 
-## 构建并安装 uORB
+## 构建并安装 UMX
 
-建议在源码目录之外构建 uORB，让生成文件留在 build 目录：
+建议在源码目录之外构建 UMX，让生成文件留在 build 目录：
 
 ```shell
-mkdir uorb-build
-cd uorb-build
+mkdir umx-build
+cd umx-build
 cmake -DCMAKE_C_COMPILER=clang     \
         -DCMAKE_CXX_COMPILER=clang++ \
         -DCMAKE_INSTALL_PREFIX=./install \
-        $HOME/uorb                         # we're assuming this is where uorb is.
+        $HOME/umx                         # we're assuming this is where umx is.
 make
 make install
 ```
@@ -24,53 +24,53 @@ make install
 
 或参考工具链目录（`toolchains`）中的`x.toolchain.cmake`文件，为相应平台编写一个cmake工具链文件。
 
-## 从源代码构建uORB
+## 从源代码构建UMX
 
 从源代码构建的最佳方法是将其作为cmake项目的子目录：
 
 将源代码添加到您的项目。
 
 ```shell
-git submodule add https://github.com/ShawnFeng0/uorb.git # If you don't use git, just download the source code and unzip it.
+git submodule add https://github.com/ShawnFeng0/umx.git # If you don't use git, just download the source code and unzip it.
 ```
 
-在您自己的项目的CMakeLists.txt中链接uORB库。
+在您自己的项目的CMakeLists.txt中链接UMX库。
 
 ```cmake
-# uORB library
-add_subdirectory(uorb)
-target_link_libraries(${PROJECT_NAME} PRIVATE uorb) # Link the uorb library and add the include path of uorb
+# UMX library
+add_subdirectory(umx)
+target_link_libraries(${PROJECT_NAME} PRIVATE umx) # Link the umx library and add the include path of umx
 ```
 
-这是使用此方法的一个示例（**推荐**）[uorb-examples](https://github.com/ShawnFeng0/uorb-examples.git).
+这是使用此方法的一个示例（**推荐**）[umx-examples](https://github.com/ShawnFeng0/umx-examples.git).
 
-# 使用uORB
+# 使用UMX
 
-uORB基于话题而不是数据流进行通信，并且每个话题都有对应的结构体。
+UMX基于话题而不是数据流进行通信，并且每个话题都有对应的结构体。
 
-uORB的C接口在uorb/uorb.h中定义。
+UMX的C接口在umx/umx.h中定义。
 
-## 创建uORB话题
+## 创建UMX话题
 
-uORB话题由以下宏定义，需要传入话题名称和与该话题对应的结构体参数。
+UMX话题由以下宏定义，需要传入话题名称和与该话题对应的结构体参数。
 
 ```C++
-// uorb/uorb.h
+// umx/umx.h
 // To declare a topic, usually declare a topic in the header file.
-#define ORB_DECLARE(_name, _struct) ...
+#define UMX_DECLARE(_name, _struct) ...
 ```
 
 ```C++
-// uorb/uorb.h
+// umx/umx.h
 // Define a topic, usually define a topic in the source file, can only be defined once and need to be compiled in the C++ source file (*.cpp/*.cc)
-#define ORB_DEFINE(_name, _struct, _queue_size) ...
+#define UMX_DEFINE(_name, _struct, _queue_size) ...
 ```
 
-### 使用工具管理uORB话题
+### 使用工具管理UMX话题
 
-为了以统一的方式管理和修改话题，uORB 提供了消息生成工具。话题通过简洁的 `.msg` 文件描述，并在 CMake 构建期间生成 C/C++ 头文件和话题元数据源码。
+为了以统一的方式管理和修改话题，UMX 提供了消息生成工具。话题通过简洁的 `.msg` 文件描述，并在 CMake 构建期间生成 C/C++ 头文件和话题元数据源码。
 
-#### 添加uORB话题
+#### 添加UMX话题
 
 首先，创建一个目录存放 `.msg` 话题定义。每个 `.msg` 文件会在 CMake 构建期间生成对应的话题头文件和源文件。
 
@@ -82,7 +82,7 @@ uint64 timestamp # 必填：time since system start (microseconds)
 uint32 STRING_LENGTH = 128
 char[128] str
 
-uint16 ORB_QUEUE_SIZE = 3 # 可选：每个订阅的队列样本数
+uint16 UMX_QUEUE_SIZE = 3 # 可选：每个订阅的队列样本数
 ```
 
 `.msg` 格式建议从本项目示例开始，每个文件定义一个话题。
@@ -96,84 +96,84 @@ uint16 ORB_QUEUE_SIZE = 3 # 可选：每个订阅的队列样本数
 set(tools_root ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/msg)
 ```
 
-#### 添加uORB话题作为依赖项
+#### 添加UMX话题作为依赖项
 
 将以下语句添加到您创建的msg目录级别的CMakeLists.txt中，以使用话题库作为依赖项。
 
 ```cmake
 # Generate orb message
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/msg)
-target_link_libraries(${PROJECT_NAME} PRIVATE uorb_examples_msgs)
+target_link_libraries(${PROJECT_NAME} PRIVATE umx_examples_msgs)
 
 # 话题库会暴露生成产物所在的 binary include 目录，因此消费者可以
-# include <uorb/topics/example_string.h> 这类生成头文件。
+# include <umx/topics/example_string.h> 这类生成头文件。
 ```
 
-### 手动管理uORB话题
+### 手动管理UMX话题
 
-尽管不建议这样做，但我们也支持直接使用宏手动定义话题，这可能对初学者很有用。 您需要确保在话题头文件中使用`ORB_DECLARE`声明，并在C++源文件中使用`ORB_DEFINE`定义。
+尽管不建议这样做，但我们也支持直接使用宏手动定义话题，这可能对初学者很有用。 您需要确保在话题头文件中使用`UMX_DECLARE`声明，并在C++源文件中使用`UMX_DEFINE`定义。
 
-#### 声明uORB话题
+#### 声明UMX话题
 
-只需在话题头文件中包含`uorb/uorb.h`头文件，然后直接声明话题即可。
+只需在话题头文件中包含`umx/umx.h`头文件，然后直接声明话题即可。
 
 ```C++
-// orb_topic.h
+// umx_topic.h
 #pragma once
 
-#include "uorb/uorb.h"
+#include "umx/umx.h"
 
-struct orb_example_struct_str {
+struct umx_example_struct_str {
   char str[30];
   int32_t index;
 };
 
-ORB_DECLARE(example_struct_str, orb_example_struct_str);
+UMX_DECLARE(example_struct_str, umx_example_struct_str);
 
-struct orb_example_struct_number {
+struct umx_example_struct_number {
   int16_t num_int16;
   int32_t num_int32;
   int64_t num_int64;
 };
 
-ORB_DECLARE(example_struct_number, orb_example_struct_number);
+UMX_DECLARE(example_struct_number, umx_example_struct_number);
 ```
 
-#### 定义uORB话题
+#### 定义UMX话题
 
-与声明类似，在包含`uorb/uorb.h`之后在源文件中定义uORB话题。
+与声明类似，在包含`umx/umx.h`之后在源文件中定义UMX话题。
 
 ```C++
-// orb_topic.cc
-#include "orb_topic.h"
+// umx_topic.cc
+#include "umx_topic.h"
 
-ORB_DEFINE(example_struct_str, orb_example_struct_str, 1);
+UMX_DEFINE(example_struct_str, umx_example_struct_str, 1);
 
-ORB_DEFINE(example_struct_number, orb_example_struct_number, 1);
+UMX_DEFINE(example_struct_number, umx_example_struct_number, 1);
 ```
 
-## 发布uORB话题
+## 发布UMX话题
 
-包含uORB发布头文件：
+包含UMX发布头文件：
 
 ```C++
-#include "uorb/publication.h"
+#include "umx/publication.h"
 ```
 
 包含要发布的话题的头文件：
 
 ```c++
 // Header file generated by topic generation tool
-#include "uorb/topics/example_string.h"
+#include "umx/topics/example_string.h"
 
 // Or include manually defined topic header files
-#include "orb_topic.h"
+#include "umx_topic.h"
 ```
 
-定义要发布的数据类型，使用`uorb::msg::{topic_name}`指定消息名称（*.msg文件名或用`ORB_DECLARE`声明的话题名）：
+定义要发布的数据类型，使用`umx::msg::{topic_name}`指定消息名称（*.msg文件名或用`UMX_DECLARE`声明的话题名）：
 
 ```c++
-uorb::PublicationData<uorb::msg::example_string> pub_example_string;
+umx::PublicationData<umx::msg::example_string> pub_example_string;
 ```
 
 填充数据：
@@ -181,7 +181,7 @@ uorb::PublicationData<uorb::msg::example_string> pub_example_string;
 ```C++
 auto &data = pub_example_string.data();
 
-data.timestamp = orb_absolute_time_us();
+data.timestamp = umx_absolute_time_us();
 snprintf(reinterpret_cast<char *>(data.str), example_string_s::STRING_LENGTH,
          "%d: %s", i, "This is a string message.");
 ```
@@ -193,18 +193,18 @@ pub_example_string.Publish();
 
 请参考完整的例程：[examples/cpp_pub_sub/cpp_pub_sub.cc](../examples/cpp_pub_sub/cpp_pub_sub.cc) 
 
-## 订阅uORB话题
+## 订阅UMX话题
 
-包含uORB订阅头文件:
+包含UMX订阅头文件:
 
 ```c++
-#include "uorb/subscription.h"
+#include "umx/subscription.h"
 ```
 
 定义订阅数据类型的变量：
 
 ```c++
-uorb::SubscriptionData<uorb::msg::example_string> sub_example_string;
+umx::SubscriptionData<umx::msg::example_string> sub_example_string;
 ```
 
 轮询更新：
@@ -215,11 +215,11 @@ if (sub_example_string.Update()) {
 }
 ```
 
-或使用 `uevent` API 配合 `sub.event_source()`（C 接口为 `orb_sub_event_source()`），提供零额外分配的事件驱动调度（推荐此用法）：
+或使用 `uevent` API 配合 `sub.event_source()`（C 接口为 `umx_sub_event_source()`），提供零额外分配的事件驱动调度（推荐此用法）：
 
 ```c++
 #include <uevent/uevent.h>
-#include <uorb/subscription.h>
+#include <umx/subscription.h>
 
 uevent_t base = UEVENT_INITIALIZER;
 uevent_create(&base);
@@ -250,13 +250,13 @@ printf("timestamp: %" PRIu64 "[us], Receive msg: \"%s\"\n", data.timestamp,
 
 ## 使用 EventLoop 进行基于回调的订阅
 
-除了手动轮询 / `uevent` API，uORB 还提供了 C++ 事件循环 `uorb::EventLoop`（零线程、用户线程驱动）与 `uorb::AsyncDispatcher`（显式 `Start()` 启动工作线程），将“等待多个订阅/定时器”与“类型安全回调分发”统一封装。
+除了手动轮询 / `uevent` API，UMX 还提供了 C++ 事件循环 `umx::EventLoop`（零线程、用户线程驱动）与 `umx::AsyncDispatcher`（显式 `Start()` 启动工作线程），将“等待多个订阅/定时器”与“类型安全回调分发”统一封装。
 
 包含头文件：
 
 ```c++
-#include <uorb/event_loop.h>       // 单线程、用户自驱
-// 或 #include <uorb/async_dispatcher.h>  // 独立工作线程
+#include <umx/event_loop.h>       // 单线程、用户自驱
+// 或 #include <umx/async_dispatcher.h>  // 独立工作线程
 ```
 
 ### 注册回调
@@ -264,8 +264,8 @@ printf("timestamp: %" PRIu64 "[us], Receive msg: \"%s\"\n", data.timestamp,
 使用 `Subscribe<Topic>(callback)`，`EventLoop` 内部创建并持有订阅，析构时自动释放。
 
 ```c++
-uorb::EventLoop loop;
-loop.Subscribe<uorb::msg::example_string>(
+umx::EventLoop loop;
+loop.Subscribe<umx::msg::example_string>(
     [](const example_string_s &msg) {
       // 处理消息
     });

@@ -7,16 +7,16 @@
 #include <thread>
 
 #include "umx_ev/umx_ev.h"
-#include "uorb/publication.h"
-#include "uorb/subscription_interval.h"
-#include "uorb/topics/sensor_accel.h"
+#include "umx/publication.h"
+#include "umx/subscription_interval.h"
+#include "umx/topics/sensor_accel.h"
 
 void publish_accel_samples() {
-  uorb::PublicationData<uorb::msg::sensor_accel> publisher;
+  umx::PublicationData<umx::msg::sensor_accel> publisher;
 
   for (int sample_index = 0; sample_index < 20; ++sample_index) {
     auto &sample = publisher.data();
-    sample.timestamp = orb_absolute_time_us();
+    sample.timestamp = umx_absolute_time_us();
     sample.timestamp_sample = sample.timestamp;
     sample.device_id = 1;
     sample.x = sample_index * 0.1f;
@@ -24,7 +24,7 @@ void publish_accel_samples() {
     sample.z = sample_index * 0.3f;
     sample.temperature = 25.0f + sample_index;
 
-    if (publisher.Publish() != ORB_OK) {
+    if (publisher.Publish() != UMX_OK) {
       printf("Publish sensor_accel failed\n");
       return;
     }
@@ -34,9 +34,9 @@ void publish_accel_samples() {
 }
 
 int main() {
-  printf("uORB version: %s\n", orb_version() );
+  printf("UMX version: %s\n", umx_version() );
 
-  uorb::SubscriptionInterval<uorb::msg::sensor_accel> subscription(500 * 1000);
+  umx::SubscriptionInterval<umx::msg::sensor_accel> subscription(500 * 1000);
   umx_ev_t poll = UMX_EV_INITIALIZER;
   umx_ev_create(&poll);
   umx_ev_source_t src = subscription.event_source();

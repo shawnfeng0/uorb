@@ -1,4 +1,4 @@
-# AGENT.md — AI Engineering Notes for uORB
+# AGENT.md — AI Engineering Notes for UMX
 
 This document captures critical constraints, gotchas, and design decisions
 that are not obvious from reading the code alone. Read this before making
@@ -9,14 +9,14 @@ changes.
 Two cleanly layered libraries:
 
 ```
-uorb (pub/sub + EventLoop/AsyncDispatcher) — src/, include/uorb/
+umx (pub/sub + EventLoop/AsyncDispatcher) — src/, include/umx/
   └── depends on uevent (generic event/wait primitive) — components/uevent/
 ```
 
-- **uevent**: Generic event/wait primitive (poll sources, timers, wait for readiness). Zero dependency on uorb; zero threads. Can be used standalone.
-- **uorb**: Topic-based publish/subscribe built directly on `uevent::EventSource`. Spawns zero implicit threads and exposes **no raw synchronous callback hooks** (`ReceiverLocal` inherits `uevent::EventSource` directly and is exposed as a borrowed view via `orb_sub_event_source()`). C++ callback dispatch is provided via `uorb::EventLoop` (user-driven, zero threads) and `uorb::AsyncDispatcher` (explicit `Start()` worker thread).
+- **uevent**: Generic event/wait primitive (poll sources, timers, wait for readiness). Zero dependency on umx; zero threads. Can be used standalone.
+- **umx**: Topic-based publish/subscribe built directly on `uevent::EventSource`. Spawns zero implicit threads and exposes **no raw synchronous callback hooks** (`ReceiverLocal` inherits `uevent::EventSource` directly and is exposed as a borrowed view via `umx_sub_event_source()`). C++ callback dispatch is provided via `umx::EventLoop` (user-driven, zero threads) and `umx::AsyncDispatcher` (explicit `Start()` worker thread).
 
-The C API surface lives in headers: `include/uorb/uorb.h` and `components/uevent/include/uevent/uevent.h`.
+The C API surface lives in headers: `include/umx/umx.h` and `components/uevent/include/uevent/uevent.h`.
 
 ## 2. Build System
 
@@ -52,7 +52,7 @@ storage.
 
 Each library keeps its own private synchronization helpers under distinct include prefixes so test targets putting both `src/` and `components/uevent/src/` on the include path never collide:
 
-- `src/base/` — namespace `uorb::base` (`#include "base/mutex.h"`, `"base/allocator.h"`)
+- `src/base/` — namespace `umx::base` (`#include "base/mutex.h"`, `"base/allocator.h"`)
 - `components/uevent/src/uevent_base/` — namespace `uevent::base`
   (`#include "uevent_base/mutex.h"`, `"uevent_base/condition_variable.h"`)
 
@@ -60,7 +60,7 @@ Each library keeps its own private synchronization helpers under distinct includ
 
 ## 5. Lock Ordering
 
-### DeviceNode (uorb core)
+### DeviceNode (umx core)
 
 ```
 DeviceMaster::lock_  →  data_lock_        (node lookup)
@@ -75,16 +75,16 @@ DeviceNode::Publish:
   allocation with `std::atomic<size_t>` payload words), so readers never block
   writers or each other.
 - `data_lock_` and `waiter_lock_` are **NEVER held simultaneously**.
-- `uorb` exposes **no raw synchronous user callback hook**: `DeviceNode::NotifyWaiters()`
+- `umx` exposes **no raw synchronous user callback hook**: `DeviceNode::NotifyWaiters()`
   only calls `EventSource::notify_waiters()` on bound subscribers (which never
   invokes user code, never re-enters `DeviceNode`, and obeys the strict DAG
   `waiter_lock_ → notify_mu_ → EventPoll::mu_`).
 - All user callbacks execute asynchronously off the publisher path via
-  `uorb::EventLoop` (`<uorb/event_loop.h>`, caller thread) or
-  `uorb::AsyncDispatcher` (`<uorb/async_dispatcher.h>`, dedicated worker thread)
-  with zero uORB locks held.
+  `umx::EventLoop` (`<umx/event_loop.h>`, caller thread) or
+  `umx::AsyncDispatcher` (`<umx/async_dispatcher.h>`, dedicated worker thread)
+  with zero UMX locks held.
 
-### AsyncDispatcher (`<uorb/async_dispatcher.h>`)
+### AsyncDispatcher (`<umx/async_dispatcher.h>`)
 
 ```
 AsyncDispatcher::mu_  →  EventSource::notify_mu_ / DeviceNode::waiter_lock_ / EventPoll::mu_  (Subscribe)
@@ -125,20 +125,20 @@ call `ClearWakeup()` outside `mu_`, then re-check `ready_queue_` under
 
 ## 7. Event Notification Model (No Raw Sync Callbacks)
 
-`uorb` intentionally exposes **no raw synchronous callback registration API**.
-Instead, every `orb_sub_t` (`ReceiverLocal`) directly inherits
+`umx` intentionally exposes **no raw synchronous callback registration API**.
+Instead, every `umx_sub_t` (`ReceiverLocal`) directly inherits
 `uevent::EventSource` and exposes a zero-allocation borrowed view:
 
 ```c
-uevent_source_t orb_sub_event_source(orb_sub_t sub);
+uevent_source_t umx_sub_event_source(umx_sub_t sub);
 ```
 
 - Callers add this source to a `uevent_t` loop via `uevent_add()` and remove it
-  via `uevent_remove()` before calling `orb_sub_destroy()`.
+  via `uevent_remove()` before calling `umx_sub_destroy()`.
 - `ReceiverLocal::is_owned_by_uevent()` returns `false`, so accidentally calling
   `uevent_source_destroy()` on a borrowed subscriber source is a safe no-op.
-- C++ callers use `uorb::EventLoop` (`<uorb/event_loop.h>`, user-driven thread)
-  or `uorb::AsyncDispatcher` (`<uorb/async_dispatcher.h>`, explicit worker
+- C++ callers use `umx::EventLoop` (`<umx/event_loop.h>`, user-driven thread)
+  or `umx::AsyncDispatcher` (`<umx/async_dispatcher.h>`, explicit worker
   thread) for type-safe callbacks.
 
 ### Internal flow
@@ -166,20 +166,20 @@ Subscribers can subscribe before any publisher exists.
 All public C API handles use the struct-with-void-pointer pattern:
 
 ```c
-typedef struct { void* _handle; } orb_pub_t;
-typedef struct { void* _handle; } orb_sub_t;
+typedef struct { void* _handle; } umx_pub_t;
+typedef struct { void* _handle; } umx_sub_t;
 typedef struct { void* _handle; } uevent_t;
 typedef struct { void* _handle; } uevent_source_t;
 ```
 
 This avoids ABI issues and allows C callers to stack-allocate handles.
-Initializers (`ORB_PUB_INITIALIZER`, etc.) zero-initialize the
+Initializers (`UMX_PUB_INITIALIZER`, etc.) zero-initialize the
 handle. Functions check `_handle != NULL` before use.
 
 ## 10. Error Codes
 
-`orb_err` values are **negative** for errors, zero for success. Do not
-map them to `errno` values. Callers test with `err != ORB_OK` or
+`umx_err` values are **negative** for errors, zero for success. Do not
+map them to `errno` values. Callers test with `err != UMX_OK` or
 `err < 0`.
 
 ## 11. Testing
@@ -191,18 +191,18 @@ map them to `errno` values. Callers test with `err != ORB_OK` or
     -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address" ...`
   - macOS `leaks` tool: `leaks --atExit -- ./test_binary`
   - ThreadSanitizer (TSan): same pattern with `-fsanitize=thread`
-- Tests live in `tests/` (uorb core, event source integration, EventLoop,
+- Tests live in `tests/` (umx core, event source integration, EventLoop,
   AsyncDispatcher, EventPoll internals) and `components/uevent/tests/`
   (`uevent_test.cc`, `condition_variable_test.cc`), and are built into a single
-  unified test executable `uorb_test` (run via `ctest` or `./build/tests/uorb_test`).
+  unified test executable `umx_test` (run via `ctest` or `./build/tests/umx_test`).
 - Always call `uevent_remove()` on a subscriber's borrowed event source before
-  calling `orb_sub_destroy()`.
+  calling `umx_sub_destroy()`.
 
 ## 12. Common Pitfalls
 
 1. **Forgetting to destroy handles**: Every `*_create` must be paired
    with `*_destroy`. For uevent sources, `uevent_remove()` must be
-   called before `uevent_source_destroy()` (or `orb_sub_destroy()` for
+   called before `uevent_source_destroy()` (or `umx_sub_destroy()` for
    borrowed subscriber sources).
 
 2. **Do not include private `uevent_base/` headers from public headers**:
@@ -212,10 +212,10 @@ map them to `errno` values. Callers test with `err != ORB_OK` or
 3. **Using std primitives**: See RTOS constraints above. Always use
    `base::` wrappers or raw pthread.
 
-4. **Do not expose raw synchronous publish callbacks in `uorb`**: Keeping
-   `uorb` strictly event-source based (`EventSource::notify_waiters()`) prevents
+4. **Do not expose raw synchronous publish callbacks in `umx`**: Keeping
+   `umx` strictly event-source based (`EventSource::notify_waiters()`) prevents
    user-code reentrancy, AB-BA deadlocks, and publisher stalls by construction.
-   All user callbacks go through `uorb::EventLoop` or `uorb::AsyncDispatcher`.
+   All user callbacks go through `umx::EventLoop` or `umx::AsyncDispatcher`.
 
 5. **ClearWakeup inside mu_**: Never call `ClearWakeup()` while holding
    `EventPoll::mu_`. It internally calls `notify_waiters()` which

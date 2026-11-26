@@ -9,27 +9,27 @@
 #include <thread>
 
 #include "umx_ev/umx_ev.h"
-#include "uorb/publication.h"
-#include "uorb/publication_multi.h"
-#include "uorb/subscription.h"
-#include "uorb/subscription_interval.h"
-#include "uorb/topics/example_string.h"
-#include "uorb/topics/msg_template.h"
-#include "uorb/topics/sensor_accel.h"
-#include "uorb/topics/sensor_gyro.h"
-#include "uorb/topics/uorb_topics.h"
-#include "uorb_tcp_listener.h"
+#include "umx/publication.h"
+#include "umx/publication_multi.h"
+#include "umx/subscription.h"
+#include "umx/subscription_interval.h"
+#include "umx/topics/example_string.h"
+#include "umx/topics/msg_template.h"
+#include "umx/topics/sensor_accel.h"
+#include "umx/topics/sensor_gyro.h"
+#include "umx/topics/umx_topics.h"
+#include "umx_tcp_listener.h"
 
-template <const orb_metadata &T>
+template <const umx_metadata &T>
 [[noreturn]] static void thread_publisher() {
-  uorb::PublicationData<T> publication_data;
+  umx::PublicationData<T> publication_data;
 
   while (true) {
     auto &data = publication_data.data();
 
-    data.timestamp = orb_absolute_time_us();
+    data.timestamp = umx_absolute_time_us();
 
-    if (publication_data.Publish() != ORB_OK) {
+    if (publication_data.Publish() != UMX_OK) {
       printf("Publish error\n");
     }
 
@@ -39,12 +39,12 @@ template <const orb_metadata &T>
 }
 
 [[noreturn]] static void thread_publisher_sensor_accel() {
-  uorb::PublicationData<uorb::msg::sensor_accel> publication_data;
+  umx::PublicationData<umx::msg::sensor_accel> publication_data;
 
   while (true) {
     auto &data = publication_data.data();
 
-    data.timestamp = orb_absolute_time_us();
+    data.timestamp = umx_absolute_time_us();
     data.timestamp_sample = data.timestamp;
     data.device_id = 10;
     data.x += 1;
@@ -52,7 +52,7 @@ template <const orb_metadata &T>
     data.z += 3;
     data.temperature += 4;
 
-    if (publication_data.Publish() != ORB_OK) {
+    if (publication_data.Publish() != UMX_OK) {
       printf("Publish error\n");
     }
 
@@ -61,9 +61,9 @@ template <const orb_metadata &T>
   printf("Publication over.\n");
 }
 
-template <const orb_metadata &T>
+template <const umx_metadata &T>
 [[noreturn]] static void thread_subscriber() {
-  uorb::SubscriptionData<T> subscription_data;
+  umx::SubscriptionData<T> subscription_data;
 
   int timeout_ms = 2000;
 
@@ -84,30 +84,30 @@ template <const orb_metadata &T>
 }
 
 int main(int, char *[]) {
-  printf("uORB version: %s\n", orb_version() );
+  printf("UMX version: %s\n", umx_version() );
 
   std::thread{thread_publisher_sensor_accel}.detach();
 
   for (int i = 0; i < 3; ++i)
-    std::thread{thread_publisher<uorb::msg::example_string>}.detach();
+    std::thread{thread_publisher<umx::msg::example_string>}.detach();
 
   for (int i = 0; i < 3; ++i)
-    std::thread{thread_publisher<uorb::msg::sensor_accel>}.detach();
+    std::thread{thread_publisher<umx::msg::sensor_accel>}.detach();
   for (int i = 0; i < 3; ++i)
-    std::thread{thread_subscriber<uorb::msg::example_string>}.detach();
+    std::thread{thread_subscriber<umx::msg::example_string>}.detach();
 
   for (int i = 0; i < 3; ++i)
-    std::thread{thread_subscriber<uorb::msg::sensor_accel>}.detach();
+    std::thread{thread_subscriber<umx::msg::sensor_accel>}.detach();
 
   for (int i = 0; i < 3; ++i)
-    std::thread{thread_subscriber<uorb::msg::sensor_gyro>}.detach();
+    std::thread{thread_subscriber<umx::msg::sensor_gyro>}.detach();
 
   example_string_s example{};
-  example.timestamp = orb_absolute_time_us();
-  orb_pub_publish_once(&uorb::msg::example_string, &example);
-  orb_sub_copy_once(&uorb::msg::example_string, &example);
+  example.timestamp = umx_absolute_time_us();
+  umx_pub_publish_once(&umx::msg::example_string, &example);
+  umx_sub_copy_once(&umx::msg::example_string, &example);
 
-  orb_tcp_listener_init(orb_get_topics, 10924);
+  umx_tcp_listener_init(umx_get_topics, 10924);
 
   // Wait for all threads to finish
   pthread_exit(nullptr);

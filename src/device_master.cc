@@ -11,11 +11,11 @@ static_assert(sizeof(std::atomic<void *>) == sizeof(void *),
 static_assert(alignof(std::atomic<void *>) == alignof(void *),
               "std::atomic<void*> must match void* alignment for C/C++ ABI compatibility");
 
-uorb::DeviceMaster uorb::DeviceMaster::instance_;
+umx::DeviceMaster umx::DeviceMaster::instance_;
 
-orb_err uorb::DeviceMaster::CreateAdvertiser(const orb_metadata &meta, unsigned int *instance, DeviceNode **out) {
+umx_err umx::DeviceMaster::CreateAdvertiser(const umx_metadata &meta, unsigned int *instance, DeviceNode **out) {
   const bool is_single_instance = !instance;
-  const unsigned max_group_tries = is_single_instance ? 1 : ORB_MULTI_MAX_INSTANCES;
+  const unsigned max_group_tries = is_single_instance ? 1 : UMX_MULTI_MAX_INSTANCES;
 
   DeviceNode *device_node = nullptr;
   unsigned group_tries = 0;
@@ -36,7 +36,7 @@ orb_err uorb::DeviceMaster::CreateAdvertiser(const orb_metadata &meta, unsigned 
     if (!device_node) {
       device_node = CreateNodeLocked(meta, static_cast<uint8_t>(group_tries), true);
       if (!device_node) {
-        return ORB_ERR_NO_MEM;
+        return UMX_ERR_NO_MEM;
       }
       break;  // Create new device
     }
@@ -45,27 +45,27 @@ orb_err uorb::DeviceMaster::CreateAdvertiser(const orb_metadata &meta, unsigned 
 
   // All instances already exist
   if (group_tries >= max_group_tries) {
-    return ORB_ERR_EXIST;
+    return UMX_ERR_EXIST;
   }
 
   if (instance) *instance = group_tries;
   *out = device_node;
-  return ORB_OK;
+  return UMX_OK;
 }
 
-uorb::DeviceNode *uorb::DeviceMaster::GetDeviceNode(const orb_metadata &meta, uint8_t instance) const {
-  if (instance >= ORB_MULTI_MAX_INSTANCES) {
+umx::DeviceNode *umx::DeviceMaster::GetDeviceNode(const umx_metadata &meta, uint8_t instance) const {
+  if (instance >= UMX_MULTI_MAX_INSTANCES) {
     return nullptr;
   }
   return static_cast<DeviceNode *>(meta.instances[instance].load(std::memory_order_acquire));
 }
 
-bool uorb::DeviceMaster::TopicExists(const orb_metadata &meta, uint8_t instance) const {
+bool umx::DeviceMaster::TopicExists(const umx_metadata &meta, uint8_t instance) const {
   auto *device_node = GetDeviceNode(meta, instance);
   return device_node && device_node->publisher_count() > 0;
 }
 
-bool uorb::DeviceMaster::GetTopicStatus(const orb_metadata &meta, uint8_t instance, orb_status *status) const {
+bool umx::DeviceMaster::GetTopicStatus(const umx_metadata &meta, uint8_t instance, umx_status *status) const {
   auto *device_node = GetDeviceNode(meta, instance);
   if (!device_node) {
     return false;
@@ -78,7 +78,7 @@ bool uorb::DeviceMaster::GetTopicStatus(const orb_metadata &meta, uint8_t instan
   return true;
 }
 
-size_t uorb::DeviceMaster::ForEachTopic(orb_topic_visitor_fn visitor, void *ctx) const {
+size_t umx::DeviceMaster::ForEachTopic(umx_topic_visitor_fn visitor, void *ctx) const {
   if (!visitor) {
     return 0;
   }
@@ -86,7 +86,7 @@ size_t uorb::DeviceMaster::ForEachTopic(orb_topic_visitor_fn visitor, void *ctx)
   // Snapshot the head of node_list_ under lock_. Because DeviceNodes are persistent
   // and only ever prepended via push_front(), existing nodes' `next` pointers are
   // immutable once linked — so we can safely walk outside lock_ with zero allocations
-  // and zero risk of deadlocking if the visitor calls back into uORB APIs.
+  // and zero risk of deadlocking if the visitor calls back into UMX APIs.
   intrusive_list::forward_list<DeviceNode, &DeviceNode::device_list_node_>::Iterator it(nullptr);
   {
     base::LockGuard<base::Mutex> lg(lock_);
@@ -97,7 +97,7 @@ size_t uorb::DeviceMaster::ForEachTopic(orb_topic_visitor_fn visitor, void *ctx)
   const auto end = node_list_.end();
   for (; it != end; ++it) {
     const DeviceNode &node = *it;
-    orb_status status{};
+    umx_status status{};
     node.FillStatus(&status);
     ++visited;
     if (!visitor(&node.meta(), node.instance(), &status, ctx)) {
@@ -107,7 +107,7 @@ size_t uorb::DeviceMaster::ForEachTopic(orb_topic_visitor_fn visitor, void *ctx)
   return visited;
 }
 
-uorb::DeviceNode *uorb::DeviceMaster::CreateNodeLocked(const orb_metadata &meta, uint8_t instance,
+umx::DeviceNode *umx::DeviceMaster::CreateNodeLocked(const umx_metadata &meta, uint8_t instance,
                                                        bool add_initial_publisher) {
   void *raw = base::Allocator::Alloc(sizeof(DeviceNode));
   if (!raw) {
@@ -122,16 +122,16 @@ uorb::DeviceNode *uorb::DeviceMaster::CreateNodeLocked(const orb_metadata &meta,
   return node;
 }
 
-orb_err uorb::DeviceMaster::OpenDeviceNode(const orb_metadata &meta, unsigned int instance, DeviceNode **out) {
-  if (instance >= ORB_MULTI_MAX_INSTANCES) {
-    return ORB_ERR_INVALID;
+umx_err umx::DeviceMaster::OpenDeviceNode(const umx_metadata &meta, unsigned int instance, DeviceNode **out) {
+  if (instance >= UMX_MULTI_MAX_INSTANCES) {
+    return UMX_ERR_INVALID;
   }
 
   // Lock-free O(1) fast path: DeviceNodes are persistent once created.
   auto *device_node = static_cast<DeviceNode *>(meta.instances[instance].load(std::memory_order_acquire));
   if (device_node) {
     *out = device_node;
-    return ORB_OK;
+    return UMX_OK;
   }
 
   base::LockGuard<base::Mutex> lg(lock_);
@@ -139,14 +139,14 @@ orb_err uorb::DeviceMaster::OpenDeviceNode(const orb_metadata &meta, unsigned in
   device_node = static_cast<DeviceNode *>(meta.instances[instance].load(std::memory_order_relaxed));
   if (device_node) {
     *out = device_node;
-    return ORB_OK;
+    return UMX_OK;
   }
 
   device_node = CreateNodeLocked(meta, static_cast<uint8_t>(instance));
   if (!device_node) {
-    return ORB_ERR_NO_MEM;
+    return UMX_ERR_NO_MEM;
   }
 
   *out = device_node;
-  return ORB_OK;
+  return UMX_OK;
 }

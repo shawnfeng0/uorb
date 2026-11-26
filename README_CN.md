@@ -1,8 +1,8 @@
-# uORB
+# UMX
 
-![Tests](https://github.com/ShawnFeng0/uorb/actions/workflows/tests.yml/badge.svg)
+![Tests](https://github.com/ShawnFeng0/umx/actions/workflows/tests.yml/badge.svg)
 
-uORB是用于线程间通信的消息发布/订阅的库。"UORB"是Micro Object Request Broker的缩写。
+UMX（µ Message eXchange）是用于嵌入式与机器人系统的轻量级通信框架（Pub/Sub、事件循环，演进支持 SHM 跨进程与 RPC）。
 
 uORB源自PX4开源飞控的消息中间件，运行在Nuttx rtos和Linux上：
 
@@ -21,7 +21,7 @@ uORB源自PX4开源飞控的消息中间件，运行在Nuttx rtos和Linux上：
 
 ## 依赖关系
 
-编译 uORB 库需要 C++14 支持，目前大多数现代编译器都支持。
+编译 UMX 库需要 C++14 支持，目前大多数现代编译器都支持。
 
 当前官方支持的构建环境为 POSIX 平台（Linux/macOS）+ GCC/Clang。
 暂不支持 Windows 原生（MSVC）构建。
@@ -35,8 +35,8 @@ pip3 install -r tools/msg/tools/requirements.txt
 ## 文档
 
 * [入门指导](docs/getting_started_cn.md)
-* 公共 C API：[include/uorb/uorb.h](include/uorb/uorb.h)
-* C++ 封装：[include/uorb](include/uorb)
+* 公共 C API：[include/umx/umx.h](include/umx/umx.h)
+* C++ 封装：[include/umx](include/umx)
 * [变更日志](CHANGELOG.md)
 
 ## 示例
@@ -48,8 +48,8 @@ pip3 install -r tools/msg/tools/requirements.txt
 
 ## 工具
 
-### uorb 主题监听器
+### umx 主题监听器
 
-uorb 还有一个[话题监听器库](tools/uorb_tcp_topic_listener_lib)。 它负责启动一个tcp服务器，方便开发者在进程外实时监控uorb话题数据。
+umx 还有一个[话题监听器库](tools/umx_tcp_topic_listener_lib)。 它负责启动一个tcp服务器，方便开发者在进程外实时监控 UMX 话题数据。
 
 这里有一个使用监听器的[示例](examples/tcp_topic_listener)。

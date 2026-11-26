@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.5)
 project(umx_ev C CXX)
 
-# umx_ev library - generic event loop, independent of uORB
+# umx_ev library - generic event loop, independent of UMX
 add_library(umx_ev STATIC
     src/umx_ev.cc
     src/umx_ev_source.cc

@@ -1,4 +1,4 @@
-project(uorb_unittests_msgs LANGUAGES NONE)
+project(umx_unittests_msgs LANGUAGES NONE)
 
 find_package(Python3 COMPONENTS Interpreter Development)
 # We have a custom error message to tell users how to install python3.
@@ -12,58 +12,58 @@ file(GLOB msg_files
         *.msg
         )
 
-set(msg_out_path ${CMAKE_CURRENT_BINARY_DIR}/uorb/topics)
-set(msg_source_out_path ${CMAKE_CURRENT_BINARY_DIR}/uorb/topics_sources)
+set(msg_out_path ${CMAKE_CURRENT_BINARY_DIR}/umx/topics)
+set(msg_source_out_path ${CMAKE_CURRENT_BINARY_DIR}/umx/topics_sources)
 
-set(uorb_headers)
-set(uorb_sources ${msg_source_out_path}/uorb_topics.cc)
+set(umx_headers)
+set(umx_sources ${msg_source_out_path}/umx_topics.cc)
 foreach (msg_file ${msg_files})
     get_filename_component(msg ${msg_file} NAME_WE)
-    list(APPEND uorb_headers ${msg_out_path}/${msg}.h)
-    list(APPEND uorb_sources ${msg_source_out_path}/${msg}.cc)
+    list(APPEND umx_headers ${msg_out_path}/${msg}.h)
+    list(APPEND umx_sources ${msg_source_out_path}/${msg}.cc)
 endforeach ()
 
 set(tools_root ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/msg)
 
-# Generate uORB headers
-add_custom_command(OUTPUT ${uorb_headers}
-        COMMAND ${Python3_EXECUTABLE} ${tools_root}/tools/px_generate_uorb_topic_files.py
+# Generate UMX headers
+add_custom_command(OUTPUT ${umx_headers}
+        COMMAND ${Python3_EXECUTABLE} ${tools_root}/tools/generate_umx_topic_files.py
         --headers
         -f ${msg_files}
         -i ${CMAKE_CURRENT_SOURCE_DIR}
         -o ${msg_out_path}
-        -e ${tools_root}/templates/uorb
+        -e ${tools_root}/templates/umx
         -t ${CMAKE_CURRENT_BINARY_DIR}/tmp/headers
         -q
         DEPENDS
         ${msg_files}
-        ${tools_root}/templates/uorb/msg.h.em
-        ${tools_root}/tools/px_generate_uorb_topic_files.py
-        COMMENT "Generating uORB topic headers"
+        ${tools_root}/templates/umx/msg.h.em
+        ${tools_root}/tools/generate_umx_topic_files.py
+        COMMENT "Generating UMX topic headers"
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
         VERBATIM
         )
 
-# Generate uORB sources
-add_custom_command(OUTPUT ${uorb_sources}
-        COMMAND ${Python3_EXECUTABLE} ${tools_root}/tools/px_generate_uorb_topic_files.py
+# Generate UMX sources
+add_custom_command(OUTPUT ${umx_sources}
+        COMMAND ${Python3_EXECUTABLE} ${tools_root}/tools/generate_umx_topic_files.py
         --sources
         -f ${msg_files}
         -i ${CMAKE_CURRENT_SOURCE_DIR}
         -o ${msg_source_out_path}
-        -e ${tools_root}/templates/uorb
+        -e ${tools_root}/templates/umx
         -t ${CMAKE_CURRENT_BINARY_DIR}/tmp/sources
         -q
         ${added_arguments}
         DEPENDS
         ${msg_files}
-        ${tools_root}/templates/uorb/msg.cc.em
-        ${tools_root}/tools/px_generate_uorb_topic_files.py
-        COMMENT "Generating uORB topic sources"
+        ${tools_root}/templates/umx/msg.cc.em
+        ${tools_root}/tools/generate_umx_topic_files.py
+        COMMENT "Generating UMX topic sources"
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
         VERBATIM
         )
 
-add_library(${PROJECT_NAME} ${uorb_sources} ${uorb_headers})
+add_library(${PROJECT_NAME} ${umx_sources} ${umx_headers})
 target_include_directories(${PROJECT_NAME} PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
-target_link_libraries(${PROJECT_NAME} PUBLIC uorb)
+target_link_libraries(${PROJECT_NAME} PUBLIC umx)

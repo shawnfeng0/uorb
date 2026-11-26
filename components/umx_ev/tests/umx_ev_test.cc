@@ -1,6 +1,6 @@
 /****************************************************************************
  *
- * umx_ev C API tests — tests umx_ev directly, no uORB dependency.
+ * umx_ev C API tests — tests umx_ev directly, no UMX dependency.
  *
  ****************************************************************************/
 

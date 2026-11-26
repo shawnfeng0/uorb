@@ -1,22 +1,22 @@
-# Add uORB to your project
+# Add UMX to your project
 
-There are two common ways to use uORB in your project:
+There are two common ways to use UMX in your project:
 
-* [**Build and install uORB**](#build-and-install-uorb). Use this when you want to consume installed headers and libraries from another project.
+* [**Build and install UMX**](#build-and-install-umx). Use this when you want to consume installed headers and libraries from another project.
 
-* [**Build uORB from source**](#build-uorb-from-source). Use this when you want to vendor uORB as a subdirectory and debug it together with your project.
+* [**Build UMX from source**](#build-umx-from-source). Use this when you want to vendor UMX as a subdirectory and debug it together with your project.
 
-## Build and install uORB
+## Build and install UMX
 
-It is recommended that you build uORB outside of the source directory, so generated files stay in the build tree:
+It is recommended that you build UMX outside of the source directory, so generated files stay in the build tree:
 
 ```shell
-mkdir uorb-build
-cd uorb-build
+mkdir umx-build
+cd umx-build
 cmake -DCMAKE_C_COMPILER=clang     \
         -DCMAKE_CXX_COMPILER=clang++ \
         -DCMAKE_INSTALL_PREFIX=./install \
-        $HOME/uorb                         # we're assuming this is where uorb is.
+        $HOME/umx                         # we're assuming this is where umx is.
 make
 make install
 ```
@@ -25,53 +25,53 @@ The `./install` directory contains a lib directory and an include directory, lin
 
 Or refer to the x.toolchain.cmake file in the toolchain directory to write a cmake toolchain file for your corresponding platform.
 
-## Build uORB from source
+## Build UMX from source
 
 The best way to build from source code is as a subdirectory of the cmake project:
 
 Add the source code to your project.
 
 ```shell
-git submodule add https://github.com/ShawnFeng0/uorb.git # If you don't use git, just download the source code and unzip it.
+git submodule add https://github.com/ShawnFeng0/umx.git # If you don't use git, just download the source code and unzip it.
 ```
 
-Link the uORB library in the CMakeLists.txt of your own project.
+Link the UMX library in the CMakeLists.txt of your own project.
 
 ```cmake
-# uORB library
-add_subdirectory(uorb)
-target_link_libraries(${PROJECT_NAME} PRIVATE uorb) # Link the uorb library and add the include path of uorb
+# UMX library
+add_subdirectory(umx)
+target_link_libraries(${PROJECT_NAME} PRIVATE umx) # Link the umx library and add the include path of umx
 ```
 
-This is an example of using this method (**recommended**): [uorb-examples](https://github.com/ShawnFeng0/uorb-examples.git).
+This is an example of using this method (**recommended**): [umx-examples](https://github.com/ShawnFeng0/umx-examples.git).
 
-# Using uORB
+# Using UMX
 
-uORB communicates based on topics, not data streams, and each topic has a corresponding structure.
+UMX communicates based on topics, not data streams, and each topic has a corresponding structure.
 
-The C interface of uORB is defined in uorb/uorb.h.
+The C interface of UMX is defined in umx/umx.h.
 
-## Create uORB topic
+## Create UMX topic
 
 The topic is defined by the following macros and needs to include the topic name and the structure corresponding to the topic.
 
 ```C++
-// uorb/uorb.h
+// umx/umx.h
 // To declare a topic, usually declare a topic in the header file.
-#define ORB_DECLARE(_name, _struct) ...
+#define UMX_DECLARE(_name, _struct) ...
 ```
 
 ```C++
-// uorb/uorb.h
+// umx/umx.h
 // Define a topic, usually define a topic in the source file, can only be defined once and need to be compiled in the C++ source file (*.cpp/*.cc)
-#define ORB_DEFINE(_name, _struct, _queue_size) ...
+#define UMX_DEFINE(_name, _struct, _queue_size) ...
 ```
 
-### Use tools to manage uORB topics
+### Use tools to manage UMX topics
 
-In order to manage and modify topics in a unified way, uORB provides a message generation tool. Topics are described with compact `.msg` files and generated into C/C++ headers plus topic metadata sources during the CMake build.
+In order to manage and modify topics in a unified way, UMX provides a message generation tool. Topics are described with compact `.msg` files and generated into C/C++ headers plus topic metadata sources during the CMake build.
 
-#### Add uORB topics
+#### Add UMX topics
 
 First, create a folder to store `.msg` topic definitions. Each `.msg` file is generated into a topic header and source file during the CMake build.
 
@@ -83,7 +83,7 @@ uint64 timestamp # required: time since system start (microseconds)
 uint32 STRING_LENGTH = 128
 char[128] str
 
-uint16 ORB_QUEUE_SIZE = 3 # optional: queued samples per subscription
+uint16 UMX_QUEUE_SIZE = 3 # optional: queued samples per subscription
 ```
 
 For the `.msg` format, start with the examples in this project and keep one topic per file.
@@ -97,84 +97,84 @@ Make sure `tools_root` points at this repository's message generator. If CMake f
 set(tools_root ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/msg)
 ```
 
-#### Add uORB topic as a dependency
+#### Add UMX topic as a dependency
 
 Add the following statement to `CMakeLists.txt` at the level of the msg directory you created to use the topic library as a dependency.
 
 ```cmake
 # Generate orb message
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/msg)
-target_link_libraries(${PROJECT_NAME} PRIVATE uorb_examples_msgs)
+target_link_libraries(${PROJECT_NAME} PRIVATE umx_examples_msgs)
 
 # The topic library exposes its generated binary include directory, so consumers
-# can include generated headers such as <uorb/topics/example_string.h>.
+# can include generated headers such as <umx/topics/example_string.h>.
 ```
 
-### Manually manage uORB topics
+### Manually manage UMX topics
 
-Although it is not recommended, we also support directly using macros to manually define topics, which may be good for beginners. You need to make sure to declare `ORB_DECLARE` in the topic header file, and define `ORB_DEFINE` in the `C++` source file.
+Although it is not recommended, we also support directly using macros to manually define topics, which may be good for beginners. You need to make sure to declare `UMX_DECLARE` in the topic header file, and define `UMX_DEFINE` in the `C++` source file.
 
-#### Declare uORB topics
+#### Declare UMX topics
 
-Just include the `uorb/uorb.h` header file in your topic header file and declare the topic directly.
+Just include the `umx/umx.h` header file in your topic header file and declare the topic directly.
 
 ```C++
-// orb_topic.h
+// umx_topic.h
 #pragma once
 
-#include "uorb/uorb.h"
+#include "umx/umx.h"
 
-struct orb_example_struct_str {
+struct umx_example_struct_str {
   char str[30];
   int32_t index;
 };
 
-ORB_DECLARE(example_struct_str, orb_example_struct_str);
+UMX_DECLARE(example_struct_str, umx_example_struct_str);
 
-struct orb_example_struct_number {
+struct umx_example_struct_number {
   int16_t num_int16;
   int32_t num_int32;
   int64_t num_int64;
 };
 
-ORB_DECLARE(example_struct_number, orb_example_struct_number);
+UMX_DECLARE(example_struct_number, umx_example_struct_number);
 ```
 
-#### Define uORB topics
+#### Define UMX topics
 
-Similar to the declaration, define uORB topics in the source file after including uorb/uorb.h.
+Similar to the declaration, define UMX topics in the source file after including umx/umx.h.
 
 ```C++
-// orb_topic.cc
-#include "orb_topic.h"
+// umx_topic.cc
+#include "umx_topic.h"
 
-ORB_DEFINE(example_struct_str, orb_example_struct_str, 1);
+UMX_DEFINE(example_struct_str, umx_example_struct_str, 1);
 
-ORB_DEFINE(example_struct_number, orb_example_struct_number, 1);
+UMX_DEFINE(example_struct_number, umx_example_struct_number, 1);
 ```
 
-## Publish uORB topic
+## Publish UMX topic
 
-Include the uORB publication header:
+Include the UMX publication header:
 
 ```C++
-#include "uorb/publication.h"
+#include "umx/publication.h"
 ```
 
 Include the header file of the topic you want to post:
 
 ```c++
 // Header file generated by topic generation tool
-#include "uorb/topics/example_string.h"
+#include "umx/topics/example_string.h"
 
 // Or include manually defined topic header files
-#include "orb_topic.h"
+#include "umx_topic.h"
 ```
 
-Define a data type for publishing, use `uorb::msg::{topic_name}` to specify the message name (`*.msg` file name or topic name declared with `ORB_DECLARE`):
+Define a data type for publishing, use `umx::msg::{topic_name}` to specify the message name (`*.msg` file name or topic name declared with `UMX_DECLARE`):
 
 ```c++
-uorb::PublicationData<uorb::msg::example_string> pub_example_string;
+umx::PublicationData<umx::msg::example_string> pub_example_string;
 ```
 
 Fill data:
@@ -182,7 +182,7 @@ Fill data:
 ```C++
 auto &data = pub_example_string.data();
 
-data.timestamp = orb_absolute_time_us();
+data.timestamp = umx_absolute_time_us();
 snprintf(reinterpret_cast<char *>(data.str), example_string_s::STRING_LENGTH,
          "%d: %s", i, "This is a string message.");
 ```
@@ -194,18 +194,18 @@ pub_example_string.Publish();
 
 Please refer to the complete routine: [examples/cpp_pub_sub/cpp_pub_sub.cc](../examples/cpp_pub_sub/cpp_pub_sub.cc) 
 
-## Subscribe to uORB topic
+## Subscribe to UMX topic
 
-Include the uORB subscription header:
+Include the UMX subscription header:
 
 ```c++
-#include "uorb/subscription.h"
+#include "umx/subscription.h"
 ```
 
 Define variables of the subscription data type:
 
 ```c++
-uorb::SubscriptionData<uorb::msg::example_string> sub_example_string;
+umx::SubscriptionData<umx::msg::example_string> sub_example_string;
 ```
 
 Polling for updates:
@@ -216,11 +216,11 @@ if (sub_example_string.Update()) {
 }
 ```
 
-Or use the `uevent` API with `sub.event_source()` (or `orb_sub_event_source()` in C), which provides zero-allocation event-driven dispatch (recommended):
+Or use the `uevent` API with `sub.event_source()` (or `umx_sub_event_source()` in C), which provides zero-allocation event-driven dispatch (recommended):
 
 ```c++
 #include <uevent/uevent.h>
-#include <uorb/subscription.h>
+#include <umx/subscription.h>
 
 uevent_t base = UEVENT_INITIALIZER;
 uevent_create(&base);
@@ -251,13 +251,13 @@ Please refer to the complete routine: [examples/cpp_pub_sub/cpp_pub_sub.cc](../e
 
 ## Callback-based subscription with `EventLoop`
 
-In addition to manual polling / `uevent` API, uORB ships a small C++ event loop, `uorb::EventLoop` (zero threads, caller-driven) and `uorb::AsyncDispatcher` (dedicated worker thread via explicit `Start()`).
+In addition to manual polling / `uevent` API, UMX ships a small C++ event loop, `umx::EventLoop` (zero threads, caller-driven) and `umx::AsyncDispatcher` (dedicated worker thread via explicit `Start()`).
 
 Include the header:
 
 ```c++
-#include <uorb/event_loop.h>       // single-threaded, caller-driven
-// or #include <uorb/async_dispatcher.h>  // background worker thread
+#include <umx/event_loop.h>       // single-threaded, caller-driven
+// or #include <umx/async_dispatcher.h>  // background worker thread
 ```
 
 ### Registering a callback
@@ -265,8 +265,8 @@ Include the header:
 Use `Subscribe<Topic>(callback)`. The `EventLoop` creates and holds the subscription internally, and destroys it when the loop is destroyed.
 
 ```c++
-uorb::EventLoop loop;
-loop.Subscribe<uorb::msg::example_string>(
+umx::EventLoop loop;
+loop.Subscribe<umx::msg::example_string>(
     [](const example_string_s &msg) {
       // handle message
     });

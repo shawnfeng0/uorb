@@ -1,7 +1,7 @@
 #pragma once
 
 #include <umx_ev/umx_ev_source.h>
-#include <uorb/uorb.h>
+#include <umx/umx.h>
 
 #include <atomic>
 
@@ -9,14 +9,14 @@
 #include "base/intrusive_list/list.h"
 #include "base/mutex.h"
 
-namespace uORBTest {
+namespace UmxTest {
 class UnitTest;
 }
 
-namespace uorb {
+namespace umx {
 namespace detail {
 
-// Intrusive waiter entry linking a uORB subscriber's umx::ev::EventSource into
+// Intrusive waiter entry linking a UMX subscriber's umx::ev::EventSource into
 // DeviceNode's publish notification list (zero heap allocation, O(1) add/remove).
 struct WaiterEntry {
   umx::ev::EventSource *source{nullptr};
@@ -46,11 +46,11 @@ class DeviceNode {
   bool EnsureBuffer();
 
   // Borrow / publish / discard a topic-owned message buffer for stack-free writes.
-  orb_err Loan(void **out_msg);
-  orb_err PublishLoaned(void *loaned_msg);
+  umx_err Loan(void **out_msg);
+  umx_err PublishLoaned(void *loaned_msg);
   void DiscardLoan(void *loaned_msg);
 
-  void FillStatus(orb_status *status) const;
+  void FillStatus(umx_status *status) const;
 
   void add_subscriber();
   void remove_subscriber();
@@ -76,7 +76,7 @@ class DeviceNode {
   unsigned updates_available(unsigned generation) const;
   unsigned initial_generation() const;
 
-  const orb_metadata &meta() const { return meta_; }
+  const umx_metadata &meta() const { return meta_; }
   uint8_t instance() const { return instance_; }
 
   /**
@@ -93,7 +93,7 @@ class DeviceNode {
   bool Copy(void *dst, unsigned *sub_generation) const;
 
  private:
-  friend uORBTest::UnitTest;
+  friend UmxTest::UnitTest;
 
   static constexpr uint8_t kMaxCounterValue = 0x7F;
 
@@ -126,7 +126,7 @@ class DeviceNode {
 
   // --- Group 3: Reader-hot block (all fields touched by lock-free Copy()) ---
   // Fits in a single cache line on 64B/128B CPUs, isolated from data_lock_.
-  const orb_metadata &meta_; /**< object metadata information */
+  const umx_metadata &meta_; /**< object metadata information */
 
   // Lock-free reader / mutex-serialized writer slot storage (single allocation):
   //   [0 .. seq_offset_ - 1]         : physical_slots_ * payload_words_ std::atomic<size_t>
@@ -145,7 +145,7 @@ class DeviceNode {
   const uint8_t instance_;        /**< orb multi instance identifier */
   std::atomic<bool> has_published_{false}; /**< true once at least one publish completed */
 
-  DeviceNode(const struct orb_metadata &meta, uint8_t instance);
+  DeviceNode(const struct umx_metadata &meta, uint8_t instance);
   ~DeviceNode();
 };
-}  // namespace uorb
+}  // namespace umx

@@ -92,7 +92,7 @@ class EventSource {
   virtual bool timer_periodic() const { return false; }
 
   // Returns true if umx_ev_source_destroy() should delete this instance.
-  // Borrowed EventSource views owned by another object (e.g. a uORB subscriber)
+  // Borrowed EventSource views owned by another object (e.g. a UMX subscriber)
   // override this to return false so umx_ev_source_destroy() only clears the
   // handle without double-freeing the owner.
   virtual bool is_owned_by_umx_ev() const { return true; }

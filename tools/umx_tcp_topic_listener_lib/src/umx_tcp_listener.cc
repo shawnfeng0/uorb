@@ -1,0 +1,218 @@
+//
+// Created by shawnfeng on 2021/9/30.
+//
+
+#include "umx_tcp_listener.h"
+
+#include <umx/umx.h>
+#include <umx_ev/umx_ev.h>
+
+#include <csignal>
+#include <thread>
+#include <utility>
+
+#include "command_manager.h"
+#include "data_printer.h"
+#include "fd_stream.h"
+#include "tcp_server.h"
+
+static umx_get_topics_callback global_topics_callback_ = nullptr;
+
+/*
+ * Returns array of topics metadata
+ */
+static const struct umx_metadata *const *umx_get_topics(size_t *size) {
+  if (global_topics_callback_ != nullptr) {
+    return global_topics_callback_(size);
+  } else {
+    if (size) *size = 0;
+    return nullptr;
+  }
+}
+
+static void CmdGetVersion(umx::listener::Fd &fd,
+                          const std::vector<std::string> &) {
+  fd.write(umx_version());
+  fd.write("\n");
+}
+
+static const umx_metadata *find_meta(const std::string &topic_name) {
+  size_t umx_topics_count = 0;
+  auto topics = umx_get_topics(&umx_topics_count);
+  for (size_t i = 0; i < umx_topics_count; ++i)
+    if (topic_name == topics[i]->name) return topics[i];
+  return nullptr;
+}
+
+static void CmdListener(umx::listener::Fd &fd,
+                        const std::vector<std::string> &argv) {
+  if (argv.empty()) {
+    fd.write("Need topic name, example: listener <topic_name>\n");
+    return;
+  }
+  auto topic_name = argv[0];
+
+  auto meta = find_meta(topic_name);
+  if (!meta) {
+    fd.write("Can't find topic: " + topic_name + "\n");
+    return;
+  }
+
+  umx_sub_t sub = UMX_SUB_INITIALIZER;
+  if (umx_sub_create(&sub, meta) != UMX_OK) {
+    fd.write("Failed to create subscription\n");
+    return;
+  }
+  std::vector<uint8_t> data(meta->size);
+
+  umx_ev_t poll = UMX_EV_INITIALIZER;
+  umx_ev_create(&poll);
+  umx_ev_source_t source = umx_sub_event_source(sub);
+  umx_ev_add(&poll, &source, 0);
+
+  umx::listener::DataPrinter data_printer(*meta);
+  umx_abstime_us last_write_timestamp{};
+  const int timeout_ms = 1000;
+  uint32_t current_timeout_ms = 0;
+  do {
+    umx_ev_source_t ready[1] = {UMX_EV_SOURCE_INITIALIZER};
+    if (umx_ev_loop(&poll, ready, 1, timeout_ms) > 0) {
+      if (umx_sub_check_update(sub) &&
+          umx_sub_copy(sub, data.data()) == UMX_OK) {
+        if (umx_elapsed_time_us(last_write_timestamp) > 100 * 1000) {
+          last_write_timestamp = umx_absolute_time_us();
+          fd.write(data_printer.Convert2String(data.data(), data.size()));
+        }
+      } else {
+        fd.write("Error: Polling was successful but no data was read.\n");
+      }
+      current_timeout_ms = 0;  // Data has been obtained, clear the timeout
+    } else {
+      current_timeout_ms += timeout_ms;
+      fd.write(std::to_string(current_timeout_ms) + "ms" +
+               std::string{" timeout for polling data\n"});
+    }
+    char c;
+    auto ret = fd.read(&c, 1);
+    // == 0 means socket is closed; > 0 means need quit the function.
+    if (ret >= 0) {
+      break;
+    }
+    if (ret == -1 && errno == EAGAIN) {
+      continue;
+    }
+  } while (true);
+
+  umx_ev_remove(&poll, &source);
+  umx_ev_destroy(&poll);
+  umx_sub_destroy(&sub);
+}
+
+static void CmdStatus(umx::listener::Fd &fd,
+                      const std::vector<std::string> &) {
+  char send_buffer[256];
+  snprintf(send_buffer, sizeof(send_buffer),
+           "%-20s %-10s %-10s %-10s %-10s %-10s %-10s\n", "topic", "instance",
+           "queue", "sub", "pub", "index", "age(ms)");
+  fd.write(send_buffer);
+
+  struct StatusCtx {
+    umx::listener::Fd *fd;
+    umx_abstime_us now_us;
+  } ctx{&fd, umx_absolute_time_us()};
+
+  umx_for_each_topic(
+      [](const struct umx_metadata *meta, unsigned int instance,
+         const struct umx_status *status, void *user_ctx) -> bool {
+        auto *c = static_cast<StatusCtx *>(user_ctx);
+        std::string sub_count_str = std::to_string(status->subscriber_count);
+        if (status->has_untracked_subscriber) sub_count_str += "+";
+
+        std::string pub_count_str = std::to_string(status->publisher_count);
+        if (status->has_untracked_publisher) pub_count_str += "+";
+
+        std::string age_str = "-";
+        if (status->last_publish_time_us > 0) {
+          const uint64_t age_us =
+              (c->now_us >= status->last_publish_time_us)
+                  ? (c->now_us - status->last_publish_time_us)
+                  : 0;
+          age_str = std::to_string(age_us / 1000);
+        }
+
+        char line[256];
+        snprintf(line, sizeof(line),
+                 "%-20s %-10u %-10u %-10s %-10s %-10" PRIu32 " %-10s\n", meta->name,
+                 instance, status->queue_size, sub_count_str.c_str(),
+                 pub_count_str.c_str(), status->latest_data_index,
+                 age_str.c_str());
+        c->fd->write(line);
+        return true;
+      },
+      &ctx);
+}
+
+static void TcpSocketSendThread(
+    int socket_fd, const umx::listener::CommandManager &command_manager) {
+  umx::listener::Fd socket(socket_fd);
+
+  std::string read_buffer;
+
+  while (true) {
+    if (socket.poll_in(-1) <= 0) {
+      continue;
+    }
+
+    char buffer[1024];
+    auto n = socket.read(buffer, sizeof(buffer));
+    if (n == 0) break;
+    if (n < 0) continue;
+
+    read_buffer.append(buffer, buffer + n);
+    auto line = umx::listener::get_line(&read_buffer);
+    if (line.empty()) continue;
+
+    auto args = umx::listener::split_string(line, " \t\n");
+    std::string command;
+    if (!args.empty()) {
+      command = *args.begin();
+      args.erase(args.begin());
+    }
+    umx::listener::strip(command);
+    if (!command.empty()) {
+      if (!command_manager.ExecuteCommand(command, socket, args)) {
+        socket.write("Command not found: " + command + "\n");
+        command_manager.ExecuteHelp(socket, args);
+      }
+      break;  // Execute the command only once
+    }
+  }
+}
+
+static void TcpServerThread(uint16_t port) {
+  umx::listener::CommandManager command_manager;
+  command_manager.AddCommand("version", CmdGetVersion, "Print umx version");
+  command_manager.AddCommand("status", CmdStatus, "Print umx status");
+  command_manager.AddCommand("listener", CmdListener,
+                             "topic listener, example: listener topic_name");
+
+  // Prevent process shutdown due to SIGPIPE signal:
+  // https://stackoverflow.com/questions/54871085/is-it-a-good-practice-to-call-pthread-sigmask-in-a-thread-created-by-stdthread
+  sigset_t mask;
+  sigemptyset(&mask);
+  sigaddset(&mask, SIGPIPE);
+  pthread_sigmask(SIG_BLOCK, &mask, nullptr);
+
+  umx::listener::TcpServer tcp_server(port);
+
+  int new_socket;
+  while ((new_socket = tcp_server.accept()) >= 0) {
+    std::thread{TcpSocketSendThread, new_socket, command_manager}.detach();
+  }
+  printf("TCP server finished");
+}
+
+void umx_tcp_listener_init(umx_get_topics_callback callback, uint16_t port) {
+  global_topics_callback_ = callback;
+  std::thread{TcpServerThread, port}.detach();
+}

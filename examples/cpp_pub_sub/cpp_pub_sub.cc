@@ -8,25 +8,25 @@
 #include <cstdio>
 
 #include "umx_ev/umx_ev.h"
-#include "uorb/publication.h"
-#include "uorb/publication_multi.h"
-#include "uorb/subscription.h"
-#include "uorb/subscription_interval.h"
-#include "uorb/topics/example_string.h"
+#include "umx/publication.h"
+#include "umx/publication_multi.h"
+#include "umx/subscription.h"
+#include "umx/subscription_interval.h"
+#include "umx/topics/example_string.h"
 
 void *thread_publisher(void *unused) {
   (void)unused;
-  uorb::PublicationData<uorb::msg::example_string> pub_example_string;
+  umx::PublicationData<umx::msg::example_string> pub_example_string;
 
   for (int i = 0; i < 10; i++) {
     auto &data = pub_example_string.data();
 
-    data.timestamp = orb_absolute_time_us();
+    data.timestamp = umx_absolute_time_us();
     snprintf(reinterpret_cast<char *>(data.str),
              example_string_s::STRING_LENGTH, "%d: %s", i,
              "This is a string message.");
 
-    if (pub_example_string.Publish() != ORB_OK) {
+    if (pub_example_string.Publish() != UMX_OK) {
       printf("Publish error\n");
     }
 
@@ -39,7 +39,7 @@ void *thread_publisher(void *unused) {
 
 void *thread_subscriber(void *unused) {
   (void)unused;
-  uorb::SubscriptionData<uorb::msg::example_string> sub_example_string;
+  umx::SubscriptionData<umx::msg::example_string> sub_example_string;
 
   int timeout_ms = 2000;
 
@@ -70,7 +70,7 @@ void *thread_subscriber(void *unused) {
 }
 
 int main(int, char *[]) {
-  printf("uORB version: %s\n", orb_version() );
+  printf("UMX version: %s\n", umx_version() );
 
   // One publishing thread, three subscription threads
   pthread_t pthread_id;

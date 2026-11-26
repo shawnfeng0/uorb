@@ -26,8 +26,8 @@ jobs:
         run: |
           cmake -B ${{ github.workspace }}/build \
             -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
-            -DUORB_BUILD_TESTS=ON \
-            -DUORB_BUILD_EXAMPLES=ON \
+            -DUMX_BUILD_TESTS=ON \
+            -DUMX_BUILD_EXAMPLES=ON \
             -DCMAKE_C_COMPILER=${{ matrix.compiler.CC }} \
             -DCMAKE_CXX_COMPILER=${{ matrix.compiler.CXX }}
 
@@ -57,8 +57,8 @@ jobs:
         run: |
           cmake -B ${{ github.workspace }}/build \
             -DCMAKE_BUILD_TYPE=Debug \
-            -DUORB_BUILD_TESTS=ON \
-            -DUORB_BUILD_EXAMPLES=ON \
+            -DUMX_BUILD_TESTS=ON \
+            -DUMX_BUILD_EXAMPLES=ON \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_C_FLAGS="${{ matrix.sanitizer.flags }}" \

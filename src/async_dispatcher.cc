@@ -1,15 +1,15 @@
 /**
  * @file async_dispatcher.cc
- * Non-template implementation of uorb::AsyncDispatcher (and EventLoop token definition).
+ * Non-template implementation of umx::AsyncDispatcher (and EventLoop token definition).
  */
 
 #include <sched.h>
-#include <uorb/async_dispatcher.h>
-#include <uorb/event_loop.h>
+#include <umx/async_dispatcher.h>
+#include <umx/event_loop.h>
 
 #include <cstring>
 
-namespace uorb {
+namespace umx {
 constexpr EventLoop::Token EventLoop::kInvalidToken;
 constexpr AsyncDispatcher::Token AsyncDispatcher::kInvalidToken;
 
@@ -209,7 +209,7 @@ AsyncDispatcher::Token AsyncDispatcher::RegisterEntry(EntryBase *entry) {
     UnlinkEntryLocked(token);
     pthread_mutex_unlock(&mu_);
     if (entry->sub._handle) {
-      orb_sub_destroy(&entry->sub);
+      umx_sub_destroy(&entry->sub);
     } else {
       umx_ev_source_destroy(&entry->source);
     }
@@ -330,11 +330,11 @@ void AsyncDispatcher::DestroyEntry(EntryBase *entry) {
     umx_ev_remove(&base_, &entry->source);
   }
   if (entry->sub._handle) {
-    orb_sub_destroy(&entry->sub);
+    umx_sub_destroy(&entry->sub);
   } else {
     umx_ev_source_destroy(&entry->source);
   }
   delete entry;
 }
 
-}  // namespace uorb
+}  // namespace umx

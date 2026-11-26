@@ -71,25 +71,25 @@ static inline void ReadPayloadAtomic(void *dst,
   }
 }
 
-uorb::DeviceNode::DeviceNode(const struct orb_metadata &meta, uint8_t instance)
+umx::DeviceNode::DeviceNode(const struct umx_metadata &meta, uint8_t instance)
     : meta_(meta),
-      physical_slots_(RoundPowOfTwo(meta.o_queue_size) == 1u
+      physical_slots_(RoundPowOfTwo(meta.queue_size) == 1u
                           ? 2u
-                          : static_cast<uint32_t>(RoundPowOfTwo(meta.o_queue_size))),
+                          : static_cast<uint32_t>(RoundPowOfTwo(meta.queue_size))),
       physical_mask_(physical_slots_ - 1u),
-      payload_words_((static_cast<size_t>(meta.o_size) + sizeof(size_t) - 1u) / sizeof(size_t)),
+      payload_words_((static_cast<size_t>(meta.size) + sizeof(size_t) - 1u) / sizeof(size_t)),
       seq_offset_(static_cast<size_t>(physical_slots_) * payload_words_ *
                   sizeof(std::atomic<size_t>)),
-      item_size_(meta.o_size),
-      queue_size_(RoundPowOfTwo(meta.o_queue_size)),
+      item_size_(meta.size),
+      queue_size_(RoundPowOfTwo(meta.queue_size)),
       instance_(instance) {}
 
-uorb::DeviceNode::~DeviceNode() {
+umx::DeviceNode::~DeviceNode() {
   base::Allocator::Free(buffer_.load(std::memory_order_relaxed));
   base::Allocator::Free(loan_buffer_.load(std::memory_order_relaxed));
 }
 
-bool uorb::DeviceNode::Copy(void *dst, unsigned *sub_generation_ptr) const {
+bool umx::DeviceNode::Copy(void *dst, unsigned *sub_generation_ptr) const {
   if (!dst || !sub_generation_ptr) {
     return false;
   }
@@ -162,11 +162,11 @@ bool uorb::DeviceNode::Copy(void *dst, unsigned *sub_generation_ptr) const {
   }
 }
 
-unsigned uorb::DeviceNode::updates_available(unsigned generation) const {
+unsigned umx::DeviceNode::updates_available(unsigned generation) const {
   return generation_.load(std::memory_order_seq_cst) - generation;
 }
 
-bool uorb::DeviceNode::EnsureBuffer() {
+bool umx::DeviceNode::EnsureBuffer() {
   if (buffer_.load(std::memory_order_acquire) != nullptr) {
     return true;
   }
@@ -199,14 +199,14 @@ bool uorb::DeviceNode::EnsureBuffer() {
   return true;
 }
 
-orb_err uorb::DeviceNode::Loan(void **out_msg) {
+umx_err umx::DeviceNode::Loan(void **out_msg) {
   if (!out_msg) {
-    return ORB_ERR_INVALID;
+    return UMX_ERR_INVALID;
   }
   *out_msg = nullptr;
 
   if (!EnsureBuffer()) {
-    return ORB_ERR_NO_MEM;
+    return UMX_ERR_NO_MEM;
   }
 
   uint8_t *lbuf = loan_buffer_.load(std::memory_order_acquire);
@@ -216,7 +216,7 @@ orb_err uorb::DeviceNode::Loan(void **out_msg) {
     if (!lbuf) {
       void *raw = base::Allocator::Alloc(item_size_);
       if (!raw) {
-        return ORB_ERR_NO_MEM;
+        return UMX_ERR_NO_MEM;
       }
       lbuf = static_cast<uint8_t *>(raw);
       loan_buffer_.store(lbuf, std::memory_order_release);
@@ -225,33 +225,33 @@ orb_err uorb::DeviceNode::Loan(void **out_msg) {
 
   bool expected = false;
   if (!loan_in_use_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-    return ORB_ERR_BUSY;
+    return UMX_ERR_BUSY;
   }
 
   std::memset(lbuf, 0, item_size_);
   *out_msg = lbuf;
-  return ORB_OK;
+  return UMX_OK;
 }
 
-orb_err uorb::DeviceNode::PublishLoaned(void *loaned_msg) {
+umx_err umx::DeviceNode::PublishLoaned(void *loaned_msg) {
   uint8_t *lbuf = loan_buffer_.load(std::memory_order_acquire);
   if (!loaned_msg || loaned_msg != lbuf || !loan_in_use_.load(std::memory_order_acquire)) {
-    return ORB_ERR_INVALID;
+    return UMX_ERR_INVALID;
   }
 
   const bool ok = Publish(lbuf);
   loan_in_use_.store(false, std::memory_order_release);
-  return ok ? ORB_OK : ORB_ERR_NO_MEM;
+  return ok ? UMX_OK : UMX_ERR_NO_MEM;
 }
 
-void uorb::DeviceNode::DiscardLoan(void *loaned_msg) {
+void umx::DeviceNode::DiscardLoan(void *loaned_msg) {
   uint8_t *lbuf = loan_buffer_.load(std::memory_order_acquire);
   if (loaned_msg && loaned_msg == lbuf) {
     loan_in_use_.store(false, std::memory_order_release);
   }
 }
 
-bool uorb::DeviceNode::Publish(const void *data) {
+bool umx::DeviceNode::Publish(const void *data) {
   if (data == nullptr) {
     return false;
   }
@@ -285,7 +285,7 @@ bool uorb::DeviceNode::Publish(const void *data) {
     // 3) Mark even with release semantics before advancing generation_.
     seq_base[slot].store(even_seq, std::memory_order_release);
 
-    last_publish_time_us_.store(orb_absolute_time_us(), std::memory_order_release);
+    last_publish_time_us_.store(umx_absolute_time_us(), std::memory_order_release);
     generation_.store(cur_gen + 1u, std::memory_order_seq_cst);
     if (!has_published_.load(std::memory_order_relaxed)) {
       has_published_.store(true, std::memory_order_release);
@@ -302,7 +302,7 @@ bool uorb::DeviceNode::Publish(const void *data) {
   return true;
 }
 
-bool uorb::DeviceNode::RegisterWaiter(detail::WaiterEntry *entry) {
+bool umx::DeviceNode::RegisterWaiter(detail::WaiterEntry *entry) {
   if (!entry || !entry->source) {
     return false;
   }
@@ -313,7 +313,7 @@ bool uorb::DeviceNode::RegisterWaiter(detail::WaiterEntry *entry) {
   return true;
 }
 
-bool uorb::DeviceNode::UnregisterWaiter(detail::WaiterEntry *entry) {
+bool umx::DeviceNode::UnregisterWaiter(detail::WaiterEntry *entry) {
   if (!entry) {
     return false;
   }
@@ -326,32 +326,32 @@ bool uorb::DeviceNode::UnregisterWaiter(detail::WaiterEntry *entry) {
   return true;
 }
 
-void uorb::DeviceNode::NotifyWaiters() {
+void umx::DeviceNode::NotifyWaiters() {
   base::LockGuard<base::Mutex> lg(waiter_lock_);
   for (auto &entry : waiter_list_) {
     entry.source->notify_waiters();
   }
 }
 
-void uorb::DeviceNode::add_subscriber() {
+void umx::DeviceNode::add_subscriber() {
   subscriber_count_.fetch_add(1, std::memory_order_relaxed);
 }
 
-void uorb::DeviceNode::remove_subscriber() {
+void umx::DeviceNode::remove_subscriber() {
   subscriber_count_.fetch_sub(1, std::memory_order_relaxed);
 }
 
-void uorb::DeviceNode::mark_untracked_subscriber() {
+void umx::DeviceNode::mark_untracked_subscriber() {
   if (!has_untracked_subscriber_.load(std::memory_order_relaxed)) {
     has_untracked_subscriber_.store(true, std::memory_order_release);
   }
 }
 
-unsigned uorb::DeviceNode::initial_generation() const {
+unsigned umx::DeviceNode::initial_generation() const {
   const bool published = has_published_.load(std::memory_order_acquire);
   const unsigned gen = generation_.load(std::memory_order_acquire);
 
-  if (meta_.o_durability == ORB_DURABILITY_VOLATILE) {
+  if (meta_.durability == UMX_DURABILITY_VOLATILE) {
     return gen;
   }
 
@@ -359,21 +359,21 @@ unsigned uorb::DeviceNode::initial_generation() const {
   return (published || gen != 0) ? (gen - 1) : 0;
 }
 
-void uorb::DeviceNode::remove_publisher() {
+void umx::DeviceNode::remove_publisher() {
   publisher_count_.fetch_sub(1, std::memory_order_release);
 }
 
-void uorb::DeviceNode::add_publisher() {
+void umx::DeviceNode::add_publisher() {
   publisher_count_.fetch_add(1, std::memory_order_release);
 }
 
-void uorb::DeviceNode::mark_untracked_publisher() {
+void umx::DeviceNode::mark_untracked_publisher() {
   if (!has_untracked_publisher_.load(std::memory_order_relaxed)) {
     has_untracked_publisher_.store(true, std::memory_order_release);
   }
 }
 
-void uorb::DeviceNode::FillStatus(orb_status *status) const {
+void umx::DeviceNode::FillStatus(umx_status *status) const {
   status->queue_size = queue_size_;
   status->subscriber_count = subscriber_count();
   status->has_untracked_subscriber = has_untracked_subscriber_.load(std::memory_order_acquire);

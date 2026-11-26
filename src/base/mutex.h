@@ -10,7 +10,7 @@
 
 #include <pthread.h>
 
-namespace uorb {
+namespace umx {
 namespace base {
 
 /// The standard Mutex type.
@@ -62,5 +62,5 @@ class LockGuard {
 };
 
 }  // namespace base
-}  // namespace uorb
+}  // namespace umx
 

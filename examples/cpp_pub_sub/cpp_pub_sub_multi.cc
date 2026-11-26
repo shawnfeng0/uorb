@@ -7,20 +7,20 @@
 #include <thread>
 
 #include "umx_ev/umx_ev.h"
-#include "uorb/publication_multi.h"
-#include "uorb/subscription.h"
-#include "uorb/topics/example_string.h"
+#include "umx/publication_multi.h"
+#include "umx/subscription.h"
+#include "umx/topics/example_string.h"
 
 void publish_instance(const char *label) {
-  uorb::PublicationMultiData<uorb::msg::example_string> publisher;
+  umx::PublicationMultiData<umx::msg::example_string> publisher;
 
   for (int message_index = 0; message_index < 5; ++message_index) {
     auto &message = publisher.data();
-    message.timestamp = orb_absolute_time_us();
+    message.timestamp = umx_absolute_time_us();
     snprintf(reinterpret_cast<char *>(message.str), example_string_s::STRING_LENGTH,
              "%s message %d", label, message_index);
 
-    if (publisher.Publish() != ORB_OK) {
+    if (publisher.Publish() != UMX_OK) {
       printf("Publish %s failed\n", label );
       return;
     }
@@ -31,7 +31,7 @@ void publish_instance(const char *label) {
 }
 
 void subscribe_instance(uint8_t instance) {
-  uorb::SubscriptionData<uorb::msg::example_string> subscription(instance);
+  umx::SubscriptionData<umx::msg::example_string> subscription(instance);
   umx_ev_t poll = UMX_EV_INITIALIZER;
   umx_ev_create(&poll);
   umx_ev_source_t src = subscription.event_source();
@@ -56,7 +56,7 @@ void subscribe_instance(uint8_t instance) {
 }
 
 int main() {
-  printf("uORB version: %s\n", orb_version() );
+  printf("UMX version: %s\n", umx_version() );
 
   std::thread first_subscriber(subscribe_instance, 0);
   std::thread second_subscriber(subscribe_instance, 1);
