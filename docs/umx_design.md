@@ -50,14 +50,16 @@
 ```text
 +-------------------------------------------------------------------+
 | L3: 通信模式层（强类型 C++14 + 纯 C API）                           |
-|     Node · Publisher / Subscriber · Client / Server (RPC)         |
-|     EventLoop (Notification + Deadline + Interval, 0 线程)        |
-|     AsyncDispatcher (显式工作线程)                                 |
+|     Node · Publisher<T> / Subscriber<T> (定长结构)                 |
+|     BytesPublisher / BytesSubscriber (大/变长图像、音视频零拷贝)   |
+|     Client / Server (RPC) · EventLoop (0 线程) · AsyncDispatcher  |
 +-------------------------------------------------------------------+
-| L2: 统一无锁通道层（RingChannel — 进程内 & 跨进程 100% 同代码）      |
-|     Immutable Header (magic/ver/caps/type_hash/qos/layout)        |
+| L2: 统一无锁通道层（进程内 & 跨进程 100% 同代码）                    |
+|     Immutable Header (magic/ver/caps/mode/type_hash/qos/layout)   |
 |     Dynamic Hot Header (独立缓存行: write_gen/epoch/bell/waiters)  |
-|     Slots (内置 SampleHeader 信封 + Payload + SeqLock，全相对偏移) |
+|     Mode A — InlineRing:   SeqLock + SampleHeader + 定长 T         |
+|     Mode B — ZeroCopyRing: 64B 描述符环 + 多级分档 ChunkPool       |
+|                            (refcount + HeldTable，1 写 N 读零拷贝) |
 +-------------------------------------------------------------------+
 | L1: 平台内存、唤醒与存活原语（极薄可替换层）                         |
 |     PAL (必选):    Mutex / CondVar / Clock / Allocator / Yield    |
@@ -87,12 +89,15 @@
 - **Immutable Contract Header**：`magic`、`protocol_version`、`capability_flags`、`type_hash`（基于字段/大小/对齐）、`payload_size`、`queue_depth`、`overflow_policy`、`durability`。首创者定死，后续 `open_or_create` 严格校验一致，不匹配立刻返回 `UMX_ERR_TYPE_MISMATCH` / `UMX_ERR_QOS_MISMATCH`。
 - **Dynamic Hot Header**（独立缓存行防伪共享）：`write_gen`、`epoch`、`bell`、`waiter_count`、`last_publish_ns`、`active_pubs`、`active_subs`。
 
-### 4.3 内置随路信封 `SampleHeader`（v0.1 落地，借鉴 `keel` & `iceoryx2`）
-- 业务结构体不再强制写 `uint64_t timestamp;` 字段。每个槽位自动附带定长信封头（32B）：
-  - `seq`（单调序列号，用于精确计算 `dropped_count` 与去重）
-  - `published_ns`（框架自动填充的单调发布时刻）
-  - `stamp_ns`（可选物理采样/仿真时刻，支持下游继承）
-  - `source_id` / `flags`（发布者标识、追踪/RPC 标记）
+### 4.3 双模式载荷数据面与内置信封 `SampleHeader`（v0.1 落地，借鉴 `keel` / `iceoryx2` / `shmipc-spec`）
+- **内置随路信封 `SampleHeader`（32B）**：业务数据不再强制手写 `timestamp`，每条消息自动携带 `seq`、`published_ns`、`stamp_ns`、`source_id`、`payload_len`、`flags`。
+- **Mode A：`InlineRing`（定长小消息，如 IMU / 位姿 / 控制指令）**：
+  - 槽内直存 `[SeqLock][SampleHeader][T]`，读端 100% 无锁拷贝，零引用计数开销，最适合高频控制与 MCU/RTOS。
+- **Mode B：`ZeroCopyRing` + 多级分档 `ChunkPool`（大数据 & 变长音视频帧，如 RAW 图像、H.264/H.265 IDR/P 帧、PCM/AAC 音频）**：
+  - **变长分档零碎片**（借鉴 `shmipc-spec`）：池内可配置单档大块（如 `8 × 6MB` 图像帧）或多级档位（如 `4KB × 64` + `64KB × 32` + `512KB × 16` 适配视频 P/I 帧混合流），`LoanBytes(need_size)` O(1) 选中最小匹配档位，提交时写入真实字节数 `actual_len <= capacity`；
+  - **1 写 N 读真零拷贝**（借鉴 `keel` & `iceoryx2`）：环形队列仅传递 64B 描述符 `(chunk_offset, capacity, actual_len, tier)`，多个消费者（如编码、AI 推理、落盘、显示）直接通过 RAII `SampleView` 只读共享同一块 SHM 物理页，析构自动 `refcount - 1`；
+  - **崩溃不泄漏**：每块带 `atomic<uint32_t> refcount` + `generation`（防 ABA），每端点在 `HeldTable` 登记当前持有的 chunk，若某消费者进程被 `SIGKILL`，由存活端通过 `flock` 探测死亡并自动归还其持有的所有 chunk 引用计数；
+  - **覆写安全**：`OverwriteOldest` 挤出旧描述符时仅将旧 chunk `refcount - 1`，正在被慢消费者读取的图像帧绝不会被写端覆写撕裂。
 
 ### 4.4 消息可靠性、丢弃与背压策略（v0.1 落地，借鉴 `iceoryx2` / `keel` / `zenoh`）
 - **Pub/Sub 高频流（默认）**：`OverflowPolicy::kOverwriteOldest` — 永不阻塞发布者，订阅端零开销精确累计 `dropped_count`。
@@ -115,7 +120,7 @@
 - 内部保留前缀：`/@sys/...`（系统监控/拓扑）、`/@rpc/<service>/req` 与 `/@rpc/<service>/rep`（RPC 通道），与业务话题天然隔离。
 
 ### 4.7 留给 v0.2+ 的进阶扩展（不阻塞 v0.1，架构已留好口子）
-- **变长 / 大载荷多级分档零拷贝池**（借鉴 `cloudwego/shmipc-spec` 多级 `BufferList` + 偏移链表 & `keel` 引用计数 `Sample<T>` RAII 借用）；
+- **超大数据分片链表（Scatter-Gather Slice Chain）**（借鉴 `cloudwego/shmipc-spec`：超过最大单档块时多块串链）；
 - **轻量无堆分配动态容器 `umx::Pod` / `Variant`**（融合 `PipeWire spa_pod` 8B TLV 头 + `D-Bus / GVariant` 紧凑类型签名），用于参数服务、动态 RPC 与免头文件 CLI 自省；
 - **多输入 DAG 确定性激活调度**（借鉴 `PipeWire` 共享 `Activation pending` 计数器）；
 - **轻量共享参数表（Blackboard）** 与 **SHM 滚动黑匣子（Flight Recorder）+ 272 桶延迟直方图**（借鉴 `iceoryx2` & `keel`）；
@@ -127,7 +132,8 @@
 
 1. **Step 1 — 清理旧 uORB 包袱 + 极简 `umx_pal` (`pal_posix`) + `umx_ev` 收口到 PAL**
 2. **Step 2 — 内存段抽象 (`MemoryRegion`：`StaticRegion` / `HeapRegion` / `ShmRegion`)**（含 `flock` 防竞态 + `fallocate`/`F_PREALLOCATE` 防 `SIGBUS` + `fork()` 跨进程并发测试）
-3. **Step 3 — 统一无锁通道 `RingChannel`**（Immutable/Dynamic Header 分离 + `SampleHeader` 信封 + `type_hash` 校验 + `OverwriteOldest`/`RejectNew` + `dropped_count` + 跨进程 `fork()` 读写压测）
-4. **Step 4 — 跨进程唤醒（SHM Bell + `waiter_count` + `futex`/`os_sync`）+ `flock` 崩溃检测与自愈（真实 `SIGKILL` 测试）**
-5. **Step 5 — L3 顶层 API（`Node` / `Publisher` / `Subscriber` / `LoanedSample` / 三合一 `EventLoop` / `AsyncDispatcher` + 纯 C API）**
-6. **Step 6 — 基于双通道的轻量 RPC（`Client` / `Server`，含 `req_id` + `deadline_ns` + Fail-Fast + 进程内 & 跨进程双验证）**
+3. **Step 3a — 定长无锁通道 `InlineRing`**（Immutable/Dynamic Header 分离 + `SampleHeader` 信封 + `type_hash` 校验 + `OverwriteOldest`/`RejectNew` + `dropped_count` + 跨进程 `fork()` 压测）
+4. **Step 3b — 大/变长零拷贝通道 `ChunkPool` + `ZeroCopyRing`**（多级分档池 + 相对偏移空闲链表 + `refcount` + `HeldTable` + 图像/变长视频帧 1 写 N 读真零拷贝跨进程测试）
+5. **Step 4 — 跨进程唤醒（SHM Bell + `waiter_count` + `futex`/`os_sync`）+ `flock` 崩溃自愈（含 `SIGKILL` 后自动归还 `HeldTable` 持有块测试）**
+6. **Step 5 — L3 顶层 API（`Node` / `Publisher<T>` / `Subscriber<T>` / `BytesPublisher` / `BytesSubscriber` / 三合一 `EventLoop` / `AsyncDispatcher` + 纯 C API）**
+7. **Step 6 — 基于双通道的轻量 RPC（`Client` / `Server`，含 `req_id` + `deadline_ns` + Fail-Fast + 进程内 & 跨进程双验证）**
