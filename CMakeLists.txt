@@ -34,6 +34,7 @@ add_subdirectory(components/umx_ev)
 set(UMX_SOURCES
     src/core/types.cc
     src/core/region.cc
+    src/core/inline_ring.cc
 )
 if (UMX_ENABLE_SHM)
     list(APPEND UMX_SOURCES src/shm/shm_region.cc)
@@ -71,6 +72,7 @@ if (UMX_BUILD_TESTS)
         components/umx_ev/tests/umx_ev_test.cc
         components/umx_ev/tests/event_poll_internal_test.cc
         tests/region_test.cc
+        tests/inline_ring_test.cc
     )
     if (UMX_ENABLE_SHM)
         list(APPEND UMX_TEST_SOURCES tests/shm_region_test.cc)

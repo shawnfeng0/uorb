@@ -24,5 +24,6 @@ target_sources(app PRIVATE
     "${UMX_ROOT}/components/umx_ev/src/umx_ev_source.cc"
     "${UMX_ROOT}/src/core/types.cc"
     "${UMX_ROOT}/src/core/region.cc"
+    "${UMX_ROOT}/src/core/inline_ring.cc"
     "${UMX_ROOT}/tests/rtos/umx_rtos_smoke.cc"
 )

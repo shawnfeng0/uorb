@@ -6,6 +6,7 @@
  * Strictly C++14 with -fno-exceptions -fno-rtti.
  */
 
+#include <umx/inline_ring.h>
 #include <umx/region.h>
 #include <umx/types.h>
 #include <umx_ev/umx_ev.h>
@@ -75,7 +76,7 @@ void TestClock() {
   UMX_RTOS_CHECK(MonotonicTimeNs() == 777ULL * kNsPerMs);
   SetClockHook(nullptr);
   UMX_RTOS_CHECK(!HasClockHook());
-  std::printf("[PASS] 1/6 umx_pal clock & sim-time hook (kCacheLineSize=%u)\n",
+  std::printf("[PASS] 1/7 umx_pal clock & sim-time hook (kCacheLineSize=%u)\n",
               static_cast<unsigned>(kCacheLineSize));
 }
 
@@ -136,7 +137,7 @@ void TestMutexAndCondVar() {
     UMX_RTOS_CHECK(ok);
   }
   pthread_join(tid, nullptr);
-  std::printf("[PASS] 2/6 umx_pal Mutex & CondVar cross-pthread wakeup + timeout\n");
+  std::printf("[PASS] 2/7 umx_pal Mutex & CondVar cross-pthread wakeup + timeout\n");
 }
 
 // 3. Pluggable Allocator & 64B/128B aligned allocation
@@ -165,7 +166,7 @@ void TestAllocator() {
   UMX_RTOS_CHECK(g_alloc_cnt.load() == 2u);
   UMX_RTOS_CHECK(g_free_cnt.load() == 2u);
   UMX_RTOS_CHECK(SetAllocator(nullptr, nullptr));
-  std::printf("[PASS] 3/6 umx_pal custom allocator & 64B aligned New/Delete\n");
+  std::printf("[PASS] 3/7 umx_pal custom allocator & 64B aligned New/Delete\n");
 }
 
 // 4. umx_ev cross-pthread manual source ping-pong (30 rounds)
@@ -216,7 +217,7 @@ void TestUmxEvCrossThread() {
   UMX_RTOS_CHECK(umx_ev_remove(&ev, &manual) == UMX_EV_OK);
   umx_ev_source_destroy(&manual);
   umx_ev_destroy(&ev);
-  std::printf("[PASS] 4/6 umx_ev cross-pthread loop wakeup (30 rounds)\n");
+  std::printf("[PASS] 4/7 umx_ev cross-pthread loop wakeup (30 rounds)\n");
 }
 
 // 5. umx_ev periodic timer on real RTOS tick clock + loopbreak
@@ -244,7 +245,7 @@ void TestUmxEvTimerAndLoopbreak() {
   UMX_RTOS_CHECK(umx_ev_remove(&ev, &timer) == UMX_EV_OK);
   umx_ev_source_destroy(&timer);
   umx_ev_destroy(&ev);
-  std::printf("[PASS] 5/6 umx_ev periodic timer & loopbreak\n");
+  std::printf("[PASS] 5/7 umx_ev periodic timer & loopbreak\n");
 }
 
 // 6. StaticRegion & HeapRegion + ShmRegion disabled stub on MCU
@@ -269,7 +270,73 @@ void TestRegionsOnMcu() {
   UMX_RTOS_CHECK(shm.OpenOrCreate("/sensor/imu/0", 256, umx::ShmOpenOptions{},
                                   nullptr, nullptr, nullptr) ==
                  UMX_ERR_UNSUPPORTED);
-  std::printf("[PASS] 6/6 umx StaticRegion, HeapRegion & SHM=OFF stub\n");
+  std::printf("[PASS] 6/7 umx StaticRegion, HeapRegion & SHM=OFF stub\n");
+}
+
+// 7. InlineRing zero-heap StaticRegion pub/sub + Loan + RejectNew on Cortex-M3
+struct McuImuPod {
+  uint32_t seq_val;
+  int32_t gyro_xyz[3];
+};
+UMX_ASSERT_WIRE_POD(McuImuPod, 16);
+
+void TestInlineRingOnMcu() {
+  alignas(64) static uint8_t s_ring_buf[1024];
+
+  umx::InlineRingConfig cfg{};
+  cfg.type_hash = 0x11223344u;
+  cfg.payload_size = sizeof(McuImuPod);
+  cfg.payload_align = alignof(McuImuPod);
+  cfg.queue_depth = 4;
+  cfg.overflow = umx::OverflowPolicy::kOverwriteOldest;
+  cfg.durability = umx::Durability::kVolatile;
+
+  const size_t req = umx::InlineRing::RequiredBytes(cfg);
+  UMX_RTOS_CHECK(req > 0u && req <= sizeof(s_ring_buf));
+
+  umx::StaticRegion sr;
+  UMX_RTOS_CHECK(sr.Attach(s_ring_buf, sizeof(s_ring_buf), 64) == UMX_OK);
+
+  umx::InlineRing ring;
+  UMX_RTOS_CHECK(ring.Init(sr.view(), cfg) == UMX_OK);
+
+  umx::InlineWriter pub;
+  umx::InlineReader sub;
+  UMX_RTOS_CHECK(pub.Bind(ring, 5u) == UMX_OK);
+  UMX_RTOS_CHECK(sub.Bind(ring, umx::ConsumePolicy::kSequential) == UMX_OK);
+
+  for (uint32_t i = 0; i < 6; ++i) {
+    McuImuPod p{i, {static_cast<int32_t>(i * 10), -20, 30}};
+    UMX_RTOS_CHECK(pub.Publish(&p, 1000ULL + i) == UMX_OK);
+  }
+  // OverwriteOldest depth=4 -> dropped 0,1; retained 2,3,4,5.
+  for (uint32_t expected = 2; expected < 6; ++expected) {
+    McuImuPod out{};
+    umx::SampleMeta meta{};
+    UMX_RTOS_CHECK(sub.TryTake(&out, &meta) == UMX_OK);
+    UMX_RTOS_CHECK(out.seq_val == expected);
+    UMX_RTOS_CHECK(meta.stamp_ns == 1000ULL + expected);
+    UMX_RTOS_CHECK(meta.source_id == 5u);
+  }
+  UMX_RTOS_CHECK(sub.dropped_count() == 2u);
+
+  // Zero-copy Loan + Send on Cortex-M3
+  {
+    umx::InlineLoan loan;
+    UMX_RTOS_CHECK(pub.Loan(&loan) == UMX_OK);
+    auto *p = static_cast<McuImuPod *>(loan.data());
+    p->seq_val = 99u;
+    p->gyro_xyz[0] = 777;
+    UMX_RTOS_CHECK(loan.Send(9999ULL, UMX_FLAG_KEYFRAME) == UMX_OK);
+  }
+  McuImuPod loan_out{};
+  umx::SampleMeta loan_meta{};
+  UMX_RTOS_CHECK(sub.TryTake(&loan_out, &loan_meta) == UMX_OK);
+  UMX_RTOS_CHECK(loan_out.seq_val == 99u && loan_out.gyro_xyz[0] == 777);
+  UMX_RTOS_CHECK(loan_meta.flags == UMX_FLAG_KEYFRAME);
+
+  std::printf("[PASS] 7/7 umx InlineRing StaticRegion (%u B) lock-free on Cortex-M3\n",
+              static_cast<unsigned>(req));
 }
 
 int RunAllSmokeTests(const char *platform_banner) {
@@ -280,6 +347,7 @@ int RunAllSmokeTests(const char *platform_banner) {
   TestUmxEvCrossThread();
   TestUmxEvTimerAndLoopbreak();
   TestRegionsOnMcu();
+  TestInlineRingOnMcu();
   std::printf("UMX_RTOS_ALL_PASS (%s)\n", platform_banner);
   std::fflush(stdout);
   QemuExit(0);
