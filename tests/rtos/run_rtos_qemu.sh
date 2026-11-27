@@ -37,8 +37,9 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
   CXX_FLAGS=(
     -mcpu=cortex-m3 -mthumb -mabi=aapcs -Os -ffunction-sections -fdata-sections
     -std=c++14 -fno-exceptions -fno-rtti -fno-use-cxa-atexit -Wall -Wextra
-    -D__NuttX__ -DUMX_RTOS_NUTTX=1
+    -D__NuttX__ -DUMX_RTOS_NUTTX=1 -DUMX_ENABLE_SHM=0
     -isystem "${NUTTX}/include"
+    -I"${UMX_ROOT}/include"
     -I"${UMX_ROOT}/components/umx_pal/include"
     -I"${UMX_ROOT}/components/umx_ev/include"
     -I"${UMX_ROOT}/components/umx_ev/src"
@@ -47,6 +48,8 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/components/umx_pal/src/pal_posix.cc" -o "${BDIR}/pal_posix.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/components/umx_ev/src/umx_ev.cc" -o "${BDIR}/umx_ev.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/components/umx_ev/src/umx_ev_source.cc" -o "${BDIR}/umx_ev_source.o"
+  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/types.cc" -o "${BDIR}/types.o"
+  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/region.cc" -o "${BDIR}/region.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/tests/rtos/umx_rtos_smoke.cc" -o "${BDIR}/umx_rtos_smoke.o"
 
   BOARD_LIB="$(find "${NUTTX}" -name "libboard.a" | head -n 1)"
@@ -59,7 +62,8 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
     -T"${NUTTX}/boards/arm/tiva/lm3s6965-ek/scripts/ld.script" \
     --defsym=zeroring_test_main=umx_smoke_main \
     "${HEAD_OBJ}" \
-    "${BDIR}/pal_posix.o" "${BDIR}/umx_ev.o" "${BDIR}/umx_ev_source.o" "${BDIR}/umx_rtos_smoke.o" \
+    "${BDIR}/pal_posix.o" "${BDIR}/umx_ev.o" "${BDIR}/umx_ev_source.o" \
+    "${BDIR}/types.o" "${BDIR}/region.o" "${BDIR}/umx_rtos_smoke.o" \
     --start-group \
     "${BOARD_LIB}" \
     "${NUTTX}/staging/libsched.a" \

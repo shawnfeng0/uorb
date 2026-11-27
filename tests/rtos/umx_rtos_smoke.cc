@@ -6,6 +6,8 @@
  * Strictly C++14 with -fno-exceptions -fno-rtti.
  */
 
+#include <umx/region.h>
+#include <umx/types.h>
 #include <umx_ev/umx_ev.h>
 #include <umx_pal/pal.h>
 
@@ -73,7 +75,7 @@ void TestClock() {
   UMX_RTOS_CHECK(MonotonicTimeNs() == 777ULL * kNsPerMs);
   SetClockHook(nullptr);
   UMX_RTOS_CHECK(!HasClockHook());
-  std::printf("[PASS] 1/5 umx_pal clock & sim-time hook (kCacheLineSize=%u)\n",
+  std::printf("[PASS] 1/6 umx_pal clock & sim-time hook (kCacheLineSize=%u)\n",
               static_cast<unsigned>(kCacheLineSize));
 }
 
@@ -134,7 +136,7 @@ void TestMutexAndCondVar() {
     UMX_RTOS_CHECK(ok);
   }
   pthread_join(tid, nullptr);
-  std::printf("[PASS] 2/5 umx_pal Mutex & CondVar cross-pthread wakeup + timeout\n");
+  std::printf("[PASS] 2/6 umx_pal Mutex & CondVar cross-pthread wakeup + timeout\n");
 }
 
 // 3. Pluggable Allocator & 64B/128B aligned allocation
@@ -163,7 +165,7 @@ void TestAllocator() {
   UMX_RTOS_CHECK(g_alloc_cnt.load() == 2u);
   UMX_RTOS_CHECK(g_free_cnt.load() == 2u);
   UMX_RTOS_CHECK(SetAllocator(nullptr, nullptr));
-  std::printf("[PASS] 3/5 umx_pal custom allocator & 64B aligned New/Delete\n");
+  std::printf("[PASS] 3/6 umx_pal custom allocator & 64B aligned New/Delete\n");
 }
 
 // 4. umx_ev cross-pthread manual source ping-pong (30 rounds)
@@ -214,7 +216,7 @@ void TestUmxEvCrossThread() {
   UMX_RTOS_CHECK(umx_ev_remove(&ev, &manual) == UMX_EV_OK);
   umx_ev_source_destroy(&manual);
   umx_ev_destroy(&ev);
-  std::printf("[PASS] 4/5 umx_ev cross-pthread loop wakeup (30 rounds)\n");
+  std::printf("[PASS] 4/6 umx_ev cross-pthread loop wakeup (30 rounds)\n");
 }
 
 // 5. umx_ev periodic timer on real RTOS tick clock + loopbreak
@@ -242,7 +244,32 @@ void TestUmxEvTimerAndLoopbreak() {
   UMX_RTOS_CHECK(umx_ev_remove(&ev, &timer) == UMX_EV_OK);
   umx_ev_source_destroy(&timer);
   umx_ev_destroy(&ev);
-  std::printf("[PASS] 5/5 umx_ev periodic timer & loopbreak\n");
+  std::printf("[PASS] 5/6 umx_ev periodic timer & loopbreak\n");
+}
+
+// 6. StaticRegion & HeapRegion + ShmRegion disabled stub on MCU
+void TestRegionsOnMcu() {
+  alignas(64) static uint8_t static_buf[256];
+  umx::StaticRegion sr;
+  UMX_RTOS_CHECK(sr.Attach(static_buf, sizeof(static_buf), 64) == UMX_OK);
+  UMX_RTOS_CHECK(sr.valid() && sr.size() == 256u);
+
+  umx::HeapRegion hr;
+  UMX_RTOS_CHECK(hr.Allocate(256, 64) == UMX_OK);
+  UMX_RTOS_CHECK(hr.valid());
+  UMX_RTOS_CHECK((reinterpret_cast<uintptr_t>(hr.data()) & 63u) == 0u);
+
+  char enc[64]{};
+  char dec[64]{};
+  UMX_RTOS_CHECK(umx::EncodeTopicFilename("/sensor/imu/0", enc, sizeof(enc)));
+  UMX_RTOS_CHECK(umx::DecodeTopicFilename(enc, dec, sizeof(dec)));
+  UMX_RTOS_CHECK(std::strcmp(dec, "/sensor/imu/0") == 0);
+
+  umx::ShmRegion shm;
+  UMX_RTOS_CHECK(shm.OpenOrCreate("/sensor/imu/0", 256, umx::ShmOpenOptions{},
+                                  nullptr, nullptr, nullptr) ==
+                 UMX_ERR_UNSUPPORTED);
+  std::printf("[PASS] 6/6 umx StaticRegion, HeapRegion & SHM=OFF stub\n");
 }
 
 int RunAllSmokeTests(const char *platform_banner) {
@@ -252,6 +279,7 @@ int RunAllSmokeTests(const char *platform_banner) {
   TestAllocator();
   TestUmxEvCrossThread();
   TestUmxEvTimerAndLoopbreak();
+  TestRegionsOnMcu();
   std::printf("UMX_RTOS_ALL_PASS (%s)\n", platform_banner);
   std::fflush(stdout);
   QemuExit(0);

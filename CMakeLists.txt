@@ -29,18 +29,55 @@ add_subdirectory(components/umx_pal)
 add_subdirectory(components/umx_ev)
 
 # =============================================================================
+# L1-L3: umx core library
+# =============================================================================
+set(UMX_SOURCES
+    src/core/types.cc
+    src/core/region.cc
+)
+if (UMX_ENABLE_SHM)
+    list(APPEND UMX_SOURCES src/shm/shm_region.cc)
+endif ()
+
+add_library(umx STATIC ${UMX_SOURCES})
+target_include_directories(umx
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_compile_options(umx
+    PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti>
+        -Wall -Wextra
+)
+if (UMX_ENABLE_SHM)
+    target_compile_definitions(umx PUBLIC UMX_ENABLE_SHM=1)
+else ()
+    target_compile_definitions(umx PUBLIC UMX_ENABLE_SHM=0)
+endif ()
+target_link_libraries(umx PUBLIC umx_ev umx_pal)
+
+# =============================================================================
 # Tests
 # =============================================================================
 if (UMX_BUILD_TESTS)
     include(cmake/googletest.cmake)
     enable_testing()
 
-    add_executable(umx_test
+    set(UMX_TEST_SOURCES
         components/umx_pal/tests/pal_test.cc
         components/umx_ev/tests/umx_ev_test.cc
         components/umx_ev/tests/event_poll_internal_test.cc
+        tests/region_test.cc
     )
+    if (UMX_ENABLE_SHM)
+        list(APPEND UMX_TEST_SOURCES tests/shm_region_test.cc)
+    endif ()
+
+    add_executable(umx_test ${UMX_TEST_SOURCES})
     target_include_directories(umx_test PRIVATE components/umx_ev/src)
-    target_link_libraries(umx_test PRIVATE umx_ev umx_pal GTest::gtest_main)
+    target_link_libraries(umx_test PRIVATE umx umx_ev umx_pal GTest::gtest_main)
     add_test(NAME umx_test COMMAND umx_test)
 endif ()

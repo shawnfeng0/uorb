@@ -9,7 +9,10 @@ target_compile_options(app PRIVATE
     -Wall -Wextra
 )
 
+target_compile_definitions(app PRIVATE UMX_ENABLE_SHM=0)
+
 target_include_directories(app PRIVATE
+    "${UMX_ROOT}/include"
     "${UMX_ROOT}/components/umx_pal/include"
     "${UMX_ROOT}/components/umx_ev/include"
     "${UMX_ROOT}/components/umx_ev/src"
@@ -19,5 +22,7 @@ target_sources(app PRIVATE
     "${UMX_ROOT}/components/umx_pal/src/pal_posix.cc"
     "${UMX_ROOT}/components/umx_ev/src/umx_ev.cc"
     "${UMX_ROOT}/components/umx_ev/src/umx_ev_source.cc"
+    "${UMX_ROOT}/src/core/types.cc"
+    "${UMX_ROOT}/src/core/region.cc"
     "${UMX_ROOT}/tests/rtos/umx_rtos_smoke.cc"
 )
