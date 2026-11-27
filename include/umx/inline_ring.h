@@ -153,6 +153,7 @@ class InlineWriter {
 
   InlineRing ring_{};
   uint32_t source_id_{0};
+  uint32_t writer_pid_{0};
   uint32_t cached_min_seq_{0};
   bool registered_{false};
 };
@@ -195,6 +196,7 @@ class InlineReader {
   uint32_t epoch_{0};
   uint32_t next_seq_{0};
   uint64_t dropped_count_{0};
+  uint32_t reader_pid_{0};
   int8_t cursor_slot_{-1};
   bool registered_{false};
   bool has_stall_timer_{false};

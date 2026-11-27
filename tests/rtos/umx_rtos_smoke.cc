@@ -8,6 +8,7 @@
 
 #include <umx/inline_ring.h>
 #include <umx/region.h>
+#include <umx/zero_copy_ring.h>
 #include <umx/types.h>
 #include <umx_ev/umx_ev.h>
 #include <umx_pal/pal.h>
@@ -76,7 +77,7 @@ void TestClock() {
   UMX_RTOS_CHECK(MonotonicTimeNs() == 777ULL * kNsPerMs);
   SetClockHook(nullptr);
   UMX_RTOS_CHECK(!HasClockHook());
-  std::printf("[PASS] 1/7 umx_pal clock & sim-time hook (kCacheLineSize=%u)\n",
+  std::printf("[PASS] 1/8 umx_pal clock & sim-time hook (kCacheLineSize=%u)\n",
               static_cast<unsigned>(kCacheLineSize));
 }
 
@@ -137,7 +138,7 @@ void TestMutexAndCondVar() {
     UMX_RTOS_CHECK(ok);
   }
   pthread_join(tid, nullptr);
-  std::printf("[PASS] 2/7 umx_pal Mutex & CondVar cross-pthread wakeup + timeout\n");
+  std::printf("[PASS] 2/8 umx_pal Mutex & CondVar cross-pthread wakeup + timeout\n");
 }
 
 // 3. Pluggable Allocator & 64B/128B aligned allocation
@@ -166,7 +167,7 @@ void TestAllocator() {
   UMX_RTOS_CHECK(g_alloc_cnt.load() == 2u);
   UMX_RTOS_CHECK(g_free_cnt.load() == 2u);
   UMX_RTOS_CHECK(SetAllocator(nullptr, nullptr));
-  std::printf("[PASS] 3/7 umx_pal custom allocator & 64B aligned New/Delete\n");
+  std::printf("[PASS] 3/8 umx_pal custom allocator & 64B aligned New/Delete\n");
 }
 
 // 4. umx_ev cross-pthread manual source ping-pong (30 rounds)
@@ -217,7 +218,7 @@ void TestUmxEvCrossThread() {
   UMX_RTOS_CHECK(umx_ev_remove(&ev, &manual) == UMX_EV_OK);
   umx_ev_source_destroy(&manual);
   umx_ev_destroy(&ev);
-  std::printf("[PASS] 4/7 umx_ev cross-pthread loop wakeup (30 rounds)\n");
+  std::printf("[PASS] 4/8 umx_ev cross-pthread loop wakeup (30 rounds)\n");
 }
 
 // 5. umx_ev periodic timer on real RTOS tick clock + loopbreak
@@ -245,7 +246,7 @@ void TestUmxEvTimerAndLoopbreak() {
   UMX_RTOS_CHECK(umx_ev_remove(&ev, &timer) == UMX_EV_OK);
   umx_ev_source_destroy(&timer);
   umx_ev_destroy(&ev);
-  std::printf("[PASS] 5/7 umx_ev periodic timer & loopbreak\n");
+  std::printf("[PASS] 5/8 umx_ev periodic timer & loopbreak\n");
 }
 
 // 6. StaticRegion & HeapRegion + ShmRegion disabled stub on MCU
@@ -270,7 +271,7 @@ void TestRegionsOnMcu() {
   UMX_RTOS_CHECK(shm.OpenOrCreate("/sensor/imu/0", 256, umx::ShmOpenOptions{},
                                   nullptr, nullptr, nullptr) ==
                  UMX_ERR_UNSUPPORTED);
-  std::printf("[PASS] 6/7 umx StaticRegion, HeapRegion & SHM=OFF stub\n");
+  std::printf("[PASS] 6/8 umx StaticRegion, HeapRegion & SHM=OFF stub\n");
 }
 
 // 7. InlineRing zero-heap StaticRegion pub/sub + Loan + RejectNew on Cortex-M3
@@ -335,7 +336,58 @@ void TestInlineRingOnMcu() {
   UMX_RTOS_CHECK(loan_out.seq_val == 99u && loan_out.gyro_xyz[0] == 777);
   UMX_RTOS_CHECK(loan_meta.flags == UMX_FLAG_KEYFRAME);
 
-  std::printf("[PASS] 7/7 umx InlineRing StaticRegion (%u B) lock-free on Cortex-M3\n",
+  std::printf("[PASS] 7/8 umx InlineRing StaticRegion (%u B) lock-free on Cortex-M3\n",
+              static_cast<unsigned>(req));
+}
+
+// 8. ZeroCopyRing contiguous ByteArena + Shrink-on-Send + 1-to-2 zero-copy on Cortex-M3
+void TestZeroCopyRingOnMcu() {
+  alignas(64) static uint8_t s_zc_buf[2304];
+
+  umx::ZeroCopyRingConfig cfg{};
+  cfg.type_hash = 0x55667788u;
+  cfg.payload_align = 8;
+  cfg.queue_depth = 8;
+  cfg.arena_bytes = 512;
+  cfg.max_subscribers = 2;
+  cfg.overflow = umx::OverflowPolicy::kRejectNew;
+  cfg.durability = umx::Durability::kTransientLocal;
+
+  const size_t req = umx::ZeroCopyRing::RequiredBytes(cfg);
+  UMX_RTOS_CHECK(req > 0u && req <= sizeof(s_zc_buf));
+
+  umx::StaticRegion sr;
+  UMX_RTOS_CHECK(sr.Attach(s_zc_buf, sizeof(s_zc_buf), 64) == UMX_OK);
+
+  umx::ZeroCopyRing ring;
+  UMX_RTOS_CHECK(ring.Init(sr.view(), cfg) == UMX_OK);
+
+  umx::ZeroCopyWriter pub;
+  umx::ZeroCopyReader sub1, sub2;
+  UMX_RTOS_CHECK(pub.Bind(ring, 9u) == UMX_OK);
+  UMX_RTOS_CHECK(sub1.Bind(ring) == UMX_OK);
+  UMX_RTOS_CHECK(sub2.Bind(ring) == UMX_OK);
+
+  // Reserve 128 B each time, commit only 20 B -> Shrink-on-Send fits 6 frames in 512 B!
+  for (uint32_t i = 0; i < 6; ++i) {
+    umx::ZeroCopyLoan loan;
+    UMX_RTOS_CHECK(pub.LoanBytes(128u, &loan) == UMX_OK);
+    for (uint32_t b = 0; b < 20u; ++b) {
+      loan.bytes()[b] = static_cast<uint8_t>(i + b);
+    }
+    UMX_RTOS_CHECK(loan.Send(20u, 5000ULL + i) == UMX_OK);
+  }
+
+  for (uint32_t i = 0; i < 6; ++i) {
+    umx::SampleView v1, v2;
+    UMX_RTOS_CHECK(sub1.TryTakeView(&v1) == UMX_OK);
+    UMX_RTOS_CHECK(sub2.TryTakeView(&v2) == UMX_OK);
+    UMX_RTOS_CHECK(v1.bytes() == v2.bytes());  // True 1-writer 2-reader zero-copy!
+    UMX_RTOS_CHECK(v1.size() == 20u && v1.bytes()[0] == static_cast<uint8_t>(i));
+  }
+  UMX_RTOS_CHECK(ring.FreeArenaBytes() == 512u);
+
+  std::printf("[PASS] 8/8 umx ZeroCopyRing zero-hole ByteArena (%u B) on Cortex-M3\n",
               static_cast<unsigned>(req));
 }
 
@@ -348,6 +400,7 @@ int RunAllSmokeTests(const char *platform_banner) {
   TestUmxEvTimerAndLoopbreak();
   TestRegionsOnMcu();
   TestInlineRingOnMcu();
+  TestZeroCopyRingOnMcu();
   std::printf("UMX_RTOS_ALL_PASS (%s)\n", platform_banner);
   std::fflush(stdout);
   QemuExit(0);

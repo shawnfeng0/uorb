@@ -690,9 +690,8 @@ TEST(UmxInlineRingShmTest, SigkillMidLoanSkipAndAbandonedEpochReconnect) {
     const ImuSample s2 = MakeImu(22u, 202u);
     ASSERT_EQ(backup_w.Publish(&s2), UMX_OK);
 
-    // Wait past the 50ms SIGKILL writer stall grace window, then verify reader
-    // skips dead seq 1 (dropped_count == 1) and delivers seq 2 cleanly!
-    ::usleep(60000);
+    // Reader deterministically detects dead_pub via kernel ESRCH and immediately
+    // skips dead seq 1 (dropped_count == 1) to deliver seq 2 without sleeping!
     umx::SampleMeta meta{};
     ASSERT_EQ(reader.TryTake(&out, &meta), UMX_OK);
     EXPECT_EQ(out.index, 202u);

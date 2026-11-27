@@ -2,6 +2,12 @@
 
 #include <string.h>
 
+#if UMX_ENABLE_SHM
+#include <errno.h>
+#include <signal.h>
+#include <unistd.h>
+#endif
+
 #if defined(__SANITIZE_THREAD__)
 #define UMX_TSAN_ACTIVE 1
 #elif defined(__has_feature)
@@ -17,8 +23,11 @@ namespace {
 constexpr uint32_t kMaxQueueDepth = 65536u;
 constexpr uint32_t kRingHeaderBytes =
     sizeof(ChannelContractHeader) + sizeof(ChannelHotHeader);
-// Grace window before declaring an uncommitted slot abandoned by a SIGKILLed writer.
-constexpr uint64_t kWriterStallTimeoutNs = 50ULL * pal::kNsPerMs;
+#if UMX_ENABLE_SHM
+// Fallback timeout ONLY if a cross-process writer was SIGKILLed in the 3-instruction
+// window between `write_seq.fetch_add(1)` and storing `kSlotWriting`.
+constexpr uint64_t kOrphanPreWriteTimeoutNs = 2000ULL * pal::kNsPerMs;
+#endif
 
 struct InlineSlotHeader {
   std::atomic<uint32_t> slot_tag;     // +0:  (seq30 << 2) | state2
@@ -29,10 +38,36 @@ struct InlineSlotHeader {
   std::atomic<uint32_t> stamp_ns_hi;  // +20: stamp_ns high 32
   std::atomic<uint32_t> source_id;    // +24: publisher source_id
   std::atomic<uint32_t> flags;        // +28: 16-bit sample flags
+  std::atomic<uint32_t> writer_pid;   // +32: OS PID for deterministic SIGKILL probe
+  std::atomic<uint32_t> reserved_u32; // +36: pad to 40 bytes
 };
 
-static_assert(sizeof(InlineSlotHeader) == 32,
-              "InlineSlotHeader must be exactly 32 bytes");
+static_assert(sizeof(InlineSlotHeader) == 40,
+              "InlineSlotHeader must be exactly 40 bytes");
+
+uint32_t CurrentProcessId() noexcept {
+#if UMX_ENABLE_SHM
+  return static_cast<uint32_t>(::getpid());
+#else
+  return 0u;
+#endif
+}
+
+bool IsProcessDead(uint32_t pid_u32) noexcept {
+#if UMX_ENABLE_SHM
+  if (pid_u32 == 0u) {
+    return false;
+  }
+  const pid_t pid = static_cast<pid_t>(pid_u32);
+  if (pid <= 0) {
+    return false;
+  }
+  return ::kill(pid, 0) == -1 && errno == ESRCH;
+#else
+  (void)pid_u32;
+  return false;
+#endif
+}
 
 constexpr bool IsPowerOfTwo(uint32_t v) noexcept {
   return v != 0u && (v & (v - 1u)) == 0u;
@@ -67,12 +102,10 @@ bool ComputeGeometry(const InlineRingConfig &cfg, uint32_t *out_qdepth,
   }
 
   const uint32_t qdepth = RoundUpPow2(cfg.queue_depth);
-  // OverwriteOldest allocates 2x physical slots (minimum 2) so active writers
-  // never overwrite slots inside the logical readable window [w - qdepth, w - 1].
-  const uint32_t phys_slots =
-      (cfg.overflow == OverflowPolicy::kOverwriteOldest)
-          ? (qdepth * 2u)
-          : (qdepth < 2u ? 2u : qdepth);
+  // Allocate 2x physical slots so OverwriteOldest writers never collide with
+  // active readers inside [w - qdepth, w - 1] and RejectNew TransientLocal
+  // late joiners starting at (w - 1) retain full lossless headroom.
+  const uint32_t phys_slots = qdepth * 2u;
 
   const size_t eff_align =
       cfg.payload_align < 4u ? size_t{4} : static_cast<size_t>(cfg.payload_align);
@@ -137,12 +170,6 @@ void ZeroPayloadAtomic(std::atomic<uint32_t> *dst_words, uint32_t len) noexcept 
   }
 }
 
-uint64_t ReadSlotPubNs(const InlineSlotHeader *hdr) noexcept {
-  const uint64_t lo = hdr->pub_ns_lo.load(std::memory_order_relaxed);
-  const uint64_t hi = hdr->pub_ns_hi.load(std::memory_order_relaxed);
-  return (hi << 32u) | lo;
-}
-
 bool VerifySlotTagAfterRead(const InlineSlotHeader *hdr,
                             uint32_t expected_tag) noexcept {
 #if defined(UMX_TSAN_ACTIVE)
@@ -201,6 +228,8 @@ void ResetAllSlots(uint8_t *base, uint32_t ring_offset, uint32_t phys_slots,
     hdr->stamp_ns_hi.store(0u, std::memory_order_relaxed);
     hdr->source_id.store(0u, std::memory_order_relaxed);
     hdr->flags.store(0u, std::memory_order_relaxed);
+    hdr->writer_pid.store(0u, std::memory_order_relaxed);
+    hdr->reserved_u32.store(0u, std::memory_order_relaxed);
 
     auto *pw = reinterpret_cast<std::atomic<uint32_t> *>(slot + payload_off);
     for (size_t w = 0; w < words; ++w) {
@@ -464,6 +493,7 @@ void InlineLoan::Discard() noexcept {
 InlineWriter::InlineWriter(InlineWriter &&other) noexcept
     : ring_(other.ring_),
       source_id_(other.source_id_),
+      writer_pid_(other.writer_pid_),
       cached_min_seq_(other.cached_min_seq_),
       registered_(other.registered_) {
   other.ring_ = InlineRing{};
@@ -475,6 +505,7 @@ InlineWriter &InlineWriter::operator=(InlineWriter &&other) noexcept {
     Close();
     ring_ = other.ring_;
     source_id_ = other.source_id_;
+    writer_pid_ = other.writer_pid_;
     cached_min_seq_ = other.cached_min_seq_;
     registered_ = other.registered_;
     other.ring_ = InlineRing{};
@@ -490,7 +521,9 @@ umx_err InlineWriter::Bind(const InlineRing &ring, uint32_t source_id) noexcept 
   Close();
   ring_ = ring;
   source_id_ = source_id;
-  cached_min_seq_ = ring_.hot()->floor_seq.load(std::memory_order_acquire);
+  writer_pid_ = CurrentProcessId();
+  cached_min_seq_ = RefreshMinReaderSeq(
+      ring_.hot()->write_seq.load(std::memory_order_acquire) & detail::kSeqMask);
   ring_.hot()->active_pubs.fetch_add(1u, std::memory_order_acq_rel);
   registered_ = true;
   return UMX_OK;
@@ -554,13 +587,10 @@ umx_err InlineWriter::ClaimNextSeq(uint32_t *out_seq) noexcept {
     const uint32_t phys = cur_seq & (contract->physical_slots - 1u);
     const auto *slot_hdr =
         reinterpret_cast<const InlineSlotHeader *>(ring_.SlotPtr(phys));
-    if (detail::SlotTagState(
-            slot_hdr->slot_tag.load(std::memory_order_acquire)) ==
-        detail::kSlotWriting) {
-      const uint64_t slot_ns = ReadSlotPubNs(slot_hdr);
-      const uint64_t now_ns = pal::MonotonicTimeNs();
-      if (slot_ns != 0u && now_ns >= slot_ns &&
-          (now_ns - slot_ns) < kWriterStallTimeoutNs) {
+    const uint32_t cur_tag = slot_hdr->slot_tag.load(std::memory_order_acquire);
+    if (detail::SlotTagState(cur_tag) == detail::kSlotWriting) {
+      const uint32_t wpid = slot_hdr->writer_pid.load(std::memory_order_acquire);
+      if (wpid == 0u || wpid == writer_pid_ || !IsProcessDead(wpid)) {
         return UMX_ERR_BUSY;
       }
     }
@@ -599,6 +629,7 @@ umx_err InlineWriter::Publish(const void *data, uint64_t stamp_ns,
   // envelope/payload stores on out-of-order CPUs (e.g. ARM64).
   hdr->slot_tag.exchange(detail::MakeSlotTag(seq, detail::kSlotWriting),
                          std::memory_order_acq_rel);
+  hdr->writer_pid.store(writer_pid_, std::memory_order_release);
 
   const uint64_t now_ns = pal::MonotonicTimeNs();
   const uint64_t eff_stamp = (stamp_ns != 0u) ? stamp_ns : now_ns;
@@ -635,6 +666,7 @@ umx_err InlineWriter::Loan(InlineLoan *out_loan) noexcept {
 
   hdr->slot_tag.exchange(detail::MakeSlotTag(seq, detail::kSlotWriting),
                          std::memory_order_acq_rel);
+  hdr->writer_pid.store(writer_pid_, std::memory_order_release);
 
   const uint64_t now_ns = pal::MonotonicTimeNs();
   StoreSlotEnvelope(hdr, hot->epoch.load(std::memory_order_relaxed), now_ns,
@@ -660,6 +692,7 @@ InlineReader::InlineReader(InlineReader &&other) noexcept
       epoch_(other.epoch_),
       next_seq_(other.next_seq_),
       dropped_count_(other.dropped_count_),
+      reader_pid_(other.reader_pid_),
       cursor_slot_(other.cursor_slot_),
       registered_(other.registered_),
       has_stall_timer_(other.has_stall_timer_),
@@ -679,6 +712,7 @@ InlineReader &InlineReader::operator=(InlineReader &&other) noexcept {
     epoch_ = other.epoch_;
     next_seq_ = other.next_seq_;
     dropped_count_ = other.dropped_count_;
+    reader_pid_ = other.reader_pid_;
     cursor_slot_ = other.cursor_slot_;
     registered_ = other.registered_;
     has_stall_timer_ = other.has_stall_timer_;
@@ -750,6 +784,7 @@ umx_err InlineReader::Bind(const InlineRing &ring,
   ring_ = ring;
   policy_ = policy;
   dropped_count_ = 0u;
+  reader_pid_ = CurrentProcessId();
   SyncCursorForCurrentEpoch();
 
   auto *hot = ring_.hot();
@@ -919,9 +954,13 @@ umx_err InlineReader::TryTake(void *dst, SampleMeta *meta_out) noexcept {
     }
 
     // Ring overrun check: jump to oldest retained logical slot and count drops.
-    if (avail > contract->queue_depth) {
-      const uint32_t oldest =
-          (cur_write - contract->queue_depth) & detail::kSeqMask;
+    const uint32_t max_window =
+        (contract->overflow_policy ==
+         static_cast<uint8_t>(OverflowPolicy::kOverwriteOldest))
+            ? contract->queue_depth
+            : contract->physical_slots;
+    if (avail > max_window) {
+      const uint32_t oldest = (cur_write - max_window) & detail::kSeqMask;
       const uint32_t overrun = detail::SeqDiff(oldest, next_seq_);
       dropped_count_ += overrun;
       next_seq_ = oldest;
@@ -967,16 +1006,16 @@ umx_err InlineReader::TryTake(void *dst, SampleMeta *meta_out) noexcept {
         }
       }
       if (!became_ready) {
-        const uint64_t now_ns = pal::MonotonicTimeNs();
-        bool timed_out = false;
         if (tag1 == detail::MakeSlotTag(desired, detail::kSlotWriting)) {
-          const uint64_t slot_ns = ReadSlotPubNs(hdr);
-          if (slot_ns != 0u && now_ns >= slot_ns &&
-              (now_ns - slot_ns) >= kWriterStallTimeoutNs) {
-            timed_out = true;
+          // Deterministic OS process liveness check: never drop a live thread/process,
+          // and immediately skip a SIGKILLed peer process without sleeping!
+          const uint32_t wpid = hdr->writer_pid.load(std::memory_order_acquire);
+          if (wpid == 0u || wpid == reader_pid_ || !IsProcessDead(wpid)) {
+            return UMX_ERR_EMPTY;
           }
-        }
-        if (!timed_out) {
+        } else {
+#if UMX_ENABLE_SHM
+          const uint64_t now_ns = pal::MonotonicTimeNs();
           if (!has_stall_timer_ || stalled_seq_ != desired) {
             has_stall_timer_ = true;
             stalled_seq_ = desired;
@@ -984,12 +1023,15 @@ umx_err InlineReader::TryTake(void *dst, SampleMeta *meta_out) noexcept {
             return UMX_ERR_EMPTY;
           }
           if (now_ns < stall_since_ns_ ||
-              (now_ns - stall_since_ns_) < kWriterStallTimeoutNs) {
+              (now_ns - stall_since_ns_) < kOrphanPreWriteTimeoutNs) {
             return UMX_ERR_EMPTY;
           }
+#else
+          return UMX_ERR_EMPTY;
+#endif
         }
 
-        // Writer stalled past kWriterStallTimeoutNs (e.g. SIGKILL mid-loan): skip slot.
+        // Cross-process writer confirmed dead via SIGKILL: skip orphaned slot.
         ++dropped_count_;
         next_seq_ = (desired + 1u) & detail::kSeqMask;
         has_stall_timer_ = false;

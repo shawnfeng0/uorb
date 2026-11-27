@@ -63,8 +63,8 @@
 |     Immutable Header (magic/ver/caps/mode/type_hash/qos/layout)   |
 |     Dynamic Hot Header (独立缓存行: write_gen/epoch/bell/waiters)  |
 |     Mode A — InlineRing:   SeqLock + SampleHeader + 定长 T         |
-|     Mode B — ZeroCopyRing: 64B 描述符环 + 多级分档 ChunkPool       |
-|                            (refcount + HeldTable，1 写 N 读零拷贝) |
+|     Mode B — ZeroCopyRing: 64B 描述符环 + 连续无空洞环形 ByteArena  |
+|                            (Shrink-on-Send + refcount + HeldTable) |
 +-------------------------------------------------------------------+
 | L1: 平台内存、唤醒与存活原语（极薄可替换层）                         |
 |     PAL (必选):    Mutex / CondVar / Clock / Allocator / Yield    |
@@ -95,15 +95,15 @@
 - **Dynamic Hot Header（128B 缓存行隔离）**：兼顾 Apple Silicon (`128B` Cache Line) 与 x86/ARM (`64B` Cache Line) 零伪共享，存放 `write_gen`、`epoch`、`bell`、`waiters`、`last_publish_ns`、`active_pubs`、`active_subs`（发布端可通过 `SubscriberCount()` 实现无订阅者暂停编码/采集的按需省电）。
 - **乱序启停与崩溃无缝重连（Order-Independent Startup & Seamless Reconnect）**：订阅者可先于发布者启动并 `open_or_create` 等待；发布者崩溃重启时递增 `epoch`，已有订阅者无需重建句柄即可自动切入新 `epoch` 继续接收。
 
-### 4.3 双模式载荷数据面与内置信封 `SampleHeader`（v0.1 落地，借鉴 `keel` / `iceoryx2` / `shmipc-spec`）
+### 4.3 双模式载荷数据面与内置信封 `SampleHeader`（v0.1 落地，借鉴 `zeroring` / `keel` / `iceoryx2` / `rmw_axon`）
 - **内置随路信封 `SampleHeader`（32B）**：业务数据不再强制手写 `timestamp`，每条消息自动携带 `seq`、`published_ns`、`stamp_ns`、`source_id`、`payload_len`、`flags`。
 - **Mode A：`InlineRing`（定长小消息，如 IMU / 位姿 / 控制指令）**：
   - 槽内直存 `[SeqLock][SampleHeader][T]`，读端 100% 无锁拷贝，零引用计数开销，最适合高频控制与 MCU/RTOS。
-- **Mode B：`ZeroCopyRing` + 多级分档 `ChunkPool`（大数据 & 变长音视频帧，如 RAW 图像、H.264/H.265 IDR/P 帧、PCM/AAC 音频）**：
-  - **变长分档零碎片**（借鉴 `shmipc-spec`）：池内可配置单档大块（如 `8 × 6MB` 图像帧）或多级档位（如 `4KB × 64` + `64KB × 32` + `512KB × 16` 适配视频 P/I 帧混合流），`LoanBytes(need_size)` O(1) 选中最小匹配档位，提交时写入真实字节数 `actual_len <= capacity`；
-  - **1 写 N 读真零拷贝**（借鉴 `keel` & `iceoryx2`）：环形队列仅传递 64B 描述符 `(chunk_offset, capacity, actual_len, tier)`，多个消费者（如编码、AI 推理、落盘、显示）直接通过 RAII `SampleView` 只读共享同一块 SHM 物理页，析构自动 `refcount - 1`；
-  - **崩溃不泄漏**：每块带 `atomic<uint32_t> refcount` + `generation`（防 ABA），每端点在 `HeldTable` 登记当前持有的 chunk，若某消费者进程被 `SIGKILL`，由存活端通过 `flock` 探测死亡并自动归还其持有的所有 chunk 引用计数；
-  - **覆写安全**：`OverwriteOldest` 挤出旧描述符时仅将旧 chunk `refcount - 1`，正在被慢消费者读取的图像帧绝不会被写端覆写撕裂。
+- **Mode B：`ZeroCopyRing` + 连续无空洞环形 `ByteArena`（大数据 & 变长流，如 RAW 图像、H.264/H.265 IDR/P 帧、PCM/AAC 音频、Protobuf/FlatBuffers）**：
+  - **连续按需切分零空洞 + 原地编码自动缩容（Shrink-on-Send）**（演进自 `zeroring::MpmcVarSlotRing`）：不划死固定块档位，所有变长/大帧在 `2^K` 连续环形字节池内按实际粒度紧挨分配；当写端先 `LoanBytes(max_cap)` 原地编码再 `Send(actual_len)` 时，若无后续并发写者抢占，单次 CAS 直接回退 `arena_head` 退还尾部余量，彻底消除固定分块造成的内存空洞；池尾不足时自动绕回 `offset = 0` 保证单段连续指针；
+  - **1 写 N 读真零拷贝**（借鉴 `keel` & `iceoryx2`）：描述符环仅传递 64B 描述符 `(payload_offset, capacity, actual_len, claimed_granules)`，多个消费者直接通过只读 RAII `SampleView` 共享同一段 SHM 物理内存，析构递减 `lease_state` 引用计数并按 FIFO 批量推进 `arena_tail`；
+  - **崩溃不泄漏**：每个描述符带 32-bit `(gen16 << 16) | (ring_bit | active_readers)`，每端点在 `HeldTable` 独立缓存行登记当前持有的租约与 `owner_id`；若某消费进程被 `SIGKILL`，存活端自动探测死亡并回收残留租约与背压游标，防止单帧永久卡死 `arena_tail`；
+  - **覆写安全**：`OverwriteOldest` 淘汰旧帧时仅摘除无活跃读者的描述符，正在被 `SampleView` 读取的物理字节区间绝不会被写端覆写撕裂（消费者遵循流式“用完即释放 `SampleView`”原则）。
 
 ### 4.4 消息可靠性、丢弃与背压策略（v0.1 落地，借鉴 `iceoryx2` / `keel` / `zenoh`）
 - **Pub/Sub 高频流（默认）**：`OverflowPolicy::kOverwriteOldest` — 永不阻塞发布者，订阅端零开销精确累计 `dropped_count`。
@@ -142,9 +142,9 @@
   - 支持 `UMX_DOMAIN` 与 `UMX_SHM_DIR` 环境变量隔离，以及可配置文件权限（默认 `0600`，可配 `0660`/`0666`）。
 - **跨进程 ABI、64B 对齐与零信任边界检查（Zero-Trust SHM Bounds Check）**：
   - SHM 共享结构一律使用定宽整型（`uint32_t`/`uint64_t`，禁止 `size_t`/`long`/`bool`）+ `static_assert(sizeof/offsetof)`；
-  - `ChunkPool` 每个数据块 payload 起始地址强制 **64 字节对齐**（适配 Cache Line、NEON/AVX SIMD 与 FFmpeg/DMA）；
-  - SHM 热路径 100% 禁止可死锁跨进程锁，且**核心无锁原子变量一律限制在 32-bit（`std::atomic<uint32_t>` / 指针原子，禁止 `std::atomic<uint64_t>`）**，确保在无 64 位原子指令的 32-bit ARMv7-M（Cortex-M3）与 RISC-V MCU 上原生单指令无锁运行（`ChunkPool` 空闲表采用 `uint32_t = (tag16 << 16) | idx16` 防 ABA）；
-  - **读端绝不盲信 SHM 中的偏移与长度**：每次读取 `actual_len`、`chunk_offset`、`slot_idx`、`tier` 均做 O(1) 边界校验，非法值直接返回 `UMX_ERR_CORRUPTED`，防止单进程写坏内存引发全机连锁 `SIGSEGV`。
+  - `ZeroCopyRing` 的 `ByteArena` 默认支持 **64 字节对齐**载荷起始地址（适配 Cache Line、NEON/AVX SIMD 与 FFmpeg/DMA，MCU 可配 8B 对齐）；
+  - SHM 热路径 100% 禁止可死锁跨进程锁，且**核心无锁原子变量一律限制在 32-bit（`std::atomic<uint32_t>` / 指针原子，禁止 `std::atomic<uint64_t>`）**，确保在无 64 位原子指令的 32-bit ARMv7-M（Cortex-M3）与 RISC-V MCU 上原生单指令无锁运行（`ZeroCopyRing` 采用自适应粒度将 `(head_granule_19b << 13) | prod_seq_13b` 打包进单个 32-bit 原子 CAS）；
+  - **读端绝不盲信 SHM 中的偏移与长度**：每次读取 `actual_len`、`payload_offset`、`capacity`、`slot_idx` 均做 O(1) 边界校验，非法值直接返回 `UMX_ERR_CORRUPTED`，防止单进程写坏内存引发全机连锁 `SIGSEGV`。
 - **跨系统消息序列化分层策略（核心零重型依赖 + 可插拔 `Codec`）**：
   - **层级 1 — 同字节序 Wire-Safe POD 直传（覆盖 95% ARM MCU ↔ ARM64 Linux ↔ x86_64 实时控制流）**：遵守“定宽基础类型 + 无隐式空洞（`sizeof(T) == 字段总和`）+ 小端序”，本地与跨物理链路均 **0 编解码开销**直传；`SampleHeader::flags` 预留字节序标记位应对极端异构端序；
   - **层级 2 — 可插拔 `Codec<T>` 特征层（面向跨版本演进、变长字符串/数组、App/云端异构语言）**：核心库不绑死 Protobuf/FlatBuffers，仅在 Immutable Header 预留 1B `encoding` 标识，并在 `BytesPublisher`（`Loan` 原地直编进 SHM，少一次中间拷贝）/ `SampleView`（FlatBuffers 可直接零拷贝读取）之上提供极薄 `Codec` 模板对接 **Nanopb / FlatBuffers / Protobuf / MessagePack**；
