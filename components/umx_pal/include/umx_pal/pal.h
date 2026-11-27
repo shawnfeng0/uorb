@@ -14,9 +14,10 @@
 
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include <atomic>
-#include <cstddef>
-#include <cstdint>
 #include <new>
 #include <utility>
 
@@ -37,7 +38,11 @@ namespace pal {
 // Constants & Architecture Hints
 // ============================================================================
 
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__ARM_ARCH_6M__) || defined(__ARM_ARCH_7M__) || \
+    defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_8M_BASE__) || \
+    defined(__ARM_ARCH_8M_MAIN__)
+constexpr size_t kCacheLineSize = sizeof(void *);
+#elif defined(__APPLE__) && defined(__aarch64__)
 constexpr size_t kCacheLineSize = 128;
 #else
 constexpr size_t kCacheLineSize = 64;
@@ -238,7 +243,7 @@ void FreeAligned(void *aligned_ptr) noexcept;
 /// Exception-free object allocation & construction via umx::pal::Alloc.
 template <typename T, typename... Args>
 T *New(Args &&...args) noexcept {
-  void *mem = (alignof(T) > alignof(std::max_align_t))
+  void *mem = (alignof(T) > alignof(::max_align_t))
                   ? AllocAligned(sizeof(T), alignof(T))
                   : Alloc(sizeof(T));
   if (!mem) {
@@ -252,7 +257,7 @@ void Delete(T *ptr) noexcept {
   if (!ptr) {
     return;
   }
-  const bool over_aligned = (alignof(T) > alignof(std::max_align_t));
+  const bool over_aligned = (alignof(T) > alignof(::max_align_t));
   ptr->~T();
   if (over_aligned) {
     FreeAligned(ptr);

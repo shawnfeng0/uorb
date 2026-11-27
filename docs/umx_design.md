@@ -143,7 +143,7 @@
 - **跨进程 ABI、64B 对齐与零信任边界检查（Zero-Trust SHM Bounds Check）**：
   - SHM 共享结构一律使用定宽整型（`uint32_t`/`uint64_t`，禁止 `size_t`/`long`/`bool`）+ `static_assert(sizeof/offsetof)`；
   - `ChunkPool` 每个数据块 payload 起始地址强制 **64 字节对齐**（适配 Cache Line、NEON/AVX SIMD 与 FFmpeg/DMA）；
-  - SHM 热路径 100% 禁止可死锁跨进程锁（`ChunkPool` 空闲表采用无锁 Tagged Stack `uint64_t = tag32 | idx32` 防 ABA）；
+  - SHM 热路径 100% 禁止可死锁跨进程锁，且**核心无锁原子变量一律限制在 32-bit（`std::atomic<uint32_t>` / 指针原子，禁止 `std::atomic<uint64_t>`）**，确保在无 64 位原子指令的 32-bit ARMv7-M（Cortex-M3）与 RISC-V MCU 上原生单指令无锁运行（`ChunkPool` 空闲表采用 `uint32_t = (tag16 << 16) | idx16` 防 ABA）；
   - **读端绝不盲信 SHM 中的偏移与长度**：每次读取 `actual_len`、`chunk_offset`、`slot_idx`、`tier` 均做 O(1) 边界校验，非法值直接返回 `UMX_ERR_CORRUPTED`，防止单进程写坏内存引发全机连锁 `SIGSEGV`。
 - **跨系统消息序列化分层策略（核心零重型依赖 + 可插拔 `Codec`）**：
   - **层级 1 — 同字节序 Wire-Safe POD 直传（覆盖 95% ARM MCU ↔ ARM64 Linux ↔ x86_64 实时控制流）**：遵守“定宽基础类型 + 无隐式空洞（`sizeof(T) == 字段总和`）+ 小端序”，本地与跨物理链路均 **0 编解码开销**直传；`SampleHeader::flags` 预留字节序标记位应对极端异构端序；

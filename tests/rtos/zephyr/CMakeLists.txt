@@ -1,0 +1,23 @@
+cmake_minimum_required(VERSION 3.20.0)
+find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
+project(umx_zephyr_smoke LANGUAGES C CXX)
+
+set(UMX_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../..")
+
+target_compile_options(app PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-std=c++14 -fno-exceptions -fno-rtti>
+    -Wall -Wextra
+)
+
+target_include_directories(app PRIVATE
+    "${UMX_ROOT}/components/umx_pal/include"
+    "${UMX_ROOT}/components/umx_ev/include"
+    "${UMX_ROOT}/components/umx_ev/src"
+)
+
+target_sources(app PRIVATE
+    "${UMX_ROOT}/components/umx_pal/src/pal_posix.cc"
+    "${UMX_ROOT}/components/umx_ev/src/umx_ev.cc"
+    "${UMX_ROOT}/components/umx_ev/src/umx_ev_source.cc"
+    "${UMX_ROOT}/tests/rtos/umx_rtos_smoke.cc"
+)

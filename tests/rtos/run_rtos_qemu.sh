@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Runs UMX RTOS POSIX smoke suites on QEMU ARM Cortex-M3 (64 KB SRAM)
+# for both Zephyr OS and Apache NuttX inside the linux-dev VM.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+UMX_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+RTOS_ROOT="${RTOS_ROOT:-$HOME/rtos}"
+BUILD_ROOT="${BUILD_ROOT:-$HOME/build}"
+
+echo ">>> [1/2] Zephyr OS (qemu_cortex_m3, C++14 -fno-exceptions -fno-rtti) <<<"
+(
+  # shellcheck disable=SC1091
+  source "${RTOS_ROOT}/zephyr-venv/bin/activate"
+  export ZEPHYR_BASE="${RTOS_ROOT}/zephyrproject/zephyr"
+  export ZEPHYR_TOOLCHAIN_VARIANT=gnuarmemb
+  export GNUARMEMB_TOOLCHAIN_PATH=/usr
+
+  west build -p auto -b qemu_cortex_m3 -d "${BUILD_ROOT}/umx_zephyr_m3" \
+    "${UMX_ROOT}/tests/rtos/zephyr"
+
+  rm -f "${BUILD_ROOT}/umx_zephyr_m3/qemu.out"
+  timeout 15s qemu-system-arm -M lm3s6965evb -cpu cortex-m3 \
+    -display none -no-reboot \
+    -serial "file:${BUILD_ROOT}/umx_zephyr_m3/qemu.out" \
+    -kernel "${BUILD_ROOT}/umx_zephyr_m3/zephyr/zephyr.elf" </dev/null || true
+  cat "${BUILD_ROOT}/umx_zephyr_m3/qemu.out"
+  grep -q "UMX_RTOS_ALL_PASS (Zephyr)" "${BUILD_ROOT}/umx_zephyr_m3/qemu.out"
+)
+
+echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree link) <<<"
+(
+  NUTTX="${RTOS_ROOT}/nuttxspace/nuttx"
+  BDIR="${BUILD_ROOT}/umx_nuttx_m3"
+  rm -rf "${BDIR}" && mkdir -p "${BDIR}"
+
+  CXX_FLAGS=(
+    -mcpu=cortex-m3 -mthumb -mabi=aapcs -Os -ffunction-sections -fdata-sections
+    -std=c++14 -fno-exceptions -fno-rtti -fno-use-cxa-atexit -Wall -Wextra
+    -D__NuttX__ -DUMX_RTOS_NUTTX=1
+    -isystem "${NUTTX}/include"
+    -I"${UMX_ROOT}/components/umx_pal/include"
+    -I"${UMX_ROOT}/components/umx_ev/include"
+    -I"${UMX_ROOT}/components/umx_ev/src"
+  )
+
+  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/components/umx_pal/src/pal_posix.cc" -o "${BDIR}/pal_posix.o"
+  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/components/umx_ev/src/umx_ev.cc" -o "${BDIR}/umx_ev.o"
+  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/components/umx_ev/src/umx_ev_source.cc" -o "${BDIR}/umx_ev_source.o"
+  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/tests/rtos/umx_rtos_smoke.cc" -o "${BDIR}/umx_rtos_smoke.o"
+
+  BOARD_LIB="$(find "${NUTTX}" -name "libboard.a" | head -n 1)"
+  HEAD_OBJ="$(find "${NUTTX}/arch/arm/src" -maxdepth 1 -name "*vector*.o" | head -n 1)"
+  LIBGCC="$(arm-none-eabi-g++ -mcpu=cortex-m3 -mthumb -print-libgcc-file-name)"
+  LIBSTDCXX="$(arm-none-eabi-g++ -mcpu=cortex-m3 -mthumb -print-file-name=libstdc++.a)"
+  LIBSUPCXX="$(arm-none-eabi-g++ -mcpu=cortex-m3 -mthumb -print-file-name=libsupc++.a)"
+
+  arm-none-eabi-ld --entry=__start -nostdlib --gc-sections \
+    -T"${NUTTX}/boards/arm/tiva/lm3s6965-ek/scripts/ld.script" \
+    --defsym=zeroring_test_main=umx_smoke_main \
+    "${HEAD_OBJ}" \
+    "${BDIR}/pal_posix.o" "${BDIR}/umx_ev.o" "${BDIR}/umx_ev_source.o" "${BDIR}/umx_rtos_smoke.o" \
+    --start-group \
+    "${BOARD_LIB}" \
+    "${NUTTX}/staging/libsched.a" \
+    "${NUTTX}/staging/libdrivers.a" \
+    "${NUTTX}/staging/libboards.a" \
+    "${NUTTX}/staging/libc.a" \
+    "${NUTTX}/staging/libmm.a" \
+    "${NUTTX}/staging/libarch.a" \
+    "${NUTTX}/staging/libxx.a" \
+    "${NUTTX}/staging/libfs.a" \
+    "${NUTTX}/staging/libbinfmt.a" \
+    "${NUTTX}/staging/libnet.a" \
+    "${LIBSTDCXX}" "${LIBSUPCXX}" "${LIBGCC}" \
+    --end-group \
+    -o "${BDIR}/umx_nuttx.elf"
+
+  arm-none-eabi-size "${BDIR}/umx_nuttx.elf"
+  timeout 15s qemu-system-arm -M lm3s6965evb -cpu cortex-m3 \
+    -display none -no-reboot \
+    -serial "file:${BDIR}/qemu.out" \
+    -kernel "${BDIR}/umx_nuttx.elf" </dev/null || true
+  cat "${BDIR}/qemu.out"
+  grep -q "UMX_RTOS_ALL_PASS (Apache NuttX)" "${BDIR}/qemu.out"
+)
+
+echo ">>> BOTH ZEPHYR & NUTTX CORTEX-M3 QEMU SUITES PASSED <<<"
