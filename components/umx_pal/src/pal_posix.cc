@@ -1,0 +1,235 @@
+/**
+ * @file pal_posix.cc
+ * Portable POSIX implementation of umx_pal for Linux, macOS, NuttX, and Zephyr.
+ *
+ * Strictly restricted to <pthread.h>, <sched.h>, <stdlib.h>, and <time.h>.
+ */
+
+#include <umx_pal/pal.h>
+
+#include <pthread.h>
+#include <sched.h>
+#include <stdlib.h>
+#include <time.h>
+
+namespace umx {
+namespace pal {
+
+namespace {
+
+std::atomic<ClockFn> g_clock_hook{nullptr};
+std::atomic<AllocFn> g_alloc_fn{nullptr};
+std::atomic<FreeFn> g_free_fn{nullptr};
+
+uint64_t NativeMonotonicTimeNs() noexcept {
+  struct timespec ts = {0, 0};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * kNsPerSec +
+         static_cast<uint64_t>(ts.tv_nsec);
+}
+
+bool NativeTimedWaitRelativeNs(pthread_cond_t *cond, pthread_mutex_t *mu,
+                               uint64_t wait_ns) noexcept {
+#if defined(__APPLE__)
+  struct timespec rel_ts;
+  rel_ts.tv_sec = static_cast<time_t>(wait_ns / kNsPerSec);
+  rel_ts.tv_nsec = static_cast<long>(wait_ns % kNsPerSec);
+  return pthread_cond_timedwait_relative_np(cond, mu, &rel_ts) == 0;
+#else
+  struct timespec now_ts = {0, 0};
+  clock_gettime(CLOCK_MONOTONIC, &now_ts);
+  const uint64_t total_ns = static_cast<uint64_t>(now_ts.tv_nsec) + (wait_ns % kNsPerSec);
+  struct timespec abs_ts;
+  abs_ts.tv_sec = now_ts.tv_sec + static_cast<time_t>(wait_ns / kNsPerSec) +
+                  static_cast<time_t>(total_ns / kNsPerSec);
+  abs_ts.tv_nsec = static_cast<long>(total_ns % kNsPerSec);
+  return pthread_cond_timedwait(cond, mu, &abs_ts) == 0;
+#endif
+}
+
+}  // namespace
+
+// ============================================================================
+// Thread & Clock
+// ============================================================================
+
+void ThreadYield() noexcept { sched_yield(); }
+
+void SetClockHook(ClockFn fn) noexcept {
+  g_clock_hook.store(fn, std::memory_order_release);
+}
+
+bool HasClockHook() noexcept {
+  return g_clock_hook.load(std::memory_order_acquire) != nullptr;
+}
+
+uint64_t MonotonicTimeNs() noexcept {
+  const ClockFn hook = g_clock_hook.load(std::memory_order_acquire);
+  if (UMX_UNLIKELY(hook != nullptr)) {
+    return hook();
+  }
+  return NativeMonotonicTimeNs();
+}
+
+// ============================================================================
+// Mutex (explicit init/destroy — never assumes PTHREAD_MUTEX_INITIALIZER)
+// ============================================================================
+
+Mutex::Mutex() noexcept { pthread_mutex_init(&storage_.handle, nullptr); }
+
+Mutex::~Mutex() noexcept { pthread_mutex_destroy(&storage_.handle); }
+
+void Mutex::Lock() noexcept { pthread_mutex_lock(&storage_.handle); }
+
+void Mutex::Unlock() noexcept { pthread_mutex_unlock(&storage_.handle); }
+
+bool Mutex::TryLock() noexcept {
+  return pthread_mutex_trylock(&storage_.handle) == 0;
+}
+
+// ============================================================================
+// CondVar
+// ============================================================================
+
+CondVar::CondVar() noexcept {
+#if defined(__APPLE__)
+  pthread_cond_init(&storage_.handle, nullptr);
+#else
+  pthread_condattr_t attr;
+  const bool attr_ok = (pthread_condattr_init(&attr) == 0);
+  const bool clock_ok =
+      attr_ok && (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0);
+  pthread_cond_init(&storage_.handle, clock_ok ? &attr : nullptr);
+  if (attr_ok) {
+    pthread_condattr_destroy(&attr);
+  }
+#endif
+}
+
+CondVar::~CondVar() noexcept {
+#if defined(__APPLE__)
+  // Darwin libpthread workaround: ensure any waking broadcast completes before
+  // destroying the pthread_cond_t.
+  {
+    Mutex guard_mu;
+    LockGuard<Mutex> lk(guard_mu);
+    struct timespec ts = {0, 1};
+    pthread_cond_timedwait_relative_np(&storage_.handle, &guard_mu.storage_.handle, &ts);
+  }
+#endif
+  pthread_cond_destroy(&storage_.handle);
+}
+
+void CondVar::NotifyOne() noexcept { pthread_cond_signal(&storage_.handle); }
+
+void CondVar::NotifyAll() noexcept { pthread_cond_broadcast(&storage_.handle); }
+
+void CondVar::Wait(Mutex &mu) noexcept {
+  pthread_cond_wait(&storage_.handle, &mu.storage_.handle);
+}
+
+bool CondVar::WaitForNs(Mutex &mu, uint64_t timeout_ns) noexcept {
+  const uint64_t now = MonotonicTimeNs();
+  const uint64_t deadline =
+      (UINT64_MAX - now < timeout_ns) ? UINT64_MAX : (now + timeout_ns);
+  return WaitUntilNs(mu, deadline);
+}
+
+bool CondVar::WaitUntilNs(Mutex &mu, uint64_t deadline_ns) noexcept {
+  const ClockFn hook = g_clock_hook.load(std::memory_order_acquire);
+  if (UMX_UNLIKELY(hook != nullptr)) {
+    // Sim-time mode: poll in short 1 ms real-time slices so advancing the
+    // virtual clock unblocks waiters promptly even without an explicit signal.
+    const uint64_t now = hook();
+    if (now >= deadline_ns) {
+      return false;
+    }
+    const bool signaled =
+        NativeTimedWaitRelativeNs(&storage_.handle, &mu.storage_.handle, kNsPerMs);
+    if (signaled) {
+      return hook() < deadline_ns;
+    }
+    return hook() < deadline_ns;
+  }
+
+  const uint64_t now = NativeMonotonicTimeNs();
+  if (now >= deadline_ns) {
+    return false;
+  }
+#if defined(__APPLE__)
+  return NativeTimedWaitRelativeNs(&storage_.handle, &mu.storage_.handle,
+                                   deadline_ns - now);
+#else
+  struct timespec abs_ts;
+  abs_ts.tv_sec = static_cast<time_t>(deadline_ns / kNsPerSec);
+  abs_ts.tv_nsec = static_cast<long>(deadline_ns % kNsPerSec);
+  return pthread_cond_timedwait(&storage_.handle, &mu.storage_.handle, &abs_ts) == 0;
+#endif
+}
+
+// ============================================================================
+// Allocator
+// ============================================================================
+
+bool SetAllocator(AllocFn alloc_fn, FreeFn free_fn) noexcept {
+  if ((alloc_fn == nullptr) != (free_fn == nullptr)) {
+    return false;
+  }
+  g_alloc_fn.store(alloc_fn, std::memory_order_release);
+  g_free_fn.store(free_fn, std::memory_order_release);
+  return true;
+}
+
+void *Alloc(size_t size) noexcept {
+  if (size == 0) {
+    return nullptr;
+  }
+  const AllocFn fn = g_alloc_fn.load(std::memory_order_acquire);
+  return fn ? fn(size) : ::malloc(size);
+}
+
+void Free(void *ptr) noexcept {
+  if (!ptr) {
+    return;
+  }
+  const FreeFn fn = g_free_fn.load(std::memory_order_acquire);
+  if (fn) {
+    fn(ptr);
+  } else {
+    ::free(ptr);
+  }
+}
+
+void *AllocAligned(size_t size, size_t alignment) noexcept {
+  // alignment must be a non-zero power of two.
+  if (size == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0) {
+    return nullptr;
+  }
+  if (alignment < sizeof(void *)) {
+    alignment = sizeof(void *);
+  }
+  const size_t overhead = alignment - 1 + sizeof(void *);
+  if (size > SIZE_MAX - overhead) {
+    return nullptr;
+  }
+  void *raw = Alloc(size + overhead);
+  if (!raw) {
+    return nullptr;
+  }
+  const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw) + sizeof(void *);
+  const uintptr_t aligned_addr =
+      (raw_addr + (alignment - 1)) & ~static_cast<uintptr_t>(alignment - 1);
+  reinterpret_cast<void **>(aligned_addr)[-1] = raw;
+  return reinterpret_cast<void *>(aligned_addr);
+}
+
+void FreeAligned(void *aligned_ptr) noexcept {
+  if (!aligned_ptr) {
+    return;
+  }
+  void *raw = reinterpret_cast<void **>(aligned_ptr)[-1];
+  Free(raw);
+}
+
+}  // namespace pal
+}  // namespace umx

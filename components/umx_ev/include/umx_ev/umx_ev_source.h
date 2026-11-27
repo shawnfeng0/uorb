@@ -1,10 +1,9 @@
 #pragma once
 
 #include <umx_ev/umx_ev.h>
+#include <umx_pal/pal.h>
 
 #include <atomic>
-#include <pthread.h>
-#include <time.h>
 
 namespace umx {
 namespace ev {
@@ -15,19 +14,13 @@ class EventPoll;
  * EventSource: internal abstract base for anything that can be polled by
  * EventPoll.
  *
- * Users do not subclass this directly — use umx_ev_source_create() (C API)
- * to create custom event sources. This class is an internal implementation
- * detail shared by CEventSource (C callback wrapper) and EventPoll.
+ * Zero OS headers — all synchronization and timestamps delegate to umx_pal.
  */
 class EventSource {
  public:
-#ifdef PTHREAD_MUTEX_INITIALIZER
   EventSource() = default;
   virtual ~EventSource() = default;
-#else
-  EventSource() { pthread_mutex_init(&notify_mu_, nullptr); }
-  virtual ~EventSource() { pthread_mutex_destroy(&notify_mu_); }
-#endif
+
   EventSource(const EventSource &) = delete;
   EventSource(EventSource &&) = delete;
   EventSource &operator=(const EventSource &) = delete;
@@ -53,16 +46,9 @@ class EventSource {
 
   // Clear wakeup_ under notify_mu_. Blocks until any in-flight
   // notify_waiters() call completes, then sets wakeup_ to nullptr.
-  // Must be called OUTSIDE EventPoll::mu_ — notify_waiters() calls
-  // NotifyReady which acquires mu_, causing AB-BA deadlock if
-  // called while mu_ is held.
+  // Must be called OUTSIDE EventPoll::mu_ to preserve strict lock ordering.
   void ClearWakeup();
 
-  // Called outside EventPoll::mu_ when the source is removed from an EventPoll
-  // (e.g., to unregister publish callbacks without lock-ordering deadlocks).
-  // Note: EventPoll::Remove() clears wakeup_ before calling OnRemoved(),
-  // whereas RemoveWakeup() (used by ~EventPoll() and failed Add()) calls
-  // OnRemoved() before ClearWakeup().
   virtual void OnRemoved() {}
 
   bool HasWakeup() const { return wakeup_.load(std::memory_order_acquire) != nullptr; }
@@ -82,33 +68,25 @@ class EventSource {
 
   virtual bool is_ready() const = 0;
 
-  // Optional manual-trigger hooks (implemented by ManualEventSource).
-  // Avoids RTTI so umx_ev stays compatible with -fno-rtti builds.
+  // Optional manual-trigger hooks (zero RTTI).
   virtual bool Trigger() { return false; }
   virtual bool Reset() { return false; }
 
-  // Optional timer hooks (implemented by TimerEventSource, zero RTTI).
+  // Optional timer hooks (zero RTTI).
   virtual uint32_t timer_period_ms() const { return 0; }
   virtual bool timer_periodic() const { return false; }
 
-  // Returns true if umx_ev_source_destroy() should delete this instance.
-  // Borrowed EventSource views owned by another object (e.g. a UMX subscriber)
-  // override this to return false so umx_ev_source_destroy() only clears the
-  // handle without double-freeing the owner.
+  // Borrowed EventSource views owned by an upper-layer handle (e.g. UMX
+  // subscriber) return false so umx_ev_source_destroy() is a safe no-op.
   virtual bool is_owned_by_umx_ev() const { return true; }
 
-  // Wake the EventPoll blocked in Wait(). Call this from the event-producing
-  // path (e.g., publisher thread). Thread-safe.
+  // Wake the EventPoll blocked in Wait(). Thread-safe.
   void notify_waiters();
 
  private:
   friend class EventPoll;
 
-  pthread_mutex_t notify_mu_
-#ifdef PTHREAD_MUTEX_INITIALIZER
-      = PTHREAD_MUTEX_INITIALIZER
-#endif
-  ;  // serializes notify_waiters() vs ClearWakeup()
+  umx::pal::Mutex notify_mu_{};
   std::atomic<EventPoll *> wakeup_{nullptr};
   std::atomic<bool> in_ready_queue_{false};
   umx_ev_data_t user_data_{nullptr};
@@ -122,8 +100,8 @@ class EventSource {
   EventSource *ready_prev_{nullptr};
   EventSource *ready_next_{nullptr};
 
-  // Per-event timeout state owned by EventPoll (guarded by EventPoll::mu_).
-  struct timespec deadline_{};
+  // Per-event monotonic nanosecond deadline owned by EventPoll (guarded by EventPoll::mu_).
+  uint64_t deadline_ns_{0};
   bool has_deadline_{false};
   bool timeout_fired_{false};
 };

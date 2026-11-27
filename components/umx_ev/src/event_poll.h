@@ -1,15 +1,11 @@
-//
-// Copyright (c) 2025 shawnfeng. All rights reserved.
-//
 #pragma once
 
 #include <umx_ev/umx_ev_source.h>
+#include <umx_pal/pal.h>
 
 #include <atomic>
 #include <cstddef>
-
-#include "umx_ev_base/mutex.h"
-#include "umx_ev_base/condition_variable.h"
+#include <cstdint>
 
 namespace umx {
 namespace ev {
@@ -22,7 +18,7 @@ class EventPoll {
     for (;;) {
       EventSource *s = nullptr;
       {
-        base::LockGuard<base::Mutex> lk(mu_);
+        pal::LockGuard<pal::Mutex> lk(mu_);
         if (!sources_head_) {
           ready_head_ = nullptr;
           ready_tail_ = nullptr;
@@ -40,7 +36,7 @@ class EventPoll {
       // Re-check under mu_ in case a racing notify_waiters() enqueued `s`
       // before RemoveWakeup() cleared wakeup_.
       {
-        base::LockGuard<base::Mutex> lk(mu_);
+        pal::LockGuard<pal::Mutex> lk(mu_);
         RemoveReadyLocked(s);
       }
     }
@@ -55,7 +51,7 @@ class EventPoll {
 
   umx_ev_err Add(EventSource &source, int timeout_ms, umx_ev_data_t data) {
     if (source.HasWakeup(this)) {
-      base::LockGuard<base::Mutex> lk(mu_);
+      pal::LockGuard<pal::Mutex> lk(mu_);
       source.set_user_data(data);
       return UMX_EV_OK;
     }
@@ -67,7 +63,7 @@ class EventPoll {
 
     bool needs_notify = false;
     {
-      base::LockGuard<base::Mutex> lk(mu_);
+      pal::LockGuard<pal::Mutex> lk(mu_);
       source.set_user_data(data);
       LinkSource(&source);
       if (source.is_ready() && !source.in_ready_queue()) {
@@ -80,7 +76,7 @@ class EventPoll {
       const uint32_t effective_timeout_ms =
           (timeout_ms > 0) ? static_cast<uint32_t>(timeout_ms) : source.timer_period_ms();
       if (effective_timeout_ms > 0) {
-        source.deadline_ = cv_.timespec_add_ms(cv_.get_now(), effective_timeout_ms);
+        source.deadline_ns_ = AddMsSaturating(pal::MonotonicTimeNs(), effective_timeout_ms);
         if (!source.has_deadline_) {
           source.has_deadline_ = true;
           ++deadline_count_;
@@ -93,7 +89,7 @@ class EventPoll {
       }
     }
     if (needs_notify) {
-      cv_.notify_one();
+      cv_.NotifyOne();
     }
     return UMX_EV_OK;
   }
@@ -103,14 +99,14 @@ class EventPoll {
       return source.HasWakeup() ? UMX_EV_ERR_BUSY : UMX_EV_ERR_INVALID;
     }
     {
-      base::LockGuard<base::Mutex> lk(mu_);
+      pal::LockGuard<pal::Mutex> lk(mu_);
       UnlinkSource(&source);
       RemoveReadyLocked(&source);
       ClearTimeoutStateLocked(&source);
     }
     source.ClearWakeup();
     {
-      base::LockGuard<base::Mutex> lk(mu_);
+      pal::LockGuard<pal::Mutex> lk(mu_);
       RemoveReadyLocked(&source);
     }
     source.OnRemoved();
@@ -142,7 +138,7 @@ class EventPoll {
   void Stop() {
     bool should_notify = false;
     {
-      base::LockGuard<base::Mutex> lk(mu_);
+      pal::LockGuard<pal::Mutex> lk(mu_);
       stop_ = true;
       if (waiters_ > 0) {
         signaled_ = true;
@@ -150,14 +146,14 @@ class EventPoll {
       }
     }
     if (should_notify) {
-      cv_.notify_all();
+      cv_.NotifyAll();
     }
   }
 
   void NotifyReady(EventSource *source) {
     bool needs_notify = false;
     {
-      base::LockGuard<base::Mutex> lk(mu_);
+      pal::LockGuard<pal::Mutex> lk(mu_);
       if (!source->in_ready_queue()) {
         EnqueueReadyLocked(source);
         if (waiters_ > 0 && (!signaled_ || waiters_ > 1)) {
@@ -167,28 +163,33 @@ class EventPoll {
       }
     }
     if (needs_notify) {
-      cv_.notify_one();
+      cv_.NotifyOne();
     }
   }
 
  private:
+  static uint64_t AddMsSaturating(uint64_t base_ns, uint32_t ms) noexcept {
+    const uint64_t delta_ns = static_cast<uint64_t>(ms) * pal::kNsPerMs;
+    return (UINT64_MAX - base_ns < delta_ns) ? UINT64_MAX : (base_ns + delta_ns);
+  }
+
   template <typename EmitFn>
   int WaitImpl(int max_ready, const int timeout_ms, EmitFn &&emit) {
-    base::UniqueLock<base::Mutex> lk(mu_);
+    pal::UniqueLock<pal::Mutex> lk(mu_);
     if (stop_) {
       stop_ = false;
       return UMX_EV_ERR_CANCELED;
     }
 
     bool has_loop_deadline = false;
-    struct timespec loop_deadline{};
+    uint64_t loop_deadline_ns = 0;
 
     for (;;) {
-      // Expire per-event deadlines (avoid clock_gettime when none exist).
+      // Expire per-event deadlines (avoid clock read when none exist).
       if (deadline_count_ > 0) {
-        struct timespec now = cv_.get_now();
+        const uint64_t now_ns = pal::MonotonicTimeNs();
         for (EventSource *s = sources_head_; s != nullptr && deadline_count_ > 0; s = s->poll_next_) {
-          if (s->has_deadline_ && cv_.timespec_ge(now, s->deadline_)) {
+          if (s->has_deadline_ && now_ns >= s->deadline_ns_) {
             s->has_deadline_ = false;
             --deadline_count_;
             if (!s->timeout_fired_) {
@@ -198,11 +199,11 @@ class EventPoll {
             // Automatically re-arm periodic timer sources (catch up if stalled to avoid storms).
             const uint32_t period_ms = s->timer_period_ms();
             if (s->timer_periodic() && period_ms > 0) {
-              struct timespec next_dl = cv_.timespec_add_ms(s->deadline_, period_ms);
-              if (cv_.timespec_ge(now, next_dl)) {
-                next_dl = cv_.timespec_add_ms(now, period_ms);
+              uint64_t next_dl = AddMsSaturating(s->deadline_ns_, period_ms);
+              if (now_ns >= next_dl) {
+                next_dl = AddMsSaturating(now_ns, period_ms);
               }
-              s->deadline_ = next_dl;
+              s->deadline_ns_ = next_dl;
               s->has_deadline_ = true;
               ++deadline_count_;
             }
@@ -235,7 +236,6 @@ class EventPoll {
       }
 
       // Level-triggered fallback scan when nothing collected and ready queue is empty.
-      // Collect directly via emit() to avoid double is_ready() calls and queue churn.
       if (count == 0 && ready_head_ == nullptr) {
         for (EventSource *s = sources_head_; s != nullptr; s = s->poll_next_) {
           if (s->is_ready()) {
@@ -253,34 +253,33 @@ class EventPoll {
       }
       if (stop_) {
         stop_ = false;
-        return -1;
+        return UMX_EV_ERR_CANCELED;
       }
       if (timeout_ms == 0) {
         return 0;
       }
 
-      // Lazily compute loop_deadline only when we actually need to wait.
-      struct timespec now{};
+      // Lazily compute loop_deadline_ns only when we actually need to wait.
+      uint64_t now_ns = 0;
       bool have_now = false;
       if (timeout_ms > 0) {
-        now = cv_.get_now();
+        now_ns = pal::MonotonicTimeNs();
         have_now = true;
         if (!has_loop_deadline) {
-          loop_deadline = cv_.timespec_add_ms(now, timeout_ms);
+          loop_deadline_ns = AddMsSaturating(now_ns, static_cast<uint32_t>(timeout_ms));
           has_loop_deadline = true;
-        } else if (cv_.timespec_ge(now, loop_deadline)) {
+        } else if (now_ns >= loop_deadline_ns) {
           return 0;
         }
       }
 
       // Compute earliest wake time: min(loop deadline, earliest per-event deadline).
       bool has_wake_time = has_loop_deadline;
-      struct timespec wake_time = has_loop_deadline ? loop_deadline : timespec{};
+      uint64_t wake_time_ns = has_loop_deadline ? loop_deadline_ns : 0;
       if (deadline_count_ > 0) {
         for (EventSource *s = sources_head_; s != nullptr; s = s->poll_next_) {
-          if (s->has_deadline_ &&
-              (!has_wake_time || cv_.timespec_ge(wake_time, s->deadline_))) {
-            wake_time = s->deadline_;
+          if (s->has_deadline_ && (!has_wake_time || s->deadline_ns_ < wake_time_ns)) {
+            wake_time_ns = s->deadline_ns_;
             has_wake_time = true;
           }
         }
@@ -292,28 +291,26 @@ class EventPoll {
 
       deadlines_changed_ = false;
       if (!has_wake_time) {
-        // Block forever until notified.
         ++waiters_;
         signaled_ = false;
-        cv_.wait(mu_, wake_pred);
+        cv_.Wait(mu_, wake_pred);
         --waiters_;
       } else {
-        // Wait until the earliest deadline.
         if (!have_now) {
-          now = cv_.get_now();
+          now_ns = pal::MonotonicTimeNs();
         }
-        if (cv_.timespec_ge(now, wake_time)) continue;
-        uint32_t remaining_ms = cv_.timespec_diff_ms(now, wake_time);
-        if (remaining_ms == 0) remaining_ms = 1;
+        if (now_ns >= wake_time_ns) {
+          continue;
+        }
         ++waiters_;
         signaled_ = false;
-        cv_.wait_for(mu_, remaining_ms, wake_pred);
+        cv_.WaitUntilNs(mu_, wake_time_ns, wake_pred);
         --waiters_;
       }
 
       if (stop_) {
         stop_ = false;
-        return -1;
+        return UMX_EV_ERR_CANCELED;
       }
     }
   }
@@ -409,8 +406,8 @@ class EventPoll {
     }
   }
 
-  base::Mutex mu_;
-  base::ConditionVariable cv_;
+  pal::Mutex mu_{};
+  pal::CondVar cv_{};
   EventSource *sources_head_{nullptr};
   EventSource *sources_tail_{nullptr};
   size_t source_count_{0};
@@ -427,4 +424,3 @@ class EventPoll {
 
 }  // namespace ev
 }  // namespace umx
-

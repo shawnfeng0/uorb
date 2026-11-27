@@ -4,8 +4,7 @@
  */
 
 #include <umx_ev/umx_ev.h>
-
-#include <new>
+#include <umx_pal/pal.h>
 
 #include "event_poll.h"
 
@@ -94,7 +93,7 @@ class TimerEventSource final : public umx::ev::EventSource {
   const bool periodic_;
 };
 
-}  // anonymous namespace
+}  // namespace
 
 // ---- C API implementation ----
 
@@ -121,7 +120,7 @@ umx_ev_err umx_ev_create(umx_ev_t *ev) {
   if (!ev) {
     return UMX_EV_ERR_INVALID;
   }
-  auto *poll = new (std::nothrow) umx::ev::EventPoll();
+  auto *poll = umx::pal::New<umx::ev::EventPoll>();
   if (!poll) {
     return UMX_EV_ERR_NO_MEM;
   }
@@ -132,7 +131,7 @@ umx_ev_err umx_ev_create(umx_ev_t *ev) {
 void umx_ev_destroy(umx_ev_t *ev) {
   if (!ev || !ev->_handle) return;
   auto *poll = reinterpret_cast<umx::ev::EventPoll *>(ev->_handle);
-  delete poll;
+  umx::pal::Delete(poll);
   ev->_handle = nullptr;
 }
 
@@ -162,7 +161,8 @@ umx_ev_err umx_ev_source_create(umx_ev_source_t *src,
   if (!src || !ready_fn) {
     return UMX_EV_ERR_INVALID;
   }
-  auto *source = new (std::nothrow) CEventSource(ready_fn, register_fn, unregister_fn, ctx_destroy_fn, ctx);
+  auto *source = umx::pal::New<CEventSource>(
+      ready_fn, register_fn, unregister_fn, ctx_destroy_fn, ctx);
   if (!source) {
     return UMX_EV_ERR_NO_MEM;
   }
@@ -175,7 +175,7 @@ void umx_ev_source_destroy(umx_ev_source_t *src) {
   if (!src || !src->_handle) return;
   auto *es = reinterpret_cast<umx::ev::EventSource *>(src->_handle);
   if (es->is_owned_by_umx_ev()) {
-    delete es;
+    umx::pal::Delete(es);
   }
   src->_handle = nullptr;
   src->data.u64 = 0;
@@ -213,7 +213,7 @@ umx_ev_err umx_ev_manual_source_create(umx_ev_source_t *src) {
   if (!src) {
     return UMX_EV_ERR_INVALID;
   }
-  auto *source = new (std::nothrow) ManualEventSource();
+  auto *source = umx::pal::New<ManualEventSource>();
   if (!source) {
     return UMX_EV_ERR_NO_MEM;
   }
@@ -246,7 +246,7 @@ umx_ev_err umx_ev_timer_source_create(umx_ev_source_t *src, uint32_t period_ms, 
   if (!src || period_ms == 0) {
     return UMX_EV_ERR_INVALID;
   }
-  auto *source = new (std::nothrow) TimerEventSource(period_ms, periodic);
+  auto *source = umx::pal::New<TimerEventSource>(period_ms, periodic);
   if (!source) {
     return UMX_EV_ERR_NO_MEM;
   }

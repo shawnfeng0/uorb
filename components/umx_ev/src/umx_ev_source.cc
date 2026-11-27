@@ -1,7 +1,3 @@
-//
-// Copyright (c) 2025 shawnfeng. All rights reserved.
-//
-
 #include <umx_ev/umx_ev_source.h>
 
 #include "event_poll.h"
@@ -20,16 +16,16 @@ void EventSource::notify_waiters() {
   if (in_ready_queue_.load(std::memory_order_acquire)) {
     return;
   }
-  pthread_mutex_lock(&notify_mu_);
+  pal::LockGuard<pal::Mutex> lk(notify_mu_);
   auto *poll = wakeup_.load(std::memory_order_relaxed);
-  if (poll) poll->NotifyReady(this);
-  pthread_mutex_unlock(&notify_mu_);
+  if (poll) {
+    poll->NotifyReady(this);
+  }
 }
 
 void EventSource::ClearWakeup() {
-  pthread_mutex_lock(&notify_mu_);
+  pal::LockGuard<pal::Mutex> lk(notify_mu_);
   wakeup_.store(nullptr, std::memory_order_release);
-  pthread_mutex_unlock(&notify_mu_);
 }
 
 }  // namespace ev
