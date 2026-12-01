@@ -168,7 +168,7 @@
 1. **Step 1 — 清理旧包袱 + `umx_pal`（`pal_posix` 通吃 5 平台）+ `umx_ev` 收口到 PAL**（+ macOS / Linux + QEMU Zephyr / NuttX 早期底座验证）
 2. **Step 2 — 内存段抽象 `MemoryRegion`**（`StaticRegion` / `HeapRegion` / `ShmRegion`：`flock` 防竞态 + `fallocate`/`F_PREALLOCATE` 防 `SIGBUS` + `UMX_DOMAIN`/`UMX_SHM_DIR` + `fork()` 跨进程测试）
 3. **Step 3a — 定长无锁通道 `InlineRing`**（Immutable/Dynamic Header 分离 + 32B `SampleHeader` + `type_hash` + `Scope` + `OverwriteOldest`/`RejectNew` + `TransientLocal`/`Volatile` + `dropped_count` + 无锁 MPMC `fetch_add`）
-4. **Step 3b — 大/变长零拷贝通道 `ChunkPool` + `ZeroCopyRing`**（单档/多级分档池 + 64B 对齐 + 无锁 Tagged Stack + `refcount`/`HeldTable` + 图像/音视频 1 写 N 读真零拷贝跨进程测试）
+4. **Step 3b — 大/变长零拷贝通道 `ZeroCopyRing` + 连续无空洞环形 `ByteArena`**（64B 对齐 + 单 32-bit 原子 CAS + 原地编码 Shrink-on-Send + `refcount`/`HeldTable` + 1 写 N 读真零拷贝跨进程测试）
 5. **Step 4 — 跨进程唤醒与崩溃自愈**（SHM Bell + `waiter_count` + Linux `futex` / macOS `os_sync` + `EINTR` 优雅退出 + `flock` 无 Daemon 探测 + `SIGKILL` 自动归还 `HeldTable` 持有块）
 6. **Step 5 — L3/L3+ 顶层 API**（`Node` / `Topic<T>` / `TopicGroup<T>` + `ListTopics` / `Publisher<T>` / `Subscriber<T>` / `BytesPublisher` / `BytesSubscriber` / Raw 字节接口 / 三合一 `EventLoop` / `AsyncDispatcher` + 纯 C 稳定 ABI + 懒初始化单行 `Publish`/`Read`/`Subscribe`）
 

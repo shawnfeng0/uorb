@@ -1,204 +1,66 @@
-# UMX Architecture
+# UMX Architecture (v0.1)
 
-This document describes the architecture of the UMX (micro Object Request Broker) library, including its two-layer component structure, dependencies, and design principles.
+This document summarizes the layered component layout of **UMX (µ Message eXchange)** as implemented in v0.1. For full design rationale and roadmap, see [docs/umx_design.md](docs/umx_design.md).
 
-## Overview
+## Four-Layer Architecture
 
-UMX is a lightweight publish/subscribe messaging system designed for real-time embedded systems. It is structured as a clean two-layer stack: a standalone generic wait/multiplexing primitive (`uevent`) at the bottom, and the UMX pub/sub library (`umx`) directly on top.
-
-## Component Structure
-
-The library is organized into two layered components:
-
-```
-┌────────────────────────────────────────────────────────────────────┐
-│                    umx (Pub/Sub & Dispatchers)                    │
-│  ┌──────────────┐ ┌──────────────┐ ┌────────────┐ ┌─────────────┐  │
-│  │ DeviceMaster │ │  DeviceNode  │ │  umx.cc   │ │ EventLoop / │  │
-│  │              │ │ (SeqLock +   │ │ (C API +   │ │ AsyncDisp.  │  │
-│  │              │ │  waiters)    │ │ EventSrc)  │ │ (C++ API)   │  │
-│  └──────────────┘ └──────────────┘ └────────────┘ └─────────────┘  │
-└─────────────────────────────────┬──────────────────────────────────┘
-                                  │ depends on
-                                  ▼
-┌────────────────────────────────────────────────────────────────────┐
-│                 uevent (Generic Event/Wait Primitive)              │
-│  ┌──────────────┐ ┌──────────────┐ ┌────────────────────────────┐  │
-│  │  EventPoll   │ │ EventSource  │ │ uevent_* C API + Timers    │  │
-│  └──────────────┘ └──────────────┘ └────────────────────────────┘  │
-└────────────────────────────────────────────────────────────────────┘
-```
-
-## Component Details
-
-### 1. uevent (Generic Event/Wait Primitive)
-
-A standalone generic event-multiplexing library with zero dependency on UMX and zero internal threads. Analogous to OS `k_poll` / `wait_queue` primitives.
-
-**Source files:**
-- `components/uevent/src/uevent.cc` - Event loop C API, manual & timer sources
-- `components/uevent/src/uevent_source.cc` - `EventSource` notification & wakeup teardown
-- `components/uevent/src/event_poll.h` - Intrusive zero-alloc `EventPoll` implementation
-
-**Headers:**
-- `components/uevent/include/uevent/uevent.h` - Public C API
-- `components/uevent/include/uevent/uevent_source.h` - `uevent::EventSource` base class
-
-**Dependencies:**
-- POSIX `pthread` only (zero dependency on UMX)
-
-**Key features:**
-- Event base management (`uevent_create`, `uevent_destroy`, `uevent_loop`, `uevent_loopbreak`)
-- Zero-allocation intrusive FIFO ready queue and per-event monotonic deadlines
-- Built-in manual-trigger sources and one-shot/periodic timers
-- Support for borrowed `EventSource` views (`is_owned_by_uevent() == false`)
-
-### 2. umx (Pub/Sub & C++ Callback Dispatchers)
-
-The publish/subscribe library built directly on `uevent::EventSource`. Spawns **zero implicit threads** and exposes **no raw synchronous publish callback hooks**.
-
-**Source files:**
-- `src/device_master.cc` - Topic registry & lookup
-- `src/device_node.cc` - Lock-free SeqLock ring buffer, loan buffer, and `EventSource` waiter list
-- `src/umx.cc` - C API and `ReceiverLocal` (inherits `uevent::EventSource` directly)
-- `src/async_dispatcher.cc` - Non-template `umx::AsyncDispatcher` implementation
-
-**Headers:**
-- `include/umx/umx.h` - Public C API (including `umx_sub_event_source()`)
-- `include/umx/publication.h` - C++ `Publication` / `PublicationData` / `LoanedMessage`
-- `include/umx/publication_multi.h` - C++ `PublicationMulti` / `PublicationMultiData`
-- `include/umx/subscription.h` - C++ `Subscription` / `SubscriptionData`
-- `include/umx/subscription_interval.h` - C++ `SubscriptionInterval`
-- `include/umx/event_loop.h` - Single-threaded, user-driven `umx::EventLoop` (0 threads)
-- `include/umx/async_dispatcher.h` - Thread-safe `umx::AsyncDispatcher` (explicit `Start()` worker thread)
-
-**Dependencies:**
-- `uevent` + POSIX `pthread`
-
-**Key features:**
-- Lock-free `Copy()` (per-slot 4-byte atomic SeqLock) and mutex-serialized `Publish()`
-- Stack-free `Loan` API and pluggable RTOS allocator (`umx_set_allocator`, `umx_topic_preallocate`)
-- Zero-allocation `umx_sub_event_source(sub)` borrowed `uevent_source_t` view
-- `EventLoop` (caller-driven, zero threads) and `AsyncDispatcher` (explicit background worker thread)
-
-## Directory Structure
-
-```
-umx/
-├── CMakeLists.txt
-├── include/
-│   └── umx/                         # umx public headers
-│       ├── umx.h
-│       ├── publication.h
-│       ├── publication_multi.h
-│       ├── subscription.h
-│       ├── subscription_interval.h
-│       ├── event_loop.h
-│       └── async_dispatcher.h
-├── src/                              # umx source files
-│   ├── base/
-│   │   ├── allocator.h
-│   │   ├── mutex.h
-│   │   └── intrusive_list/
-│   ├── async_dispatcher.cc
-│   ├── device_master.cc / .h
-│   ├── device_node.cc / .h
-│   └── umx.cc
-├── components/
-│   └── uevent/                       # Standalone uevent component
-│       ├── CMakeLists.txt
-│       ├── include/uevent/
-│       │   ├── uevent.h
-│       │   └── uevent_source.h
-│       ├── src/
-│       │   ├── event_poll.h
-│       │   ├── uevent.cc
-│       │   ├── uevent_source.cc
-│       │   └── uevent_base/
-│       │       ├── mutex.h
-│       │       └── condition_variable.h
-│       └── tests/
-│           ├── condition_variable_test.cc
-│           └── uevent_test.cc
-├── tests/                            # Unified test suite & benchmark
-│   ├── msg/
-│   ├── umx_unit_test.cc / .h
-│   ├── umx_event_source_test.cc
-│   ├── event_loop_test.cc
-│   ├── event_poll_internal_test.cc
-│   └── device_master_bench.cc
-├── examples/
-└── tools/
-    └── umx_tcp_topic_listener_lib/
+```text
++----------------------------------------------------------------------+
+| L3+  Convenience Facade (opt-in, zero cost when unused)              |
+|      include/umx/easy.h · src/core/easy_runtime.cc                   |
+|      umx::Publish / Read / WaitRead / Subscribe (SubscriptionGuard)  |
++----------------------------------------------------------------------+
+| L3   Communication Patterns (C++14 + Pure C11 ABI)                   |
+|      include/umx/{topic.h, node.h, event_loop.h, umx_c.h}            |
+|      src/core/{node.cc, event_loop.cc} · src/api/umx_c.cc            |
+|      Node · Topic<T> / TopicGroup<T> · BytesTopic · Codec<T>         |
+|      Publisher/Subscriber · BytesPub/Sub · RawPub/Sub                |
+|      EventLoop (0-thread 3-in-1) · AsyncDispatcher (explicit thread) |
++----------------------------------------------------------------------+
+| L2   Unified Lock-Free Channel Engine (100% same code in-proc & SHM) |
+|      include/umx/{channel_header.h, inline_ring.h, zero_copy_ring.h} |
+|      src/core/{inline_ring.cc, zero_copy_ring.cc}                    |
+|      Mode A: InlineRing   (32B SampleHeader + SeqLock fixed POD)     |
+|      Mode B: ZeroCopyRing (64B desc ring + zero-hole ByteArena +     |
+|                            Shrink-on-Send + HeldTable crash recovery)|
++----------------------------------------------------------------------+
+| L1   Memory, Wakeup & Liveness Primitives                            |
+|      components/umx_pal/  (Mutex, CondVar, Thread, Clock, Allocator) |
+|      include/umx/{types.h, region.h, wake.h}                         |
+|      src/core/{types.cc, region.cc, wake.cc} · src/shm/shm_region.cc |
+|      StaticRegion | HeapRegion | ShmRegion (UMX_ENABLE_SHM=ON/OFF)   |
+|      ChannelWake (Eventcount + futex/futex_waitv / os_sync / RTOS)   |
++----------------------------------------------------------------------+
+| L0   Standalone Event Loop Primitive                                 |
+|      components/umx_ev/ (zero dependency on umx, built on umx_pal)   |
++----------------------------------------------------------------------+
 ```
 
-## Notification & Callback Architecture
+## Module Breakdown
 
-UMX intentionally does **not** expose any raw synchronous publish callback registration API. Executing arbitrary user code on the publisher's thread causes reentrancy bugs, AB-BA deadlocks with application mutexes, stack overflow on small RTOS stacks, and publisher stalls.
+### L0: `umx_ev` (`components/umx_ev/`)
+- Generic zero-thread event polling and monotonic timer engine built strictly on `umx_pal`.
+- Standalone usable with zero dependency on `umx`.
 
-Instead, `Publish()` performs only an O(1) wakeup signal on bound `uevent::EventSource` waiters (identical in spirit to Linux `wake_up()` or Zephyr `k_poll_signal_raise()`):
+### L1: `umx_pal`, `MemoryRegion`, and `ChannelWake`
+- **`umx_pal`** (`components/umx_pal/`): Portable POSIX backend (`pal_posix.cc`) restricted to `<pthread.h>`, `<sched.h>`, `<stdlib.h>`, `<string.h>`, `<time.h>`. Runs unmodified across Linux, macOS, Zephyr (`CONFIG_POSIX_API`), and Apache NuttX. Provides pluggable monotonic clock (`SetClockHook`) and pluggable allocator (`SetAllocator`).
+- **`MemoryRegion`** (`region.h`, `region.cc`, `shm_region.cc`):
+  - `StaticRegion`: Caller-owned zero-heap static buffer for MCU/RTOS.
+  - `HeapRegion`: 64B-aligned heap segment via `umx::pal::AllocAligned`.
+  - `ShmRegion` (`UMX_ENABLE_SHM=1`): Named-file `mmap(MAP_SHARED)` with `flock(LOCK_EX -> LOCK_SH)` daemonless liveness, abandoned segment takeover with `epoch` bump, and physical page preallocation (`posix_fallocate` / `F_PREALLOCATE`) against `SIGBUS`.
+- **`ChannelWake`** (`wake.h`, `wake.cc`):
+  - Vyukov `Eventcount` zero-RMW notify fast path when `waiters == 0`.
+  - Linux `futex(FUTEX_WAIT_BITSET/WAKE)` + Linux 5.16+ native `SYS_futex_waitv` for zero-thread multi-channel waiting.
+  - macOS `<os/os_sync_wait_on_address.h>` (`OS_SYNC_WAIT_ON_ADDRESS_SHARED`).
+  - MCU/RTOS (`UMX_ENABLE_SHM=0`) zero-heap striped `umx::pal::Mutex`/`CondVar` buckets.
 
-```
-Publisher Thread (Publish)
-  │
-  ├─ 1. data_lock_ → write slot (atomic SeqLock) → unlock data_lock_
-  │     (Copy() is 100% lock-free, never blocks on data_lock_ or waiter_lock_)
-  │
-  └─ 2. if waiter_count_ > 0 (Dekker seq_cst fast-path):
-        DeviceNode::NotifyWaiters()
-          └─ waiter_lock_ → EventSource::notify_waiters() (O(1) wakeup only; NO user code)
-                └─► uevent_loop() / umx::EventLoop (caller thread, 0 implicit threads)
-                    OR umx::AsyncDispatcher (dedicated worker thread via explicit Start())
-                      └─ Copy() + execute user callback with O(1) stack & 0 UMX locks
-```
+### L2: Unified Lock-Free Channels (`InlineRing` & `ZeroCopyRing`)
+- **Immutable Contract Header + 128B-Isolated Hot Header** (`channel_header.h`): Prevents false sharing on both 64B (x86/ARM) and 128B (Apple Silicon) cache lines. Strictly 32-bit lock-free atomics for ARMv7-M (Cortex-M3) compatibility.
+- **`InlineRing`**: Fixed-size SeqLock ring with `physical_slots = 2 * queue_depth`, zero-copy `InlineLoan`, MPMC `fetch_add` reservation, `OverwriteOldest` / `RejectNew`, `TransientLocal` / `Volatile`, and deterministic `ESRCH` `writer_pid` `SIGKILL` recovery.
+- **`ZeroCopyRing`**: Contiguous circular `ByteArena` eliminating fixed-tier memory holes. Uses adaptive granule packing `(head_granule_19b << 13) | prod_seq_13b` in a single 32-bit atomic CAS, Shrink-on-Send tail reclamation, 1-writer N-reader `SampleView` leases, zero-trust SHM offset/bounds checks, and per-endpoint `HeldTable` `SIGKILL` reclamation.
 
-| Pattern | Runs Callback On | Spawns Thread | Stack Depth | When to Use |
-| :--- | :--- | :---: | :---: | :--- |
-| **`Copy` / `Update` + `uevent_loop`** | Caller's thread | No | O(1) | C / C++ polling or custom event loop integration |
-| **`umx::EventLoop`** (`<umx/event_loop.h>`) | Caller's thread (`Run` / `RunOnce`) | No | O(1) | Typed topic & timer callbacks on an existing application thread |
-| **`umx::AsyncDispatcher`** (`<umx/async_dispatcher.h>`) | Dedicated POSIX worker thread | Explicit (`Start()`) | O(1) | Thread-safe async `Subscribe()` / `Unsubscribe()` with configurable priority & stack |
-
-### Using `umx::AsyncDispatcher`
-
-```cpp
-#include <umx/async_dispatcher.h>
-
-umx::AsyncDispatcher dispatcher;
-dispatcher.Start();
-
-// Thread-safe: safe to call from any thread, before or after Start().
-auto sub = dispatcher.SubscribeScoped<umx::msg::umx_test>([](const umx_test_s &msg) {
-    // Runs on dispatcher's worker thread with zero UMX locks held.
-    printf("Received asynchronously: %d\n", msg.val);
-});
-
-dispatcher.Stop();
-```
-
-### Using `umx::EventLoop` (Zero Threads)
-
-```cpp
-#include <umx/event_loop.h>
-
-umx::EventLoop loop;
-loop.Subscribe<umx::msg::umx_test>([](const umx_test_s &msg) {
-    printf("Received: %d\n", msg.val);
-});
-
-loop.Run();  // Runs on caller's thread until loop.Quit()
-```
-
-## Build System
-
-Key CMake targets:
-- `uevent` - Generic event/wait primitive library (standalone)
-- `umx` - Pub/sub library + `EventLoop` / `AsyncDispatcher` (links `uevent`)
-- `umx_test` - Unified unit and integration test suite
-- `umx_bench` - Benchmarks
-
-```bash
-mkdir build && cd build
-cmake .. -DUMX_BUILD_TESTS=ON -DUMX_BUILD_EXAMPLES=ON
-make -j$(nproc)
-ctest --output-on-failure
-```
+### L3 & L3+: `Node`, `EventLoop`, `umx_c`, and `easy.h`
+- **`Node`** (`topic.h`, `node.h`, `node.cc`): Domain-isolated endpoint factory (`Scope::kProcess`, `kMachine`, `kExportable`), `Topic<T>` / `TopicGroup<T>`, `BytesTopic` / `Codec<T>`, type-erased `RawPublisher` / `RawSubscriber`, `RegisterStaticInline` / `RegisterStaticZeroCopy`, and deadlock-free prefix-boundary `ListTopics`.
+- **`EventLoop` & `AsyncDispatcher`** (`event_loop.h`, `event_loop.cc`): Zero-thread three-in-one scheduler (`OnData`, `OnDataWithDeadline`, phase-aligned `AddPeriodic`) using `WaitAnyChannel` + an embedded `ChannelHotHeader` wakeup bell for instant `Stop()` and dynamic `Add`/`Remove`. External `Remove()` synchronously waits for any in-flight callback/wait to finish.
+- **Pure C11 ABI** (`umx_c.h`, `umx_c.cc`): Complete opaque-handle C11 interface backed by `umx::pal::New`/`Delete`.
+- **`easy.h`** (`easy.h`, `easy_runtime.cc`): Separate archive object pulled in only when used; `Publish`/`Read`/`WaitRead` spawn zero threads, while `Subscribe` lazily starts one shared `AsyncDispatcher` returning a lifetime-safe RAII `SubscriptionGuard`.

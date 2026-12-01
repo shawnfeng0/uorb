@@ -3,6 +3,7 @@ name: Release Build
 on:
   push:
     tags:
+      - 'umx-v[0-9]+.[0-9]+.[0-9]+*'
       - 'v?[0-9]+.[0-9]+.[0-9]+*'
 
 env:
@@ -56,22 +57,32 @@ jobs:
           mkdir -p ${{ github.workspace }}/consumer
           cat > ${{ github.workspace }}/consumer/CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.12)
-          project(umx_consumer LANGUAGES CXX)
-          set(CMAKE_CXX_STANDARD 14)
-          set(CMAKE_CXX_STANDARD_REQUIRED ON)
-          add_executable(umx_consumer main.cc)
+          project(umx_consumer LANGUAGES C CXX)
+          set(CMAKE_C_STANDARD 11)
+          set(CMAKE_C_STANDARD_REQUIRED ON)
+          add_executable(umx_consumer main.c)
+          set_target_properties(umx_consumer PROPERTIES LINKER_LANGUAGE CXX)
           target_include_directories(umx_consumer PRIVATE "${UMX_INSTALL_PREFIX}/include")
-          target_link_libraries(umx_consumer PRIVATE "${UMX_INSTALL_PREFIX}/lib/libuorb.a" pthread)
+          target_link_libraries(umx_consumer PRIVATE
+            "${UMX_INSTALL_PREFIX}/lib/libumx.a"
+            "${UMX_INSTALL_PREFIX}/lib/libumx_ev.a"
+            "${UMX_INSTALL_PREFIX}/lib/libumx_pal.a"
+            pthread
+          )
           EOF
-          cat > ${{ github.workspace }}/consumer/main.cc <<'EOF'
-          #include <umx/umx.h>
+          cat > ${{ github.workspace }}/consumer/main.c <<'EOF'
+          #include <umx/umx_c.h>
 
-          int main() {
-            return umx_exists(nullptr, 0) ? 1 : 0;
+          int main(void) {
+            umx_node_t *node = NULL;
+            if (umx_node_create(NULL, &node) != UMX_OK) return 1;
+            umx_node_destroy(node);
+            return 0;
           }
           EOF
           cmake -S ${{ github.workspace }}/consumer -B ${{ github.workspace }}/consumer-build \
             -DUMX_INSTALL_PREFIX=${{ github.workspace }}/package \
+            -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++
           cmake --build ${{ github.workspace }}/consumer-build --parallel
           ${{ github.workspace }}/consumer-build/umx_consumer

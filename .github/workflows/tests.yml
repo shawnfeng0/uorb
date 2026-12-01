@@ -2,9 +2,9 @@ name: CMake
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "next" ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "next" ]
 
 jobs:
   test:
@@ -75,3 +75,19 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1
           TSAN_OPTIONS: halt_on_error=1
+
+  mcu-no-shm:
+    name: ubuntu-latest.SHM_OFF.MinSizeRel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure & Build (UMX_ENABLE_SHM=OFF)
+        run: |
+          cmake -B ${{ github.workspace }}/build-mcu \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DUMX_ENABLE_SHM=OFF \
+            -DUMX_BUILD_TESTS=ON \
+            -DUMX_BUILD_EXAMPLES=ON
+          cmake --build ${{ github.workspace }}/build-mcu --parallel
+          ctest --test-dir ${{ github.workspace }}/build-mcu --output-on-failure
+          size ${{ github.workspace }}/build-mcu/libumx.a

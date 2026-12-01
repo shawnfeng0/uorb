@@ -1,227 +1,37 @@
-# AGENT.md — AI Engineering Notes for UMX
+# AGENT.md — AI & Engineering Notes for UMX (v0.1+)
 
-This document captures critical constraints, gotchas, and design decisions
-that are not obvious from reading the code alone. Read this before making
-changes.
+Critical constraints, invariants, and verification workflows for the `next` branch of UMX. Read before modifying core code.
 
-## 1. Architecture
+## 1. Hard Engineering Rules (Non-Negotiable)
 
-Two cleanly layered libraries:
+1. **C++14 + Pure C11 ABI**: Core libraries compile with `-std=c++14 -fno-exceptions -fno-rtti -Wall -Wextra` with **zero warnings**. `<umx/umx_c.h>` and `<umx/types.h>` must remain valid pure C11 (`-std=c11 -Wall -Wextra -Werror`).
+2. **Zero STL Containers in Library Code**: Do NOT use `std::vector`, `std::string`, `std::map`, `std::function`, `<chrono>`, `<iostream>`, or `printf` inside `components/`, `include/`, or `src/`. Use fixed char buffers, intrusive lists, `uint64_t` monotonic nanoseconds, `umx::pal::New`/`Delete`, and `umx::detail::Callback`.
+3. **Zero OS Headers in L2/L3**: Never `#include <pthread.h>`, `<sys/mman.h>`, `<unistd.h>`, or `<sys/file.h>` in L2/L3 core code (`inline_ring`, `zero_copy_ring`, `node`, `event_loop`, `easy_runtime`, `umx_c`). All OS threading/clock/mutex/condvar calls go through `components/umx_pal/`; all SHM/futex/os_sync calls stay guarded by `#if UMX_ENABLE_SHM` in `src/shm/` and `src/core/wake.cc`.
+4. **32-Bit Atomics Only in Shared Ring State**: Cortex-M3 (`ARMv7-M`) has no lock-free 64-bit atomics. Never add `std::atomic<uint64_t>` in `channel_header.h`, `inline_ring`, `zero_copy_ring`, `wake`, or `event_loop`.
+5. **RTOS Static Init Safety**: Do NOT use function-local statics (`__cxa_guard`) or global C++ destructors (`-fno-use-cxa-atexit` on NuttX). Use `std::atomic<uint32_t> init_state` + aligned raw byte storage + placement `::new` (see `src/core/wake.cc`, `src/core/node.cc`, `src/core/easy_runtime.cc`).
+6. **C++14 Function Pointer Rule**: Do NOT put `noexcept` inside function-pointer type aliases (`using Fn = void (*)(void *);`, NOT `void (*)(void *) noexcept`).
+7. **Zero Implicit Threads**: `umx_pal`, `umx_ev`, `InlineRing`, `ZeroCopyRing`, `Node`, and `EventLoop` must NEVER spawn hidden threads. Only `AsyncDispatcher::Start()` (and `umx::Subscribe` in `easy.h`) starts a thread.
+8. **RTOS Stack Budget**: Zephyr `qemu_cortex_m3` uses `CONFIG_MAIN_STACK_SIZE=2048` and `CONFIG_DYNAMIC_THREAD_STACK_SIZE=1536`. Keep stack frames small under `UMX_ENABLE_SHM=0` (e.g., `kMaxEventLoopWaitItems = 16` when `SHM=0`, `#if UMX_ENABLE_SHM` around 256B SHM path arrays in `Node` / `ChannelBacking`).
 
-```
-umx (pub/sub + EventLoop/AsyncDispatcher) — src/, include/umx/
-  └── depends on uevent (generic event/wait primitive) — components/uevent/
-```
+## 2. Concurrency & Memory-Ordering Gotchas
 
-- **uevent**: Generic event/wait primitive (poll sources, timers, wait for readiness). Zero dependency on umx; zero threads. Can be used standalone.
-- **umx**: Topic-based publish/subscribe built directly on `uevent::EventSource`. Spawns zero implicit threads and exposes **no raw synchronous callback hooks** (`ReceiverLocal` inherits `uevent::EventSource` directly and is exposed as a borrowed view via `umx_sub_event_source()`). C++ callback dispatch is provided via `umx::EventLoop` (user-driven, zero threads) and `umx::AsyncDispatcher` (explicit `Start()` worker thread).
+- **InlineRing SeqLock on ARM64**: Writers must transition `slot_tag` to `kSlotWriting` with `exchange(..., acq_rel)` (not `store(release)`) so payload writes cannot hoist above `kSlotWriting`.
+- **Dekker Barrier under Clang TSan**: Clang 18 `-fsanitize=thread` warns `-Wtsan` on `std::atomic_thread_fence`. Pair `published_count.fetch_add(1, seq_cst)` / `wakeup_gen_.fetch_add(1, seq_cst)` with `waiters.load(seq_cst)` (gating extra `atomic_thread_fence` with `#if !defined(UMX_TSAN_ACTIVE)`).
+- **ZeroCopyRing Discarded Slot Recycling**: `ZeroCopyLoan::Discard()` immediately calls `TryAdvanceRelease()`, which can recycle `desc->slot_seq` from `s` to `s + phys_slots` before a reader observes `kSlotDiscarded`. Both `HasData()` and `TryTakeView()` check `SeqAfter(desc->slot_seq, desired)` to skip already-recycled discarded slots without false drops.
+- **Zero-Trust SHM Bounds**: Always validate `payload_offset`, `capacity`, `actual_len`, `queue_depth`, and `physical_slots` from SHM headers before dereferencing.
+- **EventLoop External `Remove()`**: External threads calling `EventLoop::Remove(h)` must wait until both `!entry->in_dispatch` and any concurrent `WaitAnyChannel` round (`wait_epoch_`) referencing that entry has exited, ensuring `SubscriptionGuard` teardown is 100% UAF-free. Re-entrant `Remove()` from the loop thread itself marks `pending_delete` and defers deletion until callback return (zero deadlock).
+- **macOS `os_sync_wait_on_address`**: `os_sync_wait_on_address_with_timeout` takes **relative** nanoseconds and returns `EINVAL` if `timeout_ns == 0`. Always match `OS_SYNC_WAIT_ON_ADDRESS_SHARED` and `OS_SYNC_WAKE_BY_ADDRESS_SHARED`.
 
-The C API surface lives in headers: `include/umx/umx.h` and `components/uevent/include/uevent/uevent.h`.
+## 3. Build & Cross-Platform Verification Matrix
 
-## 2. Build System
-
-- **C++14** required (`CMAKE_CXX_STANDARD 14`, no extensions).
-- **CMake 3.5** minimum (do not use newer-only syntax).
-- **pthread** is the only threading dependency.
-- Tests use GoogleTest (fetched via CMake FetchContent).
-- Build with: `cmake -DBUILD_TESTS=ON ...`
-
-## 3. RTOS Constraints
-
-This codebase targets embedded/RTOS platforms. The following are
-**forbidden** because they are unavailable or unreliable on RTOS:
-
-- `std::mutex`, `std::lock_guard`, `std::unique_lock` — use `base::Mutex`
-  / `base::LockGuard` / `base::UniqueLock` (wrappers around
-  `pthread_mutex_t`), or raw `pthread_mutex_t` directly.
-- `std::this_thread::yield()`, `std::this_thread::sleep_for()` — use
-  `sched_yield()` or condition variable waits.
-- `std::condition_variable` — use `base::ConditionVariable`
-  (wraps `pthread_cond_t`).
-- `std::shared_ptr`, `std::function` — use raw pointers and function
-  pointers.
-- `thread_local` — use `pthread_key_t` (`pthread_getspecific` /
-  `pthread_setspecific`) with stack-allocated state so RTOS toolchains
-  without C++11 TLS runtime support work cleanly.
-
-The two internal mutex headers (one per library) both wrap
-`pthread_mutex_t` with `PTHREAD_MUTEX_INITIALIZER` support for static
-storage.
-
-## 4. Per-Library Base Headers (`base/` vs `uevent_base/`)
-
-Each library keeps its own private synchronization helpers under distinct include prefixes so test targets putting both `src/` and `components/uevent/src/` on the include path never collide:
-
-- `src/base/` — namespace `umx::base` (`#include "base/mutex.h"`, `"base/allocator.h"`)
-- `components/uevent/src/uevent_base/` — namespace `uevent::base`
-  (`#include "uevent_base/mutex.h"`, `"uevent_base/condition_variable.h"`)
-
-`uevent_source.h` (public header) uses raw `pthread_mutex_t` directly via `<pthread.h>` so public headers do not depend on private `uevent_base/` headers.
-
-## 5. Lock Ordering
-
-### DeviceNode (umx core)
-
-```
-DeviceMaster::lock_  →  data_lock_        (node lookup)
-DeviceNode::Publish:
-  1. data_lock_      →  (write slot, release)
-  2. waiter_lock_    →  EventSource::notify_mu_  →  EventPoll::mu_  (O(1) wakeup only; NO user code)
-```
-
-- `data_lock_` only serializes concurrent writers in `Publish()`. `Copy()` is
-  completely **lock-free** using per-slot 4-byte `std::atomic<uint32_t>`
-  SeqLock tags (`physical_slots = (queue_size == 1) ? 2 : queue_size`, single
-  allocation with `std::atomic<size_t>` payload words), so readers never block
-  writers or each other.
-- `data_lock_` and `waiter_lock_` are **NEVER held simultaneously**.
-- `umx` exposes **no raw synchronous user callback hook**: `DeviceNode::NotifyWaiters()`
-  only calls `EventSource::notify_waiters()` on bound subscribers (which never
-  invokes user code, never re-enters `DeviceNode`, and obeys the strict DAG
-  `waiter_lock_ → notify_mu_ → EventPoll::mu_`).
-- All user callbacks execute asynchronously off the publisher path via
-  `umx::EventLoop` (`<umx/event_loop.h>`, caller thread) or
-  `umx::AsyncDispatcher` (`<umx/async_dispatcher.h>`, dedicated worker thread)
-  with zero UMX locks held.
-
-### AsyncDispatcher (`<umx/async_dispatcher.h>`)
-
-```
-AsyncDispatcher::mu_  →  EventSource::notify_mu_ / DeviceNode::waiter_lock_ / EventPoll::mu_  (Subscribe)
-WorkerLoop: EventPoll::mu_ (released) → AsyncDispatcher::mu_ (released) → user callback (NO locks held)
-```
-
-### EventPoll (uevent)
-
-```
-notify_mu_  →  EventPoll::mu_   (notify_waiters calls NotifyReady)
-```
-
-- `Remove()` releases `mu_` before calling `ClearWakeup()` (which acquires
-  `notify_mu_`). This avoids AB-BA deadlock.
-- `ClearWakeup()` must be called **outside** `EventPoll::mu_`.
-
-## 6. EventPoll Destruction Race (Critical)
-
-**Problem**: A publisher thread calls `notify_waiters()` which loads
-`wakeup_` (an `EventPoll*`). If the main thread destroys the EventPoll
-concurrently, the publisher dereferences freed memory.
-
-**Fix**: `notify_mu_` (a `pthread_mutex_t` on `EventSource`) serializes
-`notify_waiters()` and `ClearWakeup()`:
-
-1. `notify_waiters()`: acquires `notify_mu_`, loads `wakeup_`, calls
-   `NotifyReady()`, releases `notify_mu_`.
-2. `ClearWakeup()`: acquires `notify_mu_`, sets `wakeup_` to nullptr,
-   releases `notify_mu_`.
-
-When `ClearWakeup()` returns, no `notify_waiters()` call is in flight,
-so the EventPoll can be safely freed. `ClearWakeup()` is called from
-`RemoveWakeup()` which is called from `~EventPoll()` and `Remove()`.
-
-`Remove()` does a two-phase cleanup: remove from lists under `mu_`,
-call `ClearWakeup()` outside `mu_`, then re-check `ready_queue_` under
-`mu_` (to clean entries from a racing `NotifyReady`).
-
-## 7. Event Notification Model (No Raw Sync Callbacks)
-
-`umx` intentionally exposes **no raw synchronous callback registration API**.
-Instead, every `umx_sub_t` (`ReceiverLocal`) directly inherits
-`uevent::EventSource` and exposes a zero-allocation borrowed view:
-
-```c
-uevent_source_t umx_sub_event_source(umx_sub_t sub);
-```
-
-- Callers add this source to a `uevent_t` loop via `uevent_add()` and remove it
-  via `uevent_remove()` before calling `umx_sub_destroy()`.
-- `ReceiverLocal::is_owned_by_uevent()` returns `false`, so accidentally calling
-  `uevent_source_destroy()` on a borrowed subscriber source is a safe no-op.
-- C++ callers use `umx::EventLoop` (`<umx/event_loop.h>`, user-driven thread)
-  or `umx::AsyncDispatcher` (`<umx/async_dispatcher.h>`, explicit worker
-  thread) for type-safe callbacks.
-
-### Internal flow
-
-```
-Publish(data)
-  → write to ring buffer under data_lock_
-  → release data_lock_
-  → if waiter_count_ > 0 (Dekker seq_cst fast-path):
-      NotifyWaiters():
-        lock waiter_lock_
-        for each bound ReceiverLocal: entry.source->notify_waiters()
-        unlock waiter_lock_
-```
-
-## 8. DeviceNode Lifecycle
-
-DeviceNodes are **persistent**: once created by the first publisher or
-subscriber, they live for the lifetime of the process. This is
-intentional for embedded use cases where topics are statically defined.
-Subscribers can subscribe before any publisher exists.
-
-## 9. Opaque Handle Pattern
-
-All public C API handles use the struct-with-void-pointer pattern:
-
-```c
-typedef struct { void* _handle; } umx_pub_t;
-typedef struct { void* _handle; } umx_sub_t;
-typedef struct { void* _handle; } uevent_t;
-typedef struct { void* _handle; } uevent_source_t;
-```
-
-This avoids ABI issues and allows C callers to stack-allocate handles.
-Initializers (`UMX_PUB_INITIALIZER`, etc.) zero-initialize the
-handle. Functions check `_handle != NULL` before use.
-
-## 10. Error Codes
-
-`umx_err` values are **negative** for errors, zero for success. Do not
-map them to `errno` values. Callers test with `err != UMX_OK` or
-`err < 0`.
-
-## 11. Testing
-
-- GoogleTest for unit and integration tests.
-- **Valgrind is not available on Apple Silicon (arm64 macOS)**. Use:
-  - AddressSanitizer (ASan): `cmake -DCMAKE_BUILD_TYPE=Debug \
-    -DCMAKE_CXX_FLAGS="-fsanitize=address -fno-omit-frame-pointer" \
-    -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address" ...`
-  - macOS `leaks` tool: `leaks --atExit -- ./test_binary`
-  - ThreadSanitizer (TSan): same pattern with `-fsanitize=thread`
-- Tests live in `tests/` (umx core, event source integration, EventLoop,
-  AsyncDispatcher, EventPoll internals) and `components/uevent/tests/`
-  (`uevent_test.cc`, `condition_variable_test.cc`), and are built into a single
-  unified test executable `umx_test` (run via `ctest` or `./build/tests/umx_test`).
-- Always call `uevent_remove()` on a subscriber's borrowed event source before
-  calling `umx_sub_destroy()`.
-
-## 12. Common Pitfalls
-
-1. **Forgetting to destroy handles**: Every `*_create` must be paired
-   with `*_destroy`. For uevent sources, `uevent_remove()` must be
-   called before `uevent_source_destroy()` (or `umx_sub_destroy()` for
-   borrowed subscriber sources).
-
-2. **Do not include private `uevent_base/` headers from public headers**:
-   Public headers like `uevent_source.h` must use raw `pthread_mutex_t`
-   via `<pthread.h>` rather than private `uevent_base/mutex.h`.
-
-3. **Using std primitives**: See RTOS constraints above. Always use
-   `base::` wrappers or raw pthread.
-
-4. **Do not expose raw synchronous publish callbacks in `umx`**: Keeping
-   `umx` strictly event-source based (`EventSource::notify_waiters()`) prevents
-   user-code reentrancy, AB-BA deadlocks, and publisher stalls by construction.
-   All user callbacks go through `umx::EventLoop` or `umx::AsyncDispatcher`.
-
-5. **ClearWakeup inside mu_**: Never call `ClearWakeup()` while holding
-   `EventPoll::mu_`. It internally calls `notify_waiters()` which
-   calls `NotifyReady()` which acquires `mu_` — AB-BA deadlock.
-
-6. **Redundant .load() under lock**: When reading an atomic variable
-   that is only modified under the same lock, use the operator directly
-   (e.g., `generation_` not `generation_.load()`) to avoid implying
-   the value might change externally.
+- **Linux (`linux-dev` VM, preferred for test execution)**:
+  - Clang-18 ASan + LSan (`~/build/v01-asan`): `ctest` (`umx_test` + pure C11 `umx_c_test`) + examples
+  - Clang-18 TSan (`~/build/v01-tsan`): `ctest` + repeat concurrency stress tests
+  - GCC 13 MinSizeRel `UMX_ENABLE_SHM=OFF` (`~/build/v01-mcu-size`): verify zero warnings and core `.text < 20 KB`
+  - GCC 13 Release (`~/build/v01-release`): run `umx_bench`
+- **QEMU ARM Cortex-M3 (64 KB SRAM)**:
+  - Run `bash tests/rtos/run_rtos_qemu.sh` inside `linux-dev` to build & execute the 11/11 smoke suite on both **Zephyr v3.7.0** and **Apache NuttX**.
+  - Never modify `~/rtos/nuttxspace` in `linux-dev` (shared across projects; NuttX builds link out-of-tree).
+- **macOS**:
+  - For pure cross-platform software changes, run compile-only checks on macOS (`cmake --build build-umx-asan -j6`).
+  - Only execute binaries on macOS when modifying macOS-exclusive kernel APIs (e.g., `F_PREALLOCATE`, `os_sync_wait_on_address`).

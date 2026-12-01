@@ -131,3 +131,15 @@ if (UMX_BUILD_EXAMPLES)
     add_executable(umx_bench benchmarks/umx_bench.cc)
     target_link_libraries(umx_bench PRIVATE umx)
 endif ()
+
+# =============================================================================
+# Install rules
+# =============================================================================
+include(GNUInstallDirs)
+install(TARGETS umx umx_ev umx_pal
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+)
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(DIRECTORY components/umx_pal/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(DIRECTORY components/umx_ev/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

@@ -1,55 +1,125 @@
-# UMX
+# UMX（µ Message eXchange）
 
 ![Tests](https://github.com/ShawnFeng0/umx/actions/workflows/tests.yml/badge.svg)
 
-UMX（µ Message eXchange）是用于嵌入式与机器人系统的轻量级通信框架（Pub/Sub、事件循环，演进支持 SHM 跨进程与 RPC）。
+[English](README.md) | 中文
 
-uORB源自PX4开源飞控的消息中间件，运行在Nuttx rtos和Linux上：
+**UMX** 是面向 **嵌入式 RTOS** 与 **机器人系统** 的轻量级、零代码生成、无锁通信框架。通过一套统一的无锁内存通道内核，透明覆盖 **进程内 / MCU**（`StaticRegion` / `HeapRegion`）与 **无 Daemon 跨进程共享内存**（Linux / macOS `ShmRegion`）。
 
-* [PX4中的uORB介绍](https://dev.px4.io/master/en/middleware/uorb.html)
+> **v0.1.0** 是 `next` 分支上从零重构的全新架构（历史 PX4 uORB 派生代码完整保留在 `main` 分支）。
 
-这个项目重新在原始API的上基于POSIX重新实现了，去除了一些冗余的软件层，并且保留了大部分核心功能。
-其中一些改进和修复已经合并到PX4上游。
+## 核心特性
 
-* [与PX4的uORB的对比](docs/comparison_with_px4_uorb.md)
+- **零代码生成**：直接发送任意 `trivially_copyable && standard_layout` 原生 C/C++ `struct`，编译期自动生成 GCC/Clang 一致的 `TypeHash<T>()`；同时提供可插拔 `umx::Codec<T>` 原地编码接口对接 Protobuf / Nanopb / FlatBuffers / MessagePack。
+- **双模式无锁通道（全 32-bit 原子，原生支持 Cortex-M3 / ARMv7-M）**：
+  - **`InlineRing`**：定长 SeqLock 无锁环，内置 32B `SampleHeader`、零拷贝 `Loan<T>`、`OverwriteOldest`/`RejectNew`、`TransientLocal`/`Volatile`。
+  - **`ZeroCopyRing`**：连续无空洞环形 `ByteArena`（单 32-bit 打包 CAS + **原地编码自动缩容 Shrink-on-Send**）+ 1 写 N 读真零拷贝 `BytesView` + `HeldTable` `SIGKILL` 租约自动回收。
+- **无 Daemon 跨进程 SHM 与极速唤醒**：
+  - 具名文件 `mmap`（Linux `/dev/shm/umx/<domain>/...`、macOS `/tmp/umx/<domain>/...`），内置 `flock` 崩溃探测自愈、`posix_fallocate` / `F_PREALLOCATE` 物理页预分配防 `SIGBUS`，零裸指针偏移寻址。
+  - Vyukov `Eventcount` 零 RMW 快路径通知 + Linux `futex` / Linux 5.16+ 原生单系统调用 `SYS_futex_waitv` + macOS `os_sync_wait_on_address` + RTOS 零堆 `Mutex`/`CondVar`。
+- **零隐式后台线程**：
+  - `Node`、`InlineRing`、`ZeroCopyRing` 与三合一 `EventLoop`（`OnData` + `OnDataWithDeadline` 看门狗 + 相位对齐 `AddPeriodic`）均**零隐式线程**。
+  - 提供可选显式单线程 `AsyncDispatcher`，以及按需链接的 L3+ 极简一行入口 `include/umx/easy.h`（`umx::Publish` / `umx::Read` / `umx::Subscribe`）。
+- **C++14 + 纯 C11 稳定 ABI**：核心库全程 `-fno-exceptions -fno-rtti`、零 STL 容器；提供完整纯 C11 头文件 `<umx/umx_c.h>`。
 
-## 特性
+## 快速开始
 
-* 基于POSIX，有良好的兼容性
-* 类似于poll()函数的实时响应机制
-* 灵活和易用的C++接口，就像操作本地数据一样操作订阅数据
+### 1. 强类型 Pub/Sub + 三合一零线程 `EventLoop`
 
-## 依赖关系
+```cpp
+#include <umx/event_loop.h>
+#include <umx/node.h>
+#include <umx/topic.h>
 
-编译 UMX 库需要 C++14 支持，目前大多数现代编译器都支持。
+struct ImuSample {
+  static constexpr uint32_t kSchemaVersion = 1u;
+  uint32_t seq;
+  float gyro[3];
+};
+UMX_ASSERT_WIRE_POD(ImuSample, 16);
 
-当前官方支持的构建环境为 POSIX 平台（Linux/macOS）+ GCC/Clang。
-暂不支持 Windows 原生（MSVC）构建。
+static constexpr umx::TopicGroup<ImuSample> kImu("/sensor/imu");
 
-需要一个消息生成器用来生成消息元数据，需要这些python库才能工作：
+int main() {
+  umx::Node node;
+  auto pub = node.Advertise(kImu[0]);
+  auto sub = node.Subscribe(kImu[0]);
 
-```shell
-pip3 install -r tools/msg/tools/requirements.txt
+  umx::EventLoop loop;
+  loop.OnDataWithDeadline(
+      sub, 100ULL * umx::pal::kNsPerMs,
+      [](const ImuSample &s, const umx::SampleMeta &meta) { /* 收到数据 */ },
+      []() { /* 断流看门狗超时 */ });
+  loop.AddPeriodic(10ULL * umx::pal::kNsPerMs, [&]() {
+    if (auto loan = pub.LoanSample()) {
+      loan->seq++;
+      loan.Send();
+    }
+  });
+  loop.Run();
+}
 ```
 
-## 文档
+### 2. 一行极简便捷层（`<umx/easy.h>`）
 
-* [入门指导](docs/getting_started_cn.md)
-* 公共 C API：[include/umx/umx.h](include/umx/umx.h)
-* C++ 封装：[include/umx](include/umx)
-* [变更日志](CHANGELOG.md)
+```cpp
+#include <umx/easy.h>
 
-## 示例
+umx::Publish("/demo/imu", ImuSample{1, {0.1f, 0.2f, 0.3f}});
 
-* [C 发布/订阅示例](examples/c_pub_sub)
-* [C++ 发布/订阅示例](examples/cpp_pub_sub)
-* [TCP 话题监听器示例](examples/tcp_topic_listener)
+ImuSample latest{};
+umx::Read("/demo/imu", &latest);
 
+auto guard = umx::Subscribe<ImuSample>("/demo/imu", [](const ImuSample &m) {
+  // 懒启动单 AsyncDispatcher；guard 析构时同步等待在途回调结束后摘除。
+});
+```
 
-## 工具
+### 3. 纯 C11 ABI（`<umx/umx_c.h>`）
 
-### umx 主题监听器
+完整示例参见 [examples/c_api_demo.c](examples/c_api_demo.c)、[examples/basic_pubsub.cc](examples/basic_pubsub.cc) 与 [examples/zero_copy_bytes.cc](examples/zero_copy_bytes.cc)。
 
-umx 还有一个[话题监听器库](tools/umx_tcp_topic_listener_lib)。 它负责启动一个tcp服务器，方便开发者在进程外实时监控 UMX 话题数据。
+## 编译与测试
 
-这里有一个使用监听器的[示例](examples/tcp_topic_listener)。
+### Linux / macOS（开启跨进程 SHM）
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DUMX_BUILD_TESTS=ON -DUMX_BUILD_EXAMPLES=ON
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+
+# 运行示例与延迟基准测试
+./build/example_basic_pubsub
+./build/example_zero_copy_bytes
+./build/example_c_api_demo
+./build/umx_bench
+```
+
+### MCU / RTOS 裁剪构建（`UMX_ENABLE_SHM=OFF`）
+
+```bash
+cmake -S . -B build-mcu -DCMAKE_BUILD_TYPE=MinSizeRel \
+  -DUMX_ENABLE_SHM=OFF -DUMX_BUILD_TESTS=ON
+cmake --build build-mcu -j
+ctest --test-dir build-mcu --output-on-failure
+```
+
+ARM Cortex-M3（64 KB SRAM）真实 RTOS 自动化验证（**Zephyr v3.7.0** + **Apache NuttX** QEMU）脚本见 [tests/rtos/run_rtos_qemu.sh](tests/rtos/run_rtos_qemu.sh)。
+
+## 实测性能与资源占用（v0.1.0）
+
+| 指标 | 实测结果 | 测试环境 |
+|---|---:|---|
+| 进程内 `InlineRing` 32B `Publish + TryTake`（P50 / P99） | **0.042 µs / 0.083 µs** | ARM64 Linux 6.8, GCC 13 `-O3` |
+| 跨进程 SHM 半往返忙等（P50 / P99） | **0.167 µs / 0.250 µs** | ARM64 Linux 6.8, GCC 13 `-O3` |
+| 跨进程 `ZeroCopyRing` **1 MB 整帧**半往返（Mean / P50） | **8.7 µs / 11.6 µs** | ARM64 Linux 6.8 VM, GCC 13 `-O3` |
+| MCU 最小通信核心体积（`pal + types + region + wake + inline_ring`） | **15.1 KB `.text`** | `SHM=OFF`, GCC 13 `-Os` |
+| Zephyr v3.7.0 Cortex-M3 完整 11/11 冒烟固件 | **53.9 KB Flash / 31.7 KB RAM** | QEMU `qemu_cortex_m3`（64 KB SRAM） |
+
+## 相关文档
+
+- 架构设计基准（Source of Truth）：[docs/umx_design.md](docs/umx_design.md)
+- 分层组件架构说明：[ARCHITECTURE.md](ARCHITECTURE.md)
+- 工程约束与 RTOS 开发注意事项：[AGENT.md](AGENT.md)
+- 变更日志：[CHANGELOG.md](CHANGELOG.md)
