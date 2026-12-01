@@ -260,7 +260,7 @@ void PublishLatestSeq(ChannelHotHeader *hot, uint32_t seq) noexcept {
       }
     }
   }
-  hot->published_count.fetch_add(1u, std::memory_order_release);
+  hot->published_count.fetch_add(1u, std::memory_order_seq_cst);
 }
 
 void StoreDescEnvelope(ZeroCopySlotDesc *desc, uint32_t epoch, uint64_t pub_ns,
@@ -898,6 +898,7 @@ umx_err ZeroCopyLoan::Send(uint32_t actual_len, uint64_t stamp_ns,
 
   AdvanceSeqMonotonic(&hot->write_seq, (seq_ + 1u) & detail::kSeqMask);
   PublishLatestSeq(hot, seq_);
+  NotifyChannel(hot, contract->scope != UMX_SCOPE_PROCESS);
 
   if (contract->overflow_policy ==
       static_cast<uint8_t>(OverflowPolicy::kOverwriteOldest)) {
@@ -1870,6 +1871,35 @@ umx_err ZeroCopyReader::TryTakeView(SampleView *out_view) noexcept {
     PublishReaderCursor();
     return UMX_OK;
   }
+}
+
+namespace {
+bool ZeroCopyReaderHasDataThunk(void *ctx) {
+  return static_cast<const ZeroCopyReader *>(ctx)->HasData();
+}
+}  // namespace
+
+WaitChannelItem ZeroCopyReader::MakeWaitItem() const noexcept {
+  WaitChannelItem item{};
+  if (valid()) {
+    item.hot = ring_.hot();
+    item.pred = &ZeroCopyReaderHasDataThunk;
+    item.ctx = const_cast<ZeroCopyReader *>(this);
+    item.shared = (ring_.contract()->scope != UMX_SCOPE_PROCESS);
+  }
+  return item;
+}
+
+umx_err ZeroCopyReader::WaitForData(
+    int64_t timeout_ns, const std::atomic<bool> *cancel) const noexcept {
+  if (!valid()) {
+    return UMX_ERR_INVALID;
+  }
+  WakeOptions opts{};
+  opts.shared = (ring_.contract()->scope != UMX_SCOPE_PROCESS);
+  return WaitChannelBell(ring_.hot(), &ZeroCopyReaderHasDataThunk,
+                         const_cast<ZeroCopyReader *>(this), timeout_ns, opts,
+                         cancel);
 }
 
 }  // namespace umx

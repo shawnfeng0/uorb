@@ -8,6 +8,7 @@
 
 #include <umx/inline_ring.h>
 #include <umx/region.h>
+#include <umx/wake.h>
 #include <umx/zero_copy_ring.h>
 #include <umx/types.h>
 #include <umx_ev/umx_ev.h>
@@ -77,7 +78,7 @@ void TestClock() {
   UMX_RTOS_CHECK(MonotonicTimeNs() == 777ULL * kNsPerMs);
   SetClockHook(nullptr);
   UMX_RTOS_CHECK(!HasClockHook());
-  std::printf("[PASS] 1/8 umx_pal clock & sim-time hook (kCacheLineSize=%u)\n",
+  std::printf("[PASS] 1/9 umx_pal clock & sim-time hook (kCacheLineSize=%u)\n",
               static_cast<unsigned>(kCacheLineSize));
 }
 
@@ -138,7 +139,7 @@ void TestMutexAndCondVar() {
     UMX_RTOS_CHECK(ok);
   }
   pthread_join(tid, nullptr);
-  std::printf("[PASS] 2/8 umx_pal Mutex & CondVar cross-pthread wakeup + timeout\n");
+  std::printf("[PASS] 2/9 umx_pal Mutex & CondVar cross-pthread wakeup + timeout\n");
 }
 
 // 3. Pluggable Allocator & 64B/128B aligned allocation
@@ -167,7 +168,7 @@ void TestAllocator() {
   UMX_RTOS_CHECK(g_alloc_cnt.load() == 2u);
   UMX_RTOS_CHECK(g_free_cnt.load() == 2u);
   UMX_RTOS_CHECK(SetAllocator(nullptr, nullptr));
-  std::printf("[PASS] 3/8 umx_pal custom allocator & 64B aligned New/Delete\n");
+  std::printf("[PASS] 3/9 umx_pal custom allocator & 64B aligned New/Delete\n");
 }
 
 // 4. umx_ev cross-pthread manual source ping-pong (30 rounds)
@@ -218,7 +219,7 @@ void TestUmxEvCrossThread() {
   UMX_RTOS_CHECK(umx_ev_remove(&ev, &manual) == UMX_EV_OK);
   umx_ev_source_destroy(&manual);
   umx_ev_destroy(&ev);
-  std::printf("[PASS] 4/8 umx_ev cross-pthread loop wakeup (30 rounds)\n");
+  std::printf("[PASS] 4/9 umx_ev cross-pthread loop wakeup (30 rounds)\n");
 }
 
 // 5. umx_ev periodic timer on real RTOS tick clock + loopbreak
@@ -246,7 +247,7 @@ void TestUmxEvTimerAndLoopbreak() {
   UMX_RTOS_CHECK(umx_ev_remove(&ev, &timer) == UMX_EV_OK);
   umx_ev_source_destroy(&timer);
   umx_ev_destroy(&ev);
-  std::printf("[PASS] 5/8 umx_ev periodic timer & loopbreak\n");
+  std::printf("[PASS] 5/9 umx_ev periodic timer & loopbreak\n");
 }
 
 // 6. StaticRegion & HeapRegion + ShmRegion disabled stub on MCU
@@ -271,7 +272,7 @@ void TestRegionsOnMcu() {
   UMX_RTOS_CHECK(shm.OpenOrCreate("/sensor/imu/0", 256, umx::ShmOpenOptions{},
                                   nullptr, nullptr, nullptr) ==
                  UMX_ERR_UNSUPPORTED);
-  std::printf("[PASS] 6/8 umx StaticRegion, HeapRegion & SHM=OFF stub\n");
+  std::printf("[PASS] 6/9 umx StaticRegion, HeapRegion & SHM=OFF stub\n");
 }
 
 // 7. InlineRing zero-heap StaticRegion pub/sub + Loan + RejectNew on Cortex-M3
@@ -336,7 +337,7 @@ void TestInlineRingOnMcu() {
   UMX_RTOS_CHECK(loan_out.seq_val == 99u && loan_out.gyro_xyz[0] == 777);
   UMX_RTOS_CHECK(loan_meta.flags == UMX_FLAG_KEYFRAME);
 
-  std::printf("[PASS] 7/8 umx InlineRing StaticRegion (%u B) lock-free on Cortex-M3\n",
+  std::printf("[PASS] 7/9 umx InlineRing StaticRegion (%u B) lock-free on Cortex-M3\n",
               static_cast<unsigned>(req));
 }
 
@@ -387,8 +388,103 @@ void TestZeroCopyRingOnMcu() {
   }
   UMX_RTOS_CHECK(ring.FreeArenaBytes() == 512u);
 
-  std::printf("[PASS] 8/8 umx ZeroCopyRing zero-hole ByteArena (%u B) on Cortex-M3\n",
+  std::printf("[PASS] 8/9 umx ZeroCopyRing zero-hole ByteArena (%u B) on Cortex-M3\n",
               static_cast<unsigned>(req));
+}
+
+// 9. ChannelWake zero-RMW fast path + cross-pthread WaitForData & WaitAnyChannel on Cortex-M3
+struct McuWakeCtx {
+  umx::InlineRing *ring_a;
+  umx::InlineRing *ring_b;
+};
+
+void *McuWakeProducerEntry(void *arg) {
+  auto *ctx = static_cast<McuWakeCtx *>(arg);
+  umx::InlineWriter pub_a, pub_b;
+  UMX_RTOS_CHECK(pub_a.Bind(*ctx->ring_a, 1u) == UMX_OK);
+  UMX_RTOS_CHECK(pub_b.Bind(*ctx->ring_b, 2u) == UMX_OK);
+
+  // Wait until main thread parks on ring_a, then publish.
+  while (ctx->ring_a->hot()->waiters.load(std::memory_order_acquire) == 0u) {
+    umx::pal::ThreadYield();
+  }
+  McuImuPod p1{111u, {1, 2, 3}};
+  UMX_RTOS_CHECK(pub_a.Publish(&p1) == UMX_OK);
+
+  // Wait until main thread parks on WaitAnyChannel (ring_a + ring_b), then wake via ring_b.
+  while (ctx->ring_b->hot()->waiters.load(std::memory_order_acquire) == 0u) {
+    umx::pal::ThreadYield();
+  }
+  McuImuPod p2{222u, {4, 5, 6}};
+  UMX_RTOS_CHECK(pub_b.Publish(&p2) == UMX_OK);
+  return nullptr;
+}
+
+void TestChannelWakeOnMcu() {
+  alignas(64) static uint8_t s_wake_a[768];
+  alignas(64) static uint8_t s_wake_b[768];
+
+  umx::InlineRingConfig cfg{};
+  cfg.type_hash = 0x99887766u;
+  cfg.payload_size = sizeof(McuImuPod);
+  cfg.payload_align = alignof(McuImuPod);
+  cfg.queue_depth = 2;
+  cfg.scope = umx::Scope::kProcess;
+  cfg.durability = umx::Durability::kVolatile;
+
+  const size_t req = umx::InlineRing::RequiredBytes(cfg);
+  UMX_RTOS_CHECK(req > 0u && req <= sizeof(s_wake_a));
+
+  umx::StaticRegion sa, sb;
+  UMX_RTOS_CHECK(sa.Attach(s_wake_a, sizeof(s_wake_a), 64) == UMX_OK);
+  UMX_RTOS_CHECK(sb.Attach(s_wake_b, sizeof(s_wake_b), 64) == UMX_OK);
+
+  umx::InlineRing ra, rb;
+  UMX_RTOS_CHECK(ra.Init(sa.view(), cfg) == UMX_OK);
+  UMX_RTOS_CHECK(rb.Init(sb.view(), cfg) == UMX_OK);
+
+  // Verify zero-RMW fast path: publishing with 0 waiters leaves bell == 0.
+  {
+    umx::InlineWriter w;
+    UMX_RTOS_CHECK(w.Bind(ra) == UMX_OK);
+    McuImuPod p0{0u, {0, 0, 0}};
+    UMX_RTOS_CHECK(w.Publish(&p0) == UMX_OK);
+    UMX_RTOS_CHECK(ra.hot()->bell.load(std::memory_order_acquire) == 0u);
+  }
+
+  umx::InlineReader sub_a, sub_b;
+  UMX_RTOS_CHECK(sub_a.Bind(ra) == UMX_OK);
+  UMX_RTOS_CHECK(sub_b.Bind(rb) == UMX_OK);
+
+  // Verify timeout when idle.
+  UMX_RTOS_CHECK(sub_a.WaitForData(10LL * static_cast<int64_t>(umx::pal::kNsPerMs)) ==
+                 UMX_ERR_TIMEOUT);
+
+  McuWakeCtx ctx{&ra, &rb};
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setstacksize(&attr, 1536);
+
+  pthread_t tid{};
+  UMX_RTOS_CHECK(pthread_create(&tid, &attr, &McuWakeProducerEntry, &ctx) == 0);
+  pthread_attr_destroy(&attr);
+
+  // 1) Single-channel WaitForData wakeup.
+  UMX_RTOS_CHECK(sub_a.WaitForData(500LL * static_cast<int64_t>(umx::pal::kNsPerMs)) == UMX_OK);
+  McuImuPod out{};
+  UMX_RTOS_CHECK(sub_a.TryTake(&out) == UMX_OK && out.seq_val == 111u);
+
+  // 2) Multi-channel WaitAnyChannel wakeup on channel index 1 (ring_b).
+  const umx::WaitChannelItem items[2] = {sub_a.MakeWaitItem(), sub_b.MakeWaitItem()};
+  size_t ready_idx = 99u;
+  UMX_RTOS_CHECK(umx::WaitAnyChannel(items, 2,
+                                     500LL * static_cast<int64_t>(umx::pal::kNsPerMs),
+                                     &ready_idx) == UMX_OK);
+  UMX_RTOS_CHECK(ready_idx == 1u);
+  UMX_RTOS_CHECK(sub_b.TryTake(&out) == UMX_OK && out.seq_val == 222u);
+
+  pthread_join(tid, nullptr);
+  std::printf("[PASS] 9/9 umx ChannelWake WaitForData & WaitAnyChannel on Cortex-M3\n");
 }
 
 int RunAllSmokeTests(const char *platform_banner) {
@@ -401,6 +497,7 @@ int RunAllSmokeTests(const char *platform_banner) {
   TestRegionsOnMcu();
   TestInlineRingOnMcu();
   TestZeroCopyRingOnMcu();
+  TestChannelWakeOnMcu();
   std::printf("UMX_RTOS_ALL_PASS (%s)\n", platform_banner);
   std::fflush(stdout);
   QemuExit(0);

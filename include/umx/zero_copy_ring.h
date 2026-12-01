@@ -19,6 +19,7 @@
 #include <umx/channel_header.h>
 #include <umx/region.h>
 #include <umx/types.h>
+#include <umx/wake.h>
 
 namespace umx {
 
@@ -278,6 +279,14 @@ class ZeroCopyReader {
   explicit operator bool() const noexcept { return valid(); }
 
   bool HasData() const noexcept;
+
+  /// Block until unread data arrives, `timeout_ns` expires, or interrupted by
+  /// signal (`EINTR`) / `*cancel == true` (`timeout_ns < 0` waits indefinitely).
+  umx_err WaitForData(int64_t timeout_ns,
+                      const std::atomic<bool> *cancel = nullptr) const noexcept;
+
+  /// Build a WaitChannelItem for multi-channel single-thread WaitAnyChannel().
+  WaitChannelItem MakeWaitItem() const noexcept;
 
   /// Acquire a zero-copy read-only SampleView without copying payload bytes.
   umx_err TryTakeView(SampleView *out_view) noexcept;

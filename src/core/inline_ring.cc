@@ -253,7 +253,7 @@ void PublishLatestSeq(ChannelHotHeader *hot, uint32_t seq) noexcept {
       }
     }
   }
-  hot->published_count.fetch_add(1u, std::memory_order_release);
+  hot->published_count.fetch_add(1u, std::memory_order_seq_cst);
 }
 
 }  // namespace
@@ -465,6 +465,7 @@ umx_err InlineLoan::Send(uint64_t stamp_ns, uint16_t flags) noexcept {
   hdr->slot_tag.store(detail::MakeSlotTag(seq_, detail::kSlotCommitted),
                       std::memory_order_release);
   PublishLatestSeq(ring_->hot(), seq_);
+  NotifyChannel(ring_->hot(), ring_->contract()->scope != UMX_SCOPE_PROCESS);
 
   ring_ = nullptr;
   slot_ptr_ = nullptr;
@@ -641,6 +642,7 @@ umx_err InlineWriter::Publish(const void *data, uint64_t stamp_ns,
   hdr->slot_tag.store(detail::MakeSlotTag(seq, detail::kSlotCommitted),
                       std::memory_order_release);
   PublishLatestSeq(hot, seq);
+  NotifyChannel(hot, contract->scope != UMX_SCOPE_PROCESS);
   return UMX_OK;
 }
 
@@ -1063,6 +1065,35 @@ umx_err InlineReader::TryTake(void *dst, SampleMeta *meta_out) noexcept {
     PublishReaderCursor();
     return UMX_OK;
   }
+}
+
+namespace {
+bool InlineReaderHasDataThunk(void *ctx) {
+  return static_cast<const InlineReader *>(ctx)->HasData();
+}
+}  // namespace
+
+WaitChannelItem InlineReader::MakeWaitItem() const noexcept {
+  WaitChannelItem item{};
+  if (valid()) {
+    item.hot = ring_.hot();
+    item.pred = &InlineReaderHasDataThunk;
+    item.ctx = const_cast<InlineReader *>(this);
+    item.shared = (ring_.contract()->scope != UMX_SCOPE_PROCESS);
+  }
+  return item;
+}
+
+umx_err InlineReader::WaitForData(
+    int64_t timeout_ns, const std::atomic<bool> *cancel) const noexcept {
+  if (!valid()) {
+    return UMX_ERR_INVALID;
+  }
+  WakeOptions opts{};
+  opts.shared = (ring_.contract()->scope != UMX_SCOPE_PROCESS);
+  return WaitChannelBell(ring_.hot(), &InlineReaderHasDataThunk,
+                         const_cast<InlineReader *>(this), timeout_ns, opts,
+                         cancel);
 }
 
 }  // namespace umx
