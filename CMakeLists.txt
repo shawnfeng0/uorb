@@ -38,6 +38,8 @@ set(UMX_SOURCES
     src/core/inline_ring.cc
     src/core/zero_copy_ring.cc
     src/core/node.cc
+    src/core/event_loop.cc
+    src/core/easy_runtime.cc
     src/api/umx_c.cc
 )
 if (UMX_ENABLE_SHM)
@@ -80,6 +82,7 @@ if (UMX_BUILD_TESTS)
         tests/zero_copy_ring_test.cc
         tests/wake_test.cc
         tests/node_test.cc
+        tests/event_loop_test.cc
     )
     if (UMX_ENABLE_SHM)
         list(APPEND UMX_TEST_SOURCES tests/shm_region_test.cc)
@@ -101,4 +104,30 @@ if (UMX_BUILD_TESTS)
     target_compile_options(umx_c_test PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(umx_c_test PRIVATE umx)
     add_test(NAME umx_c_test COMMAND umx_c_test)
+endif ()
+
+# =============================================================================
+# Examples & Benchmarks
+# =============================================================================
+if (UMX_BUILD_EXAMPLES)
+    add_executable(example_basic_pubsub examples/basic_pubsub.cc)
+    target_compile_options(example_basic_pubsub PRIVATE -fno-exceptions -fno-rtti)
+    target_link_libraries(example_basic_pubsub PRIVATE umx)
+
+    add_executable(example_zero_copy_bytes examples/zero_copy_bytes.cc)
+    target_compile_options(example_zero_copy_bytes PRIVATE -fno-exceptions -fno-rtti)
+    target_link_libraries(example_zero_copy_bytes PRIVATE umx)
+
+    add_executable(example_c_api_demo examples/c_api_demo.c)
+    set_target_properties(example_c_api_demo PROPERTIES
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+        LINKER_LANGUAGE CXX
+    )
+    target_compile_options(example_c_api_demo PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(example_c_api_demo PRIVATE umx)
+
+    add_executable(umx_bench benchmarks/umx_bench.cc)
+    target_link_libraries(umx_bench PRIVATE umx)
 endif ()

@@ -283,7 +283,8 @@ umx_err ShmRegion::OpenOrCreate(const char *topic, size_t size,
         (void)::fchmod(fd, static_cast<mode_t>(opts.file_mode));
         const umx_err alloc_err = PreallocateBackingPages(fd, size);
         if (alloc_err != UMX_OK) {
-          (void)::ftruncate(fd, 0);
+          if (::ftruncate(fd, 0) != 0) {
+          }
           ::close(fd);
           return alloc_err;
         }
@@ -300,7 +301,8 @@ umx_err ShmRegion::OpenOrCreate(const char *topic, size_t size,
         if (init_err != UMX_OK) {
           ::munmap(mapped, size);
           if (is_fresh) {
-            (void)::ftruncate(fd, 0);
+            if (::ftruncate(fd, 0) != 0) {
+            }
           }
           ::close(fd);
           return init_err;

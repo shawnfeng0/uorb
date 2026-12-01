@@ -6,6 +6,7 @@
  * Strictly C++14 with -fno-exceptions -fno-rtti.
  */
 
+#include <umx/event_loop.h>
 #include <umx/inline_ring.h>
 #include <umx/node.h>
 #include <umx/region.h>
@@ -81,7 +82,7 @@ void TestClock() {
   UMX_RTOS_CHECK(MonotonicTimeNs() == 777ULL * kNsPerMs);
   SetClockHook(nullptr);
   UMX_RTOS_CHECK(!HasClockHook());
-  std::printf("[PASS] 1/10 umx_pal clock & sim-time hook (kCacheLineSize=%u)\n",
+  std::printf("[PASS] 1/11 umx_pal clock & sim-time hook (kCacheLineSize=%u)\n",
               static_cast<unsigned>(kCacheLineSize));
 }
 
@@ -142,7 +143,7 @@ void TestMutexAndCondVar() {
     UMX_RTOS_CHECK(ok);
   }
   pthread_join(tid, nullptr);
-  std::printf("[PASS] 2/10 umx_pal Mutex & CondVar cross-pthread wakeup + timeout\n");
+  std::printf("[PASS] 2/11 umx_pal Mutex & CondVar cross-pthread wakeup + timeout\n");
 }
 
 // 3. Pluggable Allocator & 64B/128B aligned allocation
@@ -171,7 +172,7 @@ void TestAllocator() {
   UMX_RTOS_CHECK(g_alloc_cnt.load() == 2u);
   UMX_RTOS_CHECK(g_free_cnt.load() == 2u);
   UMX_RTOS_CHECK(SetAllocator(nullptr, nullptr));
-  std::printf("[PASS] 3/10 umx_pal custom allocator & 64B aligned New/Delete\n");
+  std::printf("[PASS] 3/11 umx_pal custom allocator & 64B aligned New/Delete\n");
 }
 
 // 4. umx_ev cross-pthread manual source ping-pong (30 rounds)
@@ -222,7 +223,7 @@ void TestUmxEvCrossThread() {
   UMX_RTOS_CHECK(umx_ev_remove(&ev, &manual) == UMX_EV_OK);
   umx_ev_source_destroy(&manual);
   umx_ev_destroy(&ev);
-  std::printf("[PASS] 4/10 umx_ev cross-pthread loop wakeup (30 rounds)\n");
+  std::printf("[PASS] 4/11 umx_ev cross-pthread loop wakeup (30 rounds)\n");
 }
 
 // 5. umx_ev periodic timer on real RTOS tick clock + loopbreak
@@ -250,7 +251,7 @@ void TestUmxEvTimerAndLoopbreak() {
   UMX_RTOS_CHECK(umx_ev_remove(&ev, &timer) == UMX_EV_OK);
   umx_ev_source_destroy(&timer);
   umx_ev_destroy(&ev);
-  std::printf("[PASS] 5/10 umx_ev periodic timer & loopbreak\n");
+  std::printf("[PASS] 5/11 umx_ev periodic timer & loopbreak\n");
 }
 
 // 6. StaticRegion & HeapRegion + ShmRegion disabled stub on MCU
@@ -275,7 +276,7 @@ void TestRegionsOnMcu() {
   UMX_RTOS_CHECK(shm.OpenOrCreate("/sensor/imu/0", 256, umx::ShmOpenOptions{},
                                   nullptr, nullptr, nullptr) ==
                  UMX_ERR_UNSUPPORTED);
-  std::printf("[PASS] 6/10 umx StaticRegion, HeapRegion & SHM=OFF stub\n");
+  std::printf("[PASS] 6/11 umx StaticRegion, HeapRegion & SHM=OFF stub\n");
 }
 
 // 7. InlineRing zero-heap StaticRegion pub/sub + Loan + RejectNew on Cortex-M3
@@ -340,7 +341,7 @@ void TestInlineRingOnMcu() {
   UMX_RTOS_CHECK(loan_out.seq_val == 99u && loan_out.gyro_xyz[0] == 777);
   UMX_RTOS_CHECK(loan_meta.flags == UMX_FLAG_KEYFRAME);
 
-  std::printf("[PASS] 7/10 umx InlineRing StaticRegion (%u B) lock-free on Cortex-M3\n",
+  std::printf("[PASS] 7/11 umx InlineRing StaticRegion (%u B) lock-free on Cortex-M3\n",
               static_cast<unsigned>(req));
 }
 
@@ -391,7 +392,7 @@ void TestZeroCopyRingOnMcu() {
   }
   UMX_RTOS_CHECK(ring.FreeArenaBytes() == 512u);
 
-  std::printf("[PASS] 8/10 umx ZeroCopyRing zero-hole ByteArena (%u B) on Cortex-M3\n",
+  std::printf("[PASS] 8/11 umx ZeroCopyRing zero-hole ByteArena (%u B) on Cortex-M3\n",
               static_cast<unsigned>(req));
 }
 
@@ -487,7 +488,7 @@ void TestChannelWakeOnMcu() {
   UMX_RTOS_CHECK(sub_b.TryTake(&out) == UMX_OK && out.seq_val == 222u);
 
   pthread_join(tid, nullptr);
-  std::printf("[PASS] 9/10 umx ChannelWake WaitForData & WaitAnyChannel on Cortex-M3\n");
+  std::printf("[PASS] 9/11 umx ChannelWake WaitForData & WaitAnyChannel on Cortex-M3\n");
 }
 
 // 10. L3 Node + Topic<T>/TopicGroup<T> + RegisterStaticInline + C11 ABI on Cortex-M3
@@ -559,7 +560,85 @@ void TestNodeAndCAbiOnMcu() {
 
   umx_raw_sub_destroy(crsub);
   umx_node_destroy(cnode);
-  std::printf("[PASS] 10/10 umx Node, TopicGroup, RegisterStaticInline & C11 ABI on Cortex-M3\n");
+  std::printf("[PASS] 10/11 umx Node, TopicGroup, RegisterStaticInline & C11 ABI on Cortex-M3\n");
+}
+
+// 11. Three-in-one EventLoop + AsyncDispatcher on Cortex-M3 (real RTOS pthread)
+void TestEventLoopAndAsyncOnMcu() {
+  alignas(64) static uint8_t s_el_buf[512];
+
+  umx::NodeOptions opts{};
+  opts.domain = "mcu_el_dom";
+  umx::Node node(opts);
+  UMX_RTOS_CHECK(node.valid());
+
+  umx::InlineRingConfig scfg{};
+  scfg.type_hash = umx::TypeHash<McuImuPod>();
+  scfg.payload_size = sizeof(McuImuPod);
+  scfg.payload_align = alignof(McuImuPod);
+  scfg.queue_depth = 2u;
+  scfg.durability = umx::Durability::kVolatile;
+  UMX_RTOS_CHECK(node.RegisterStaticInline("/mcu/el", s_el_buf,
+                                           sizeof(s_el_buf), scfg) == UMX_OK);
+
+  umx::TopicQos qos{};
+  qos.queue_depth = 2u;
+  qos.durability = umx::Durability::kVolatile;
+  qos.scope = umx::Scope::kProcess;
+  auto pub = node.Advertise<McuImuPod>("/mcu/el", qos);
+  auto sub = node.Subscribe<McuImuPod>("/mcu/el", qos);
+  UMX_RTOS_CHECK(pub.valid() && sub.valid());
+
+  // 1) Zero-thread EventLoop: OnDataWithDeadline + AddPeriodic
+  {
+    umx::EventLoop loop;
+    int got = 0;
+    int ticks = 0;
+    auto h1 = loop.OnDataWithDeadline(
+        sub, 100ULL * umx::pal::kNsPerMs,
+        [&](const McuImuPod &p) { got += static_cast<int>(p.seq_val); },
+        []() {});
+    auto h2 = loop.AddPeriodic(10ULL * umx::pal::kNsPerMs, [&]() {
+      ++ticks;
+      if (ticks == 1) {
+        McuImuPod m{50u, {1, 2, 3}};
+        UMX_RTOS_CHECK(pub.Publish(m) == UMX_OK);
+      } else if (ticks >= 2) {
+        loop.Stop();
+      }
+    });
+    UMX_RTOS_CHECK(h1.valid() && h2.valid());
+    UMX_RTOS_CHECK(loop.Run() == UMX_OK);
+    UMX_RTOS_CHECK(ticks >= 2 && got == 50);
+  }
+
+  // 2) Explicit AsyncDispatcher with compact 1536 B RTOS thread stack
+  {
+    umx::AsyncDispatcher disp;
+    std::atomic<uint32_t> async_sum{0u};
+    auto h = disp.OnData(sub, [&](const McuImuPod &p) {
+      async_sum.fetch_add(p.seq_val, std::memory_order_release);
+    });
+    UMX_RTOS_CHECK(h.valid());
+
+    umx::AsyncDispatcherOptions dopts{};
+    dopts.stack_bytes = 1536u;
+    UMX_RTOS_CHECK(disp.Start(dopts) == UMX_OK);
+
+    McuImuPod m{77u, {4, 5, 6}};
+    UMX_RTOS_CHECK(pub.Publish(m) == UMX_OK);
+
+    const uint64_t t0 = umx::pal::MonotonicTimeNs();
+    while (async_sum.load(std::memory_order_acquire) < 77u &&
+           umx::pal::MonotonicTimeNs() - t0 < 500ULL * umx::pal::kNsPerMs) {
+      umx::pal::ThreadYield();
+    }
+    UMX_RTOS_CHECK(async_sum.load(std::memory_order_acquire) == 77u);
+    UMX_RTOS_CHECK(disp.Remove(h));
+    disp.Stop();
+  }
+
+  std::printf("[PASS] 11/11 umx EventLoop & AsyncDispatcher on Cortex-M3\n");
 }
 
 int RunAllSmokeTests(const char *platform_banner) {
@@ -574,6 +653,7 @@ int RunAllSmokeTests(const char *platform_banner) {
   TestZeroCopyRingOnMcu();
   TestChannelWakeOnMcu();
   TestNodeAndCAbiOnMcu();
+  TestEventLoopAndAsyncOnMcu();
   std::printf("UMX_RTOS_ALL_PASS (%s)\n", platform_banner);
   std::fflush(stdout);
   QemuExit(0);

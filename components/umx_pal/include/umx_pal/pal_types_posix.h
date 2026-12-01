@@ -22,6 +22,10 @@ struct NativeCondVarStorage {
   pthread_cond_t handle;
 };
 
+struct NativeThreadStorage {
+  pthread_t handle;
+};
+
 }  // namespace detail
 }  // namespace pal
 }  // namespace umx

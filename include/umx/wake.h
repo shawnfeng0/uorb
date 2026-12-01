@@ -25,8 +25,12 @@ namespace umx {
 constexpr size_t kMaxWaitAnyChannels = 128u;
 
 struct WakeOptions {
-  uint32_t spin_iters{64u};  // Short CpuRelax spin iterations before parking
-  bool shared{true};         // true for cross-process SHM; false for intra-process
+#if UMX_ENABLE_SHM
+  uint32_t spin_iters{256u};  // Short adaptive CpuRelax spin before parking (<1 us)
+#else
+  uint32_t spin_iters{32u};   // Fast yield on single-core MCU / RTOS
+#endif
+  bool shared{true};          // true for cross-process SHM; false for intra-process
 };
 
 struct WaitChannelItem {

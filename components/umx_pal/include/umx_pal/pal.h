@@ -69,6 +69,47 @@ inline void CpuRelax() noexcept {
 /// Yield the current OS / RTOS thread time slice.
 void ThreadYield() noexcept;
 
+/// Return a non-zero identifier for the calling OS / RTOS thread.
+uint64_t CurrentThreadId() noexcept;
+
+// ============================================================================
+// Minimal Explicit Thread (Zero Heap Allocation, RTOS Stack-Size Aware)
+// ============================================================================
+
+using ThreadEntryFn = void (*)(void *ctx);
+
+struct ThreadOptions {
+  size_t stack_bytes{0u};  ///< 0 => OS / RTOS default stack size
+};
+
+class Thread {
+ public:
+  Thread() noexcept = default;
+  ~Thread() noexcept { Join(); }
+
+  Thread(const Thread &) = delete;
+  Thread(Thread &&) = delete;
+  Thread &operator=(const Thread &) = delete;
+  Thread &operator=(Thread &&) = delete;
+
+  bool Start(ThreadEntryFn fn, void *ctx,
+             const ThreadOptions &opts = ThreadOptions{}) noexcept;
+  void Join() noexcept;
+  bool joinable() const noexcept { return started_; }
+
+ private:
+  struct TrampolineArg {
+    ThreadEntryFn fn{nullptr};
+    void *ctx{nullptr};
+  };
+
+  static void *RunEntry(void *raw) noexcept;
+
+  detail::NativeThreadStorage storage_{};
+  TrampolineArg arg_{};
+  bool started_{false};
+};
+
 // ============================================================================
 // Monotonic Clock & Sim-Time Hook
 // ============================================================================

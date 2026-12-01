@@ -261,3 +261,29 @@ TEST(UmxPalTest, CustomAllocatorAndOverAlignedAllocation) {
   g_fail_alloc.store(true, std::memory_order_release);
   EXPECT_EQ(New<CacheAlignedObj>(7ULL), nullptr);
 }
+
+TEST(UmxPalTest, ThreadStartJoinAndCurrentThreadId) {
+  const uint64_t main_tid = CurrentThreadId();
+  EXPECT_NE(main_tid, 0u);
+
+  struct Ctx {
+    uint64_t worker_tid{0u};
+    int val{0};
+  } ctx{};
+
+  Thread t;
+  EXPECT_FALSE(t.joinable());
+  ASSERT_TRUE(t.Start(
+      [](void *raw) {
+        auto *c = static_cast<Ctx *>(raw);
+        c->worker_tid = CurrentThreadId();
+        c->val = 1234;
+      },
+      &ctx));
+  EXPECT_TRUE(t.joinable());
+  t.Join();
+  EXPECT_FALSE(t.joinable());
+  EXPECT_EQ(ctx.val, 1234);
+  EXPECT_NE(ctx.worker_tid, 0u);
+  EXPECT_NE(ctx.worker_tid, main_tid);
+}

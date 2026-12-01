@@ -10,6 +10,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 namespace umx {
@@ -54,6 +55,62 @@ bool NativeTimedWaitRelativeNs(pthread_cond_t *cond, pthread_mutex_t *mu,
 // ============================================================================
 
 void ThreadYield() noexcept { sched_yield(); }
+
+uint64_t CurrentThreadId() noexcept {
+  const pthread_t self = pthread_self();
+  uint64_t id = 0u;
+  const size_t copy_len = sizeof(self) < sizeof(id) ? sizeof(self) : sizeof(id);
+  ::memcpy(&id, &self, copy_len);
+  return id == 0u ? 1u : id;
+}
+
+void *Thread::RunEntry(void *raw) noexcept {
+  auto *arg = static_cast<TrampolineArg *>(raw);
+  if (arg && arg->fn) {
+    arg->fn(arg->ctx);
+  }
+  return nullptr;
+}
+
+bool Thread::Start(ThreadEntryFn fn, void *ctx,
+                   const ThreadOptions &opts) noexcept {
+  if (!fn || started_) {
+    return false;
+  }
+  arg_.fn = fn;
+  arg_.ctx = ctx;
+
+  pthread_attr_t attr;
+  pthread_attr_t *attr_ptr = nullptr;
+  if (opts.stack_bytes > 0u) {
+    if (pthread_attr_init(&attr) != 0) {
+      return false;
+    }
+    if (pthread_attr_setstacksize(&attr, opts.stack_bytes) != 0) {
+      pthread_attr_destroy(&attr);
+      return false;
+    }
+    attr_ptr = &attr;
+  }
+
+  const int rc =
+      pthread_create(&storage_.handle, attr_ptr, &Thread::RunEntry, &arg_);
+  if (attr_ptr) {
+    pthread_attr_destroy(&attr);
+  }
+  if (rc != 0) {
+    return false;
+  }
+  started_ = true;
+  return true;
+}
+
+void Thread::Join() noexcept {
+  if (started_) {
+    pthread_join(storage_.handle, nullptr);
+    started_ = false;
+  }
+}
 
 void SetClockHook(ClockFn fn) noexcept {
   g_clock_hook.store(fn, std::memory_order_release);
