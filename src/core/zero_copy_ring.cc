@@ -724,7 +724,7 @@ bool ZeroCopyRing::TryAdvanceRelease() noexcept {
       auto *desc = reinterpret_cast<ZeroCopySlotDesc *>(DescPtr(phys));
       const uint32_t cur_s = desc->slot_seq.load(std::memory_order_relaxed);
       const uint32_t next_s = (cur_s + phys_slots) & detail::kSeqMask;
-      desc->slot_seq.store(next_s, std::memory_order_relaxed);
+      desc->slot_seq.store(next_s, std::memory_order_release);
       desc->slot_tag.store(detail::MakeSlotTag(next_s, detail::kSlotEmpty),
                            std::memory_order_release);
     }
@@ -1576,8 +1576,7 @@ bool ZeroCopyReader::HasData() const noexcept {
   }
 
   const uint32_t span = detail::SeqDiff(cur_write, start_seq);
-  const uint32_t limit =
-      span > contract->queue_depth ? contract->queue_depth : span;
+  const uint32_t limit = span > 256u ? 256u : span;
   for (uint32_t i = 0; i < limit; ++i) {
     const uint32_t s = (start_seq + i) & detail::kSeqMask;
     const uint32_t phys = s & arena->desc_mask;
@@ -1589,9 +1588,15 @@ bool ZeroCopyReader::HasData() const noexcept {
             0u) {
       return true;
     }
-    if (tag != detail::MakeSlotTag(s, detail::kSlotDiscarded)) {
-      break;
+    if (tag == detail::MakeSlotTag(s, detail::kSlotDiscarded)) {
+      continue;
     }
+    const uint32_t slot_s =
+        desc->slot_seq.load(std::memory_order_acquire) & detail::kSeqMask;
+    if (detail::SeqAfter(slot_s, s)) {
+      continue;
+    }
+    break;
   }
   return false;
 }
@@ -1772,7 +1777,7 @@ umx_err ZeroCopyReader::TryTakeView(SampleView *out_view) noexcept {
     }
 
     if (tag != expected_committed) {
-      // Check if OverwriteOldest already recycled `desired` while we inspected it.
+      // Check if OverwriteOldest already evicted `desired` while we inspected it.
       if (is_overwrite) {
         const uint32_t oldest_live =
             arena->oldest_ring_seq.load(std::memory_order_acquire) &
@@ -1780,6 +1785,25 @@ umx_err ZeroCopyReader::TryTakeView(SampleView *out_view) noexcept {
         if (detail::SeqAfter(oldest_live, desired)) {
           continue;
         }
+      }
+
+      // Check if `desired` was discarded and immediately recycled by
+      // TryAdvanceRelease() before this reader observed kSlotDiscarded.
+      const uint32_t slot_s =
+          desc->slot_seq.load(std::memory_order_acquire) & detail::kSeqMask;
+      if (detail::SeqAfter(slot_s, desired)) {
+        if (is_overwrite) {
+          const uint32_t oldest_live =
+              arena->oldest_ring_seq.load(std::memory_order_acquire) &
+              detail::kSeqMask;
+          if (detail::SeqAfter(oldest_live, desired)) {
+            continue;
+          }
+        }
+        next_seq_ = (desired + 1u) & detail::kSeqMask;
+        has_stall_timer_ = false;
+        PublishReaderCursor();
+        continue;
       }
 
       const uint32_t fresh_write =

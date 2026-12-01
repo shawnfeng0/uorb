@@ -37,6 +37,8 @@ set(UMX_SOURCES
     src/core/wake.cc
     src/core/inline_ring.cc
     src/core/zero_copy_ring.cc
+    src/core/node.cc
+    src/api/umx_c.cc
 )
 if (UMX_ENABLE_SHM)
     list(APPEND UMX_SOURCES src/shm/shm_region.cc)
@@ -77,6 +79,7 @@ if (UMX_BUILD_TESTS)
         tests/inline_ring_test.cc
         tests/zero_copy_ring_test.cc
         tests/wake_test.cc
+        tests/node_test.cc
     )
     if (UMX_ENABLE_SHM)
         list(APPEND UMX_TEST_SOURCES tests/shm_region_test.cc)
@@ -86,4 +89,16 @@ if (UMX_BUILD_TESTS)
     target_include_directories(umx_test PRIVATE components/umx_ev/src)
     target_link_libraries(umx_test PRIVATE umx umx_ev umx_pal GTest::gtest_main)
     add_test(NAME umx_test COMMAND umx_test)
+
+    # Pure C11 ABI verification target (strictly compiled with the C11 compiler).
+    add_executable(umx_c_test tests/c_abi_test.c)
+    set_target_properties(umx_c_test PROPERTIES
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+        LINKER_LANGUAGE CXX
+    )
+    target_compile_options(umx_c_test PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(umx_c_test PRIVATE umx)
+    add_test(NAME umx_c_test COMMAND umx_c_test)
 endif ()

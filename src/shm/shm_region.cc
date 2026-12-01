@@ -137,18 +137,12 @@ ShmRegion &ShmRegion::operator=(ShmRegion &&other) noexcept {
   return *this;
 }
 
-umx_err ShmRegion::ResolveTopicPath(const char *topic,
-                                    const ShmOpenOptions &opts, char *out_path,
+umx_err ShmRegion::ResolveDomainDir(const ShmOpenOptions &opts, char *out_dir,
                                     size_t out_cap) noexcept {
-  if (!out_path || out_cap == 0) {
+  if (!out_dir || out_cap == 0) {
     return UMX_ERR_INVALID;
   }
-  out_path[0] = '\0';
-
-  char filename[kMaxTopicLength + 8];
-  if (!EncodeTopicFilename(topic, filename, sizeof(filename))) {
-    return UMX_ERR_INVALID;
-  }
+  out_dir[0] = '\0';
 
   const char *base_dir = opts.base_dir;
   if (!base_dir || base_dir[0] == '\0') {
@@ -169,14 +163,40 @@ umx_err ShmRegion::ResolveTopicPath(const char *topic,
     return UMX_ERR_INVALID;
   }
 
-  // Strip trailing slash from base_dir if present.
   size_t base_len = ::strlen(base_dir);
   while (base_len > 1 && base_dir[base_len - 1] == '/') {
     --base_len;
   }
 
-  const int n = ::snprintf(out_path, out_cap, "%.*s/%s/%s",
-                           static_cast<int>(base_len), base_dir, domain, filename);
+  const int n = ::snprintf(out_dir, out_cap, "%.*s/%s",
+                           static_cast<int>(base_len), base_dir, domain);
+  if (n < 0 || static_cast<size_t>(n) >= out_cap) {
+    out_dir[0] = '\0';
+    return UMX_ERR_INVALID;
+  }
+  return UMX_OK;
+}
+
+umx_err ShmRegion::ResolveTopicPath(const char *topic,
+                                    const ShmOpenOptions &opts, char *out_path,
+                                    size_t out_cap) noexcept {
+  if (!out_path || out_cap == 0) {
+    return UMX_ERR_INVALID;
+  }
+  out_path[0] = '\0';
+
+  char filename[kMaxTopicLength + 8];
+  if (!EncodeTopicFilename(topic, filename, sizeof(filename))) {
+    return UMX_ERR_INVALID;
+  }
+
+  char dir_path[kMaxShmPathLength];
+  const umx_err dir_err = ResolveDomainDir(opts, dir_path, sizeof(dir_path));
+  if (dir_err != UMX_OK) {
+    return dir_err;
+  }
+
+  const int n = ::snprintf(out_path, out_cap, "%s/%s", dir_path, filename);
   if (n < 0 || static_cast<size_t>(n) >= out_cap) {
     out_path[0] = '\0';
     return UMX_ERR_INVALID;
@@ -366,6 +386,72 @@ umx_err ShmRegion::OpenOrCreate(const char *topic, size_t size,
 
   ::close(fd);
   return UMX_ERR_BUSY;
+}
+
+umx_err ShmRegion::OpenExisting(const char *topic, const ShmOpenOptions &opts,
+                                ShmVerifyFn verify_fn, void *cb_ctx,
+                                bool read_only) noexcept {
+  Close();
+
+  char full_path[kMaxShmPathLength];
+  const umx_err err = ResolveTopicPath(topic, opts, full_path, sizeof(full_path));
+  if (err != UMX_OK) {
+    return err;
+  }
+
+  int open_flags = read_only ? O_RDONLY : O_RDWR;
+#ifdef O_CLOEXEC
+  open_flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+  open_flags |= O_NOFOLLOW;
+#endif
+
+  const int fd = ::open(full_path, open_flags);
+  if (fd < 0) {
+    if (errno == ENOENT) {
+      return UMX_ERR_NOT_FOUND;
+    }
+    return (errno == EACCES || errno == EPERM) ? UMX_ERR_PERMISSION : UMX_ERR_IO;
+  }
+
+  if (FlockRetryIntr(fd, LOCK_SH) != 0) {
+    ::close(fd);
+    return UMX_ERR_IO;
+  }
+
+  struct stat st {};
+  if (::fstat(fd, &st) != 0) {
+    ::close(fd);
+    return UMX_ERR_IO;
+  }
+  if (st.st_size <= 0) {
+    ::close(fd);
+    return UMX_ERR_NOT_FOUND;
+  }
+
+  const size_t mapped_size = static_cast<size_t>(st.st_size);
+  const int prot = read_only ? PROT_READ : (PROT_READ | PROT_WRITE);
+  void *mapped = ::mmap(nullptr, mapped_size, prot, MAP_SHARED, fd, 0);
+  if (mapped == MAP_FAILED) {
+    ::close(fd);
+    return UMX_ERR_IO;
+  }
+
+  if (verify_fn) {
+    const umx_err ver_err = verify_fn(mapped, mapped_size, cb_ctx);
+    if (ver_err != UMX_OK) {
+      ::munmap(mapped, mapped_size);
+      ::close(fd);
+      return ver_err;
+    }
+  }
+
+  data_ = static_cast<uint8_t *>(mapped);
+  size_ = mapped_size;
+  fd_ = fd;
+  ::memcpy(path_, full_path, sizeof(full_path));
+  return UMX_OK;
 }
 
 void ShmRegion::Close() noexcept {

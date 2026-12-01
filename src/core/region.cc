@@ -197,6 +197,11 @@ ShmRegion &ShmRegion::operator=(ShmRegion &&other) noexcept {
   return *this;
 }
 
+umx_err ShmRegion::ResolveDomainDir(const ShmOpenOptions &, char *,
+                                    size_t) noexcept {
+  return UMX_ERR_UNSUPPORTED;
+}
+
 umx_err ShmRegion::ResolveTopicPath(const char *, const ShmOpenOptions &,
                                     char *, size_t) noexcept {
   return UMX_ERR_UNSUPPORTED;
@@ -205,6 +210,11 @@ umx_err ShmRegion::ResolveTopicPath(const char *, const ShmOpenOptions &,
 umx_err ShmRegion::OpenOrCreate(const char *, size_t, const ShmOpenOptions &,
                                 ShmInitFn, ShmVerifyFn, void *,
                                 ShmOpenOutcome *) noexcept {
+  return UMX_ERR_UNSUPPORTED;
+}
+
+umx_err ShmRegion::OpenExisting(const char *, const ShmOpenOptions &,
+                                ShmVerifyFn, void *, bool) noexcept {
   return UMX_ERR_UNSUPPORTED;
 }
 

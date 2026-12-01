@@ -7,7 +7,10 @@
  */
 
 #include <umx/inline_ring.h>
+#include <umx/node.h>
 #include <umx/region.h>
+#include <umx/topic.h>
+#include <umx/umx_c.h>
 #include <umx/wake.h>
 #include <umx/zero_copy_ring.h>
 #include <umx/types.h>
@@ -78,7 +81,7 @@ void TestClock() {
   UMX_RTOS_CHECK(MonotonicTimeNs() == 777ULL * kNsPerMs);
   SetClockHook(nullptr);
   UMX_RTOS_CHECK(!HasClockHook());
-  std::printf("[PASS] 1/9 umx_pal clock & sim-time hook (kCacheLineSize=%u)\n",
+  std::printf("[PASS] 1/10 umx_pal clock & sim-time hook (kCacheLineSize=%u)\n",
               static_cast<unsigned>(kCacheLineSize));
 }
 
@@ -139,7 +142,7 @@ void TestMutexAndCondVar() {
     UMX_RTOS_CHECK(ok);
   }
   pthread_join(tid, nullptr);
-  std::printf("[PASS] 2/9 umx_pal Mutex & CondVar cross-pthread wakeup + timeout\n");
+  std::printf("[PASS] 2/10 umx_pal Mutex & CondVar cross-pthread wakeup + timeout\n");
 }
 
 // 3. Pluggable Allocator & 64B/128B aligned allocation
@@ -168,7 +171,7 @@ void TestAllocator() {
   UMX_RTOS_CHECK(g_alloc_cnt.load() == 2u);
   UMX_RTOS_CHECK(g_free_cnt.load() == 2u);
   UMX_RTOS_CHECK(SetAllocator(nullptr, nullptr));
-  std::printf("[PASS] 3/9 umx_pal custom allocator & 64B aligned New/Delete\n");
+  std::printf("[PASS] 3/10 umx_pal custom allocator & 64B aligned New/Delete\n");
 }
 
 // 4. umx_ev cross-pthread manual source ping-pong (30 rounds)
@@ -219,7 +222,7 @@ void TestUmxEvCrossThread() {
   UMX_RTOS_CHECK(umx_ev_remove(&ev, &manual) == UMX_EV_OK);
   umx_ev_source_destroy(&manual);
   umx_ev_destroy(&ev);
-  std::printf("[PASS] 4/9 umx_ev cross-pthread loop wakeup (30 rounds)\n");
+  std::printf("[PASS] 4/10 umx_ev cross-pthread loop wakeup (30 rounds)\n");
 }
 
 // 5. umx_ev periodic timer on real RTOS tick clock + loopbreak
@@ -247,7 +250,7 @@ void TestUmxEvTimerAndLoopbreak() {
   UMX_RTOS_CHECK(umx_ev_remove(&ev, &timer) == UMX_EV_OK);
   umx_ev_source_destroy(&timer);
   umx_ev_destroy(&ev);
-  std::printf("[PASS] 5/9 umx_ev periodic timer & loopbreak\n");
+  std::printf("[PASS] 5/10 umx_ev periodic timer & loopbreak\n");
 }
 
 // 6. StaticRegion & HeapRegion + ShmRegion disabled stub on MCU
@@ -272,7 +275,7 @@ void TestRegionsOnMcu() {
   UMX_RTOS_CHECK(shm.OpenOrCreate("/sensor/imu/0", 256, umx::ShmOpenOptions{},
                                   nullptr, nullptr, nullptr) ==
                  UMX_ERR_UNSUPPORTED);
-  std::printf("[PASS] 6/9 umx StaticRegion, HeapRegion & SHM=OFF stub\n");
+  std::printf("[PASS] 6/10 umx StaticRegion, HeapRegion & SHM=OFF stub\n");
 }
 
 // 7. InlineRing zero-heap StaticRegion pub/sub + Loan + RejectNew on Cortex-M3
@@ -337,7 +340,7 @@ void TestInlineRingOnMcu() {
   UMX_RTOS_CHECK(loan_out.seq_val == 99u && loan_out.gyro_xyz[0] == 777);
   UMX_RTOS_CHECK(loan_meta.flags == UMX_FLAG_KEYFRAME);
 
-  std::printf("[PASS] 7/9 umx InlineRing StaticRegion (%u B) lock-free on Cortex-M3\n",
+  std::printf("[PASS] 7/10 umx InlineRing StaticRegion (%u B) lock-free on Cortex-M3\n",
               static_cast<unsigned>(req));
 }
 
@@ -388,7 +391,7 @@ void TestZeroCopyRingOnMcu() {
   }
   UMX_RTOS_CHECK(ring.FreeArenaBytes() == 512u);
 
-  std::printf("[PASS] 8/9 umx ZeroCopyRing zero-hole ByteArena (%u B) on Cortex-M3\n",
+  std::printf("[PASS] 8/10 umx ZeroCopyRing zero-hole ByteArena (%u B) on Cortex-M3\n",
               static_cast<unsigned>(req));
 }
 
@@ -484,7 +487,79 @@ void TestChannelWakeOnMcu() {
   UMX_RTOS_CHECK(sub_b.TryTake(&out) == UMX_OK && out.seq_val == 222u);
 
   pthread_join(tid, nullptr);
-  std::printf("[PASS] 9/9 umx ChannelWake WaitForData & WaitAnyChannel on Cortex-M3\n");
+  std::printf("[PASS] 9/10 umx ChannelWake WaitForData & WaitAnyChannel on Cortex-M3\n");
+}
+
+// 10. L3 Node + Topic<T>/TopicGroup<T> + RegisterStaticInline + C11 ABI on Cortex-M3
+void TestNodeAndCAbiOnMcu() {
+  alignas(64) static uint8_t s_node_static[512];
+
+  umx::NodeOptions opts{};
+  opts.domain = "mcu_dom";
+  opts.source_id = 3u;
+  umx::Node node(opts);
+  UMX_RTOS_CHECK(node.valid());
+
+  umx::InlineRingConfig scfg{};
+  scfg.type_hash = umx::TypeHash<McuImuPod>();
+  scfg.payload_size = sizeof(McuImuPod);
+  scfg.payload_align = alignof(McuImuPod);
+  scfg.queue_depth = 2u;
+  UMX_RTOS_CHECK(umx::InlineRing::RequiredBytes(scfg) <= sizeof(s_node_static));
+  UMX_RTOS_CHECK(node.RegisterStaticInline("/mcu/imu/0", s_node_static,
+                                           sizeof(s_node_static), scfg) ==
+                 UMX_OK);
+
+  umx::TopicQos qos{};
+  qos.queue_depth = 2u;
+  qos.scope = umx::Scope::kProcess;
+  const umx::TopicGroup<McuImuPod> kImu("/mcu/imu", qos);
+
+  auto pub = node.Advertise(kImu[0]);
+  auto sub = node.Subscribe(kImu[0]);
+  UMX_RTOS_CHECK(pub.valid() && sub.valid());
+
+  McuImuPod sample{321u, {10, -20, 30}};
+  UMX_RTOS_CHECK(pub.Publish(sample, 1234ULL) == UMX_OK);
+
+  McuImuPod out{};
+  umx::SampleMeta meta{};
+  UMX_RTOS_CHECK(sub.TryTake(&out, &meta) == UMX_OK);
+  UMX_RTOS_CHECK(out.seq_val == 321u && out.gyro_xyz[2] == 30 &&
+                 meta.source_id == 3u);
+
+  // Verify ListTopics on MCU
+  int listed = 0;
+  UMX_RTOS_CHECK(node.ListTopics(
+                     "/mcu/imu",
+                     [](const umx::TopicInfo *info, void *raw) -> bool {
+                       if (std::strcmp(info->topic, "/mcu/imu/0") == 0) {
+                         ++(*static_cast<int *>(raw));
+                       }
+                       return true;
+                     },
+                     &listed) == UMX_OK);
+  UMX_RTOS_CHECK(listed == 1);
+
+  // Verify C11 ABI attaches to the exact same topic on Cortex-M3!
+  umx_node_options_t copts;
+  umx_node_options_default(&copts);
+  copts.domain = "mcu_dom";
+  umx_node_t *cnode = nullptr;
+  UMX_RTOS_CHECK(umx_node_create(&copts, &cnode) == UMX_OK);
+
+  umx_raw_sub_t *crsub = nullptr;
+  UMX_RTOS_CHECK(umx_raw_sub_open(cnode, "/mcu/imu/0", UMX_CONSUME_SEQUENTIAL,
+                                  &crsub) == UMX_OK);
+  McuImuPod cout{};
+  umx_sample_meta_t cmeta{};
+  UMX_RTOS_CHECK(umx_raw_sub_try_take(crsub, &cout, sizeof(cout), &cmeta) ==
+                 UMX_OK);
+  UMX_RTOS_CHECK(cout.seq_val == 321u && cmeta.stamp_ns == 1234ULL);
+
+  umx_raw_sub_destroy(crsub);
+  umx_node_destroy(cnode);
+  std::printf("[PASS] 10/10 umx Node, TopicGroup, RegisterStaticInline & C11 ABI on Cortex-M3\n");
 }
 
 int RunAllSmokeTests(const char *platform_banner) {
@@ -498,6 +573,7 @@ int RunAllSmokeTests(const char *platform_banner) {
   TestInlineRingOnMcu();
   TestZeroCopyRingOnMcu();
   TestChannelWakeOnMcu();
+  TestNodeAndCAbiOnMcu();
   std::printf("UMX_RTOS_ALL_PASS (%s)\n", platform_banner);
   std::fflush(stdout);
   QemuExit(0);

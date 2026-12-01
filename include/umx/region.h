@@ -165,6 +165,10 @@ class ShmRegion {
   ShmRegion(ShmRegion &&other) noexcept;
   ShmRegion &operator=(ShmRegion &&other) noexcept;
 
+  /// Build full domain directory path `<base_dir>/<domain>`.
+  static umx_err ResolveDomainDir(const ShmOpenOptions &opts, char *out_dir,
+                                  size_t out_cap) noexcept;
+
   /// Build full filesystem path `<base_dir>/<domain>/<encoded_topic>.shm`.
   static umx_err ResolveTopicPath(const char *topic, const ShmOpenOptions &opts,
                                   char *out_path, size_t out_cap) noexcept;
@@ -175,6 +179,12 @@ class ShmRegion {
                        const ShmOpenOptions &opts, ShmInitFn init_fn,
                        ShmVerifyFn verify_fn, void *cb_ctx,
                        ShmOpenOutcome *outcome = nullptr) noexcept;
+
+  /// Open an already-existing SHM segment without knowing its size upfront.
+  /// Returns UMX_ERR_NOT_FOUND if the segment does not exist.
+  umx_err OpenExisting(const char *topic, const ShmOpenOptions &opts,
+                       ShmVerifyFn verify_fn = nullptr, void *cb_ctx = nullptr,
+                       bool read_only = false) noexcept;
 
   /// Unmap memory and close fd (releases this endpoint's `LOCK_SH`).
   /// Does NOT unlink the backing file so peers and late joiners remain valid.
