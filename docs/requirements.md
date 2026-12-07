@@ -183,7 +183,7 @@
 
 | 编号 | 状态 | 目标版本 | 需求描述与验收标准 |
 | :--- | :---: | :---: | :--- |
-| **REQ-CLI-01** | `[ ]` | v0.2 | 独立 `umx-cli` 可执行工具（受 `UMX_BUILD_TOOLS=ON` 与 `UMX_ENABLE_SHM=ON` 控制，零侵入业务进程、免业务头文件），支持 `list` / `info` / `hz` / `echo [--hex\|--ascii]` / `clean`（基于 `flock(LOCK_EX\|LOCK_NB)` 仅清理全员离线的孤儿 `.shm` 文件）。 |
+| **REQ-CLI-01** | `[x]` | v0.2 Step 7 | 独立 `umx-cli` 可执行工具（受 `UMX_BUILD_TOOLS=ON` 与 `UMX_ENABLE_SHM=ON` 控制，零侵入业务进程、免业务头文件），支持 `list` / `info` / `hz` / `echo [--hex\|--ascii]` / `clean`（基于 `flock(LOCK_EX\|LOCK_NB)` 仅清理全员离线的孤儿 `.shm` 文件）。 |
 
 ---
 
@@ -207,3 +207,4 @@
 | 2026-12-02 | 补充核心需求与必测场景：① 新增 `REQ-API-14`（Kafka 风格同话题混合 `kStrict`/`kBestEffort` 订阅者、`AtLeastOneConsumed` 策略与竞争消费者组）；② 新增 `REQ-API-15` & `REQ-CORE-06`（三层类型与序列化分级：平凡 POD / 可序列化 `vector`/`string` 等非平凡类型 / 含函数指针等不可序列化类型编译期限制为进程/RTOS 内消费）；③ 新增 `REQ-CORE-05` & `REQ-CORE-07`（吸收 `zeroring` 的 `LatestBuffer`/`ChunkPool` 大帧无阻塞零拷贝、`SpscByteRing` BipBuffer、单核 MCU `PauseOrYield`、`CondVar` 24h 分片与 `0 __atomic_*_8` 符号门禁）；④ 新增第四节 `REQ-SCENARIO-01..05`（进程内日志收集、指令+传感器混合可靠性、5 路并发 MIC 音频扇出、可变长视频流、定长大内存图像原始帧——要求全部落盘为常驻回归测试与示例）。 |
 | 2026-12-02 | 补充 RTOS 省内存共享订阅调度与 C++20 无栈协程需求：① 新增 `REQ-API-16`（分级 `AsyncDispatcher` 线程属性增强 + 独立零堆 `umx_wq` 工作队列组件与 `SubWorkItem` 适配层）；② 新增 `REQ-API-17`（可选 Header-Only C++20 无栈协程适配层 `<umx/coro.h>`，兼容 `-fno-exceptions` 与静态内存池）；③ 新增 `REQ-CORE-08`（RTOS 多 `EventLoop` 定向唤醒，消除全局 `AnyWakeHub` 惊群）。 |
 | 2026-12-02 | 敲定序列化与 IDL 架构决策（`REQ-API-15` & `REQ-NFR-01`）：确认项目支持 C++17（`-fno-exceptions -fno-rtti`）；采用方案 1（四层架构 + 严格零宏）——不要求用户手写任何字段声明宏，利用 C++17 `std::is_aggregate` + 结构化绑定自动反射聚合结构体与深层递归拦截指针/函数指针；不自研私有 IDL，v0.2 优先内置 FlatBuffers 零拷贝适配器（`<umx/codec_flatbuffers.h>` + `TypedBytesView`），核心库 `libumx.a` 继续保持 C++14/C++17 双兼容与纯 C11 ABI。 |
+| 2026-12-03 | **UMX v0.2 全量需求交付与 4 平台验证完成**（Step 1~7 全部落地并验收通过）：`Lifespan`+`OnGroupData`、底层加固+Kafka 风格同话题混合可靠度/消费组、Mode C `FramePool`+四层零宏序列化/`ObjectRing<T>`、5 大常驻业务场景回归测试与示例、`components/umx_link/`（COBS+CRC32C+ARQ+随机 UART 故障注入）、`components/umx_wq/`+定向多 `EventLoop` 唤醒、以及 `umx-cli` 诊断工具。 |
