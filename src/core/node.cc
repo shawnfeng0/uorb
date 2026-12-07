@@ -395,8 +395,12 @@ BytesSubscriber::BytesSubscriber(detail::ChannelBacking *b,
 BytesSubscriber::BytesSubscriber(BytesSubscriber &&other) noexcept
     : backing_(other.backing_),
       reader_(static_cast<ZeroCopyReader &&>(other.reader_)),
+      max_age_ns_(other.max_age_ns_),
+      expired_count_(other.expired_count_),
       err_(other.err_) {
   other.backing_ = nullptr;
+  other.max_age_ns_ = 0u;
+  other.expired_count_ = 0u;
   other.err_ = UMX_ERR_INVALID;
 }
 
@@ -405,8 +409,12 @@ BytesSubscriber &BytesSubscriber::operator=(BytesSubscriber &&other) noexcept {
     Close();
     backing_ = other.backing_;
     reader_ = static_cast<ZeroCopyReader &&>(other.reader_);
+    max_age_ns_ = other.max_age_ns_;
+    expired_count_ = other.expired_count_;
     err_ = other.err_;
     other.backing_ = nullptr;
+    other.max_age_ns_ = 0u;
+    other.expired_count_ = 0u;
     other.err_ = UMX_ERR_INVALID;
   }
   return *this;
@@ -429,11 +437,22 @@ umx_err BytesSubscriber::WaitForData(
 umx_err BytesSubscriber::TryTakeView(BytesView *out_view) noexcept {
   if (!valid() || !out_view) return UMX_ERR_INVALID;
   out_view->Release();
-  SampleView raw_view;
-  const umx_err rc = reader_.TryTakeView(&raw_view);
-  if (rc != UMX_OK) return rc;
-  *out_view = BytesView(backing_, static_cast<SampleView &&>(raw_view));
-  return UMX_OK;
+  for (;;) {
+    SampleView raw_view;
+    const umx_err rc = reader_.TryTakeView(&raw_view);
+    if (rc != UMX_OK) return rc;
+    if (max_age_ns_ > 0u) {
+      const uint64_t now = pal::MonotonicTimeNs();
+      const uint64_t pub_ns = raw_view.meta().published_ns;
+      if (now > pub_ns && (now - pub_ns) > max_age_ns_) {
+        raw_view.Release();
+        ++expired_count_;
+        continue;
+      }
+    }
+    *out_view = BytesView(backing_, static_cast<SampleView &&>(raw_view));
+    return UMX_OK;
+  }
 }
 
 umx_err BytesSubscriber::TakeView(BytesView *out_view, int64_t timeout_ns,
@@ -558,8 +577,12 @@ RawSubscriber::RawSubscriber(RawSubscriber &&other) noexcept
       mode_(other.mode_),
       inline_reader_(static_cast<InlineReader &&>(other.inline_reader_)),
       zc_reader_(static_cast<ZeroCopyReader &&>(other.zc_reader_)),
+      max_age_ns_(other.max_age_ns_),
+      expired_count_(other.expired_count_),
       err_(other.err_) {
   other.backing_ = nullptr;
+  other.max_age_ns_ = 0u;
+  other.expired_count_ = 0u;
   other.err_ = UMX_ERR_INVALID;
 }
 
@@ -570,8 +593,12 @@ RawSubscriber &RawSubscriber::operator=(RawSubscriber &&other) noexcept {
     mode_ = other.mode_;
     inline_reader_ = static_cast<InlineReader &&>(other.inline_reader_);
     zc_reader_ = static_cast<ZeroCopyReader &&>(other.zc_reader_);
+    max_age_ns_ = other.max_age_ns_;
+    expired_count_ = other.expired_count_;
     err_ = other.err_;
     other.backing_ = nullptr;
+    other.max_age_ns_ = 0u;
+    other.expired_count_ = 0u;
     other.err_ = UMX_ERR_INVALID;
   }
   return *this;
@@ -633,33 +660,68 @@ umx_err RawSubscriber::TryTake(void *dst, uint32_t max_len,
       }
       return UMX_ERR_NO_MEM;
     }
-    return inline_reader_.TryTake(dst, meta_out);
+    for (;;) {
+      SampleMeta m{};
+      const umx_err rc = inline_reader_.TryTake(dst, &m);
+      if (rc != UMX_OK) return rc;
+      if (max_age_ns_ > 0u) {
+        const uint64_t now = pal::MonotonicTimeNs();
+        if (now > m.published_ns && (now - m.published_ns) > max_age_ns_) {
+          ++expired_count_;
+          continue;
+        }
+      }
+      if (meta_out) *meta_out = m;
+      return UMX_OK;
+    }
   }
 
-  SampleView view;
-  const umx_err rc = zc_reader_.TryTakeView(&view);
-  if (rc != UMX_OK) return rc;
-  if (meta_out) {
-    *meta_out = view.meta();
+  for (;;) {
+    SampleView view;
+    const umx_err rc = zc_reader_.TryTakeView(&view);
+    if (rc != UMX_OK) return rc;
+    if (max_age_ns_ > 0u) {
+      const uint64_t now = pal::MonotonicTimeNs();
+      const uint64_t pub_ns = view.meta().published_ns;
+      if (now > pub_ns && (now - pub_ns) > max_age_ns_) {
+        view.Release();
+        ++expired_count_;
+        continue;
+      }
+    }
+    if (meta_out) {
+      *meta_out = view.meta();
+    }
+    if (view.size() > max_len) {
+      return UMX_ERR_NO_MEM;
+    }
+    if (view.size() > 0u) {
+      ::memcpy(dst, view.bytes(), view.size());
+    }
+    return UMX_OK;
   }
-  if (view.size() > max_len) {
-    return UMX_ERR_NO_MEM;
-  }
-  if (view.size() > 0u) {
-    ::memcpy(dst, view.bytes(), view.size());
-  }
-  return UMX_OK;
 }
 
 umx_err RawSubscriber::TryTakeView(BytesView *out_view) noexcept {
   if (!valid() || !out_view) return UMX_ERR_INVALID;
   if (mode_ != ChannelMode::kZeroCopy) return UMX_ERR_UNSUPPORTED;
   out_view->Release();
-  SampleView raw_view;
-  const umx_err rc = zc_reader_.TryTakeView(&raw_view);
-  if (rc != UMX_OK) return rc;
-  *out_view = BytesView(backing_, static_cast<SampleView &&>(raw_view));
-  return UMX_OK;
+  for (;;) {
+    SampleView raw_view;
+    const umx_err rc = zc_reader_.TryTakeView(&raw_view);
+    if (rc != UMX_OK) return rc;
+    if (max_age_ns_ > 0u) {
+      const uint64_t now = pal::MonotonicTimeNs();
+      const uint64_t pub_ns = raw_view.meta().published_ns;
+      if (now > pub_ns && (now - pub_ns) > max_age_ns_) {
+        raw_view.Release();
+        ++expired_count_;
+        continue;
+      }
+    }
+    *out_view = BytesView(backing_, static_cast<SampleView &&>(raw_view));
+    return UMX_OK;
+  }
 }
 
 umx_err RawSubscriber::Take(void *dst, uint32_t max_len, int64_t timeout_ns,

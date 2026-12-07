@@ -1,6 +1,7 @@
 #include <umx/event_loop.h>
 
 #include <new>
+#include <string.h>
 
 namespace umx {
 
@@ -14,6 +15,27 @@ constexpr size_t kMaxEventLoopWaitItems = 16u;
 
 uint64_t AddSatU64(uint64_t a, uint64_t b) noexcept {
   return (UINT64_MAX - a < b) ? UINT64_MAX : (a + b);
+}
+
+const char *ExtractGroupKey(const char *prefix, const char *topic) noexcept {
+  if (!topic) return "";
+  if (!prefix || prefix[0] == '\0' ||
+      (prefix[0] == '/' && prefix[1] == '\0')) {
+    return (topic[0] == '/') ? (topic + 1) : topic;
+  }
+  size_t plen = ::strlen(prefix);
+  while (plen > 1u && prefix[plen - 1u] == '/') {
+    --plen;
+  }
+  if (::strncmp(topic, prefix, plen) == 0) {
+    if (topic[plen] == '/') {
+      return topic + plen + 1u;
+    }
+    if (topic[plen] == '\0') {
+      return "";
+    }
+  }
+  return topic;
 }
 
 }  // namespace
@@ -43,7 +65,30 @@ struct EventLoop::TimerEntry {
   bool in_dispatch{false};
   bool pending_delete{false};
   bool external_removing{false};
+  bool internal_silent{false};
   TimerEntry *next{nullptr};
+};
+
+struct EventLoop::GroupMember {
+  char topic[kMaxTopicLength + 1u]{};
+  EventHandle watcher_handle{};
+  void *owned_sub{nullptr};
+  void (*destroy_sub)(void *){nullptr};
+  GroupMember *next{nullptr};
+};
+
+struct EventLoop::GroupEntry {
+  uint32_t id{0u};
+  Node *node{nullptr};
+  char prefix[kMaxTopicLength + 1u]{};
+  EventHandle scan_timer_handle{};
+  detail::GroupAttachCb attach_cb{};
+  void *user_cb_ptr{nullptr};
+  void (*destroy_user_cb)(void *){nullptr};
+  GroupMember *members_head{nullptr};
+  std::atomic<bool> pending_delete{false};
+  bool discovered_any_last_scan{false};
+  GroupEntry *next{nullptr};
 };
 
 EventLoop::EventLoop() noexcept {
@@ -54,6 +99,16 @@ EventLoop::EventLoop() noexcept {
 }
 
 EventLoop::~EventLoop() noexcept {
+  // Destroy groups first so member subscribers & shared user callbacks are freed
+  // cleanly before clearing watcher/timer lists.
+  GroupEntry *g = groups_head_;
+  groups_head_ = nullptr;
+  while (g) {
+    GroupEntry *nxt = g->next;
+    DestroyGroup(g, /*already_removed_children=*/true);
+    g = nxt;
+  }
+
   WatcherEntry *w = watchers_head_;
   watchers_head_ = nullptr;
   while (w) {
@@ -189,6 +244,213 @@ void EventLoop::UnlinkTimerLocked(TimerEntry *target) noexcept {
   }
 }
 
+void EventLoop::UnlinkGroupLocked(GroupEntry *target) noexcept {
+  GroupEntry **pp = &groups_head_;
+  while (*pp != nullptr) {
+    if (*pp == target) {
+      *pp = target->next;
+      target->next = nullptr;
+      return;
+    }
+    pp = &((*pp)->next);
+  }
+}
+
+void EventLoop::ScanGroup(GroupEntry *group) noexcept {
+  if (!group || !group->node ||
+      group->pending_delete.load(std::memory_order_acquire)) {
+    return;
+  }
+  group->discovered_any_last_scan = false;
+
+  struct ScanCtx {
+    EventLoop *loop;
+    GroupEntry *group;
+    bool attached_any;
+  } ctx{this, group, false};
+
+  (void)group->node->ListTopics(
+      group->prefix,
+      [](const TopicInfo *info, void *raw) -> bool {
+        auto *sc = static_cast<ScanCtx *>(raw);
+        if (!info || sc->group->pending_delete.load(std::memory_order_acquire)) {
+          return false;
+        }
+
+        for (GroupMember *m = sc->group->members_head; m != nullptr;
+             m = m->next) {
+          if (::strcmp(m->topic, info->topic) == 0) {
+            return true;  // Already attached.
+          }
+        }
+
+        auto *mem = pal::New<GroupMember>();
+        if (!mem) return false;
+        const size_t tlen = ::strlen(info->topic);
+        const size_t copy_len =
+            tlen > kMaxTopicLength ? kMaxTopicLength : tlen;
+        ::memcpy(mem->topic, info->topic, copy_len);
+        mem->topic[copy_len] = '\0';
+
+        const char *key = ExtractGroupKey(sc->group->prefix, mem->topic);
+        detail::GroupMemberAttach attach{};
+        if (!sc->group->attach_cb(*info, mem->topic, key, &attach) ||
+            !attach.owned_sub || !attach.destroy_sub ||
+            !attach.dispatch.valid()) {
+          if (attach.owned_sub && attach.destroy_sub) {
+            attach.destroy_sub(attach.owned_sub);
+          }
+          pal::Delete(mem);
+          return true;
+        }
+
+        const EventHandle wh = sc->loop->AddWatcher(
+            attach.wait_item, std::move(attach.dispatch), 0u,
+            detail::Callback<void()>{});
+        if (!wh.valid()) {
+          attach.destroy_sub(attach.owned_sub);
+          pal::Delete(mem);
+          return false;  // Watcher table full.
+        }
+
+        mem->watcher_handle = wh;
+        mem->owned_sub = attach.owned_sub;
+        mem->destroy_sub = attach.destroy_sub;
+        mem->next = sc->group->members_head;
+        sc->group->members_head = mem;
+        sc->attached_any = true;
+        return true;
+      },
+      &ctx);
+
+  group->discovered_any_last_scan = ctx.attached_any;
+}
+
+void EventLoop::DestroyGroup(GroupEntry *group,
+                             bool already_removed_children) noexcept {
+  if (!group) return;
+  if (!already_removed_children && group->scan_timer_handle.valid()) {
+    (void)Remove(group->scan_timer_handle);
+    group->scan_timer_handle = EventHandle{};
+  }
+  GroupMember *m = group->members_head;
+  group->members_head = nullptr;
+  while (m) {
+    GroupMember *nxt = m->next;
+    if (!already_removed_children && m->watcher_handle.valid()) {
+      (void)Remove(m->watcher_handle);
+    }
+    if (m->owned_sub && m->destroy_sub) {
+      m->destroy_sub(m->owned_sub);
+    }
+    pal::Delete(m);
+    m = nxt;
+  }
+  if (group->user_cb_ptr && group->destroy_user_cb) {
+    group->destroy_user_cb(group->user_cb_ptr);
+    group->user_cb_ptr = nullptr;
+  }
+  pal::Delete(group);
+}
+
+void EventLoop::CleanupPendingGroups() noexcept {
+  for (;;) {
+    GroupEntry *target = nullptr;
+    {
+      pal::LockGuard<pal::Mutex> lk(mu_);
+      for (GroupEntry *g = groups_head_; g != nullptr; g = g->next) {
+        if (g->pending_delete.load(std::memory_order_acquire)) {
+          UnlinkGroupLocked(g);
+          target = g;
+          break;
+        }
+      }
+    }
+    if (!target) break;
+    // Children were already marked removed when Remove(group_handle) ran on the
+    // loop thread, and all callbacks have returned before CleanupPendingGroups().
+    DestroyGroup(target, /*already_removed_children=*/true);
+  }
+}
+
+EventHandle EventLoop::AddGroup(Node *node, const char *prefix,
+                                uint64_t poll_interval_ns,
+                                detail::GroupAttachCb &&attach_cb,
+                                void *user_cb_ptr,
+                                void (*destroy_user_cb)(void *)) noexcept {
+  if (!node || !prefix || !attach_cb.valid()) {
+    if (user_cb_ptr && destroy_user_cb) destroy_user_cb(user_cb_ptr);
+    return EventHandle{};
+  }
+  const size_t plen = ::strlen(prefix);
+  if (plen > kMaxTopicLength) {
+    if (user_cb_ptr && destroy_user_cb) destroy_user_cb(user_cb_ptr);
+    return EventHandle{};
+  }
+
+  auto *group = pal::New<GroupEntry>();
+  if (!group) {
+    if (user_cb_ptr && destroy_user_cb) destroy_user_cb(user_cb_ptr);
+    return EventHandle{};
+  }
+  group->node = node;
+  ::memcpy(group->prefix, prefix, plen + 1u);
+  group->attach_cb = static_cast<detail::GroupAttachCb &&>(attach_cb);
+  group->user_cb_ptr = user_cb_ptr;
+  group->destroy_user_cb = destroy_user_cb;
+
+  uint32_t assigned_id = 0u;
+  {
+    pal::LockGuard<pal::Mutex> lk(mu_);
+    assigned_id = next_handle_id_++;
+    if (next_handle_id_ == 0u) next_handle_id_ = 1u;
+    group->id = assigned_id;
+  }
+
+  // Immediate initial discovery so already-active members attach with 0 ms delay.
+  ScanGroup(group);
+
+  // Register silent periodic rescan timer if requested.
+  if (poll_interval_ns > 0u) {
+    auto *timer = pal::New<TimerEntry>();
+    if (!timer) {
+      DestroyGroup(group, /*already_removed_children=*/false);
+      return EventHandle{};
+    }
+    timer->period_ns = poll_interval_ns;
+    timer->next_fire_ns = AddSatU64(pal::MonotonicTimeNs(), poll_interval_ns);
+    timer->internal_silent = true;
+    EventLoop *self = this;
+    timer->on_tick = detail::Callback<void()>([self, group]() {
+      self->ScanGroup(group);
+    });
+
+    {
+      pal::LockGuard<pal::Mutex> lk(mu_);
+      const uint32_t tid = next_handle_id_++;
+      if (next_handle_id_ == 0u) next_handle_id_ = 1u;
+      timer->id = tid;
+      TimerEntry **tail = &timers_head_;
+      while (*tail != nullptr) {
+        tail = &((*tail)->next);
+      }
+      *tail = timer;
+      group->scan_timer_handle = EventHandle{tid};
+    }
+  }
+
+  {
+    pal::LockGuard<pal::Mutex> lk(mu_);
+    GroupEntry **tail = &groups_head_;
+    while (*tail != nullptr) {
+      tail = &((*tail)->next);
+    }
+    *tail = group;
+    SignalWakeup();
+  }
+  return EventHandle{assigned_id};
+}
+
 bool EventLoop::Remove(EventHandle handle) noexcept {
   if (!handle.valid()) {
     return false;
@@ -196,6 +458,8 @@ bool EventLoop::Remove(EventHandle handle) noexcept {
 
   WatcherEntry *w_to_delete = nullptr;
   TimerEntry *t_to_delete = nullptr;
+  GroupEntry *g_ext_to_delete = nullptr;
+  GroupEntry *g_loop_to_deactivate = nullptr;
 
   {
     pal::UniqueLock<pal::Mutex> lk(mu_);
@@ -255,6 +519,23 @@ bool EventLoop::Remove(EventHandle handle) noexcept {
         }
       }
     }
+
+    if (!w_to_delete && !t_to_delete) {
+      // Search dynamic groups.
+      for (GroupEntry *g = groups_head_; g != nullptr; g = g->next) {
+        if (g->id == handle.id &&
+            !g->pending_delete.load(std::memory_order_acquire)) {
+          g->pending_delete.store(true, std::memory_order_release);
+          if (on_loop_thread) {
+            g_loop_to_deactivate = g;
+          } else {
+            UnlinkGroupLocked(g);
+            g_ext_to_delete = g;
+          }
+          break;
+        }
+      }
+    }
   }
 
   if (w_to_delete) {
@@ -263,6 +544,27 @@ bool EventLoop::Remove(EventHandle handle) noexcept {
   }
   if (t_to_delete) {
     pal::Delete(t_to_delete);
+    return true;
+  }
+  if (g_ext_to_delete) {
+    DestroyGroup(g_ext_to_delete, /*already_removed_children=*/false);
+    return true;
+  }
+  if (g_loop_to_deactivate) {
+    // Running on the loop thread (likely inside a member callback): deactivate
+    // scan timer and all member watchers immediately; CleanupPendingGroups()
+    // frees member subscribers and user callback right after dispatch finishes.
+    if (g_loop_to_deactivate->scan_timer_handle.valid()) {
+      (void)Remove(g_loop_to_deactivate->scan_timer_handle);
+      g_loop_to_deactivate->scan_timer_handle = EventHandle{};
+    }
+    for (GroupMember *m = g_loop_to_deactivate->members_head; m != nullptr;
+         m = m->next) {
+      if (m->watcher_handle.valid()) {
+        (void)Remove(m->watcher_handle);
+        m->watcher_handle = EventHandle{};
+      }
+    }
     return true;
   }
 
@@ -397,7 +699,9 @@ size_t EventLoop::DispatchTimers(uint32_t round_epoch) noexcept {
     target->next_fire_ns = AddSatU64(target->next_fire_ns, step);
 
     target->on_tick();
-    ++dispatched;
+    if (!target->internal_silent) {
+      ++dispatched;
+    }
 
     TimerEntry *deferred_delete = nullptr;
     {
@@ -468,6 +772,30 @@ umx_err EventLoop::RunOnce(int64_t timeout_ns,
     size_t dispatched = 0u;
     dispatched += DispatchWatchers(round_epoch);
     dispatched += DispatchTimers(round_epoch);
+
+    // If an internal group rescan timer just attached newly discovered members,
+    // immediately check them once so buffered/TransientLocal data dispatches now.
+    bool any_new_group_members = false;
+    {
+      pal::LockGuard<pal::Mutex> lk(mu_);
+      for (GroupEntry *g = groups_head_; g != nullptr; g = g->next) {
+        if (g->discovered_any_last_scan) {
+          g->discovered_any_last_scan = false;
+          any_new_group_members = true;
+        }
+      }
+      if (any_new_group_members) {
+        round_epoch = ++dispatch_epoch_;
+        if (round_epoch == 0u) {
+          round_epoch = ++dispatch_epoch_;
+        }
+      }
+    }
+    if (any_new_group_members) {
+      dispatched += DispatchWatchers(round_epoch);
+    }
+
+    CleanupPendingGroups();
 
     if (dispatched > 0u) {
       if (dispatched_out) {

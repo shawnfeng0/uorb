@@ -303,6 +303,14 @@ uint64_t umx_sub_dropped_count(const umx_sub_t *sub) {
   return sub ? sub->impl.dropped_count() : 0u;
 }
 
+void umx_sub_set_max_age_ns(umx_sub_t *sub, uint64_t max_age_ns) {
+  if (sub) sub->impl.SetMaxAgeNs(max_age_ns);
+}
+
+uint64_t umx_sub_expired_count(const umx_sub_t *sub) {
+  return sub ? sub->impl.expired_count() : 0u;
+}
+
 // ============================================================================
 // Variable-Length Zero-Copy Bytes Pub/Sub
 // ============================================================================
@@ -452,6 +460,14 @@ uint64_t umx_bytes_sub_dropped_count(const umx_bytes_sub_t *sub) {
   return sub ? sub->impl.dropped_count() : 0u;
 }
 
+void umx_bytes_sub_set_max_age_ns(umx_bytes_sub_t *sub, uint64_t max_age_ns) {
+  if (sub) sub->impl.SetMaxAgeNs(max_age_ns);
+}
+
+uint64_t umx_bytes_sub_expired_count(const umx_bytes_sub_t *sub) {
+  return sub ? sub->impl.expired_count() : 0u;
+}
+
 // ============================================================================
 // Type-Erased Raw Subscriber
 // ============================================================================
@@ -510,6 +526,14 @@ umx_err umx_raw_sub_take(umx_raw_sub_t *sub, void *dst, uint32_t dst_cap,
     CopyMetaToC(m, meta_out);
   }
   return rc;
+}
+
+void umx_raw_sub_set_max_age_ns(umx_raw_sub_t *sub, uint64_t max_age_ns) {
+  if (sub) sub->impl.SetMaxAgeNs(max_age_ns);
+}
+
+uint64_t umx_raw_sub_expired_count(const umx_raw_sub_t *sub) {
+  return sub ? sub->impl.expired_count() : 0u;
 }
 
 }  // extern "C"

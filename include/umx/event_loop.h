@@ -39,6 +39,12 @@ struct EventHandle {
   bool operator!=(const EventHandle &rhs) const noexcept { return id != rhs.id; }
 };
 
+struct GroupWatchOptions {
+  ConsumePolicy policy{ConsumePolicy::kSequential};
+  uint64_t poll_interval_ns{200ULL * pal::kNsPerMs};  ///< 0 => scan once at attach only
+  uint64_t max_age_ns{0u};                            ///< Optional Lifespan per member
+};
+
 namespace detail {
 
 /// Lightweight move-only callable container with 32-byte inline SBO.
@@ -244,6 +250,207 @@ struct RawSubDispatch {
   }
 };
 
+// SFINAE dispatch helpers for EventLoop::OnGroupData / OnGroupRawData.
+template <typename Fn, typename T>
+auto InvokeGroupTypedCbImpl(Fn &fn, const char *key, const T &msg,
+                            const SampleMeta &meta, int)
+    -> decltype(fn(key, msg, meta), void()) {
+  fn(key, msg, meta);
+}
+
+template <typename Fn, typename T>
+void InvokeGroupTypedCbImpl(Fn &fn, const char *key, const T &msg,
+                            const SampleMeta & /*meta*/, long) {
+  fn(key, msg);
+}
+
+template <typename Fn>
+auto InvokeGroupBytesCbImpl(Fn &fn, const char *key, BytesView &view, int)
+    -> decltype(fn(key, view, view.meta()), void()) {
+  fn(key, view, view.meta());
+}
+
+template <typename Fn>
+void InvokeGroupBytesCbImpl(Fn &fn, const char *key, BytesView &view, long) {
+  fn(key, static_cast<BytesView &&>(view));
+}
+
+template <typename Fn>
+auto InvokeGroupRawCbImpl(Fn &fn, const char * /*topic*/, RawSubscriber &sub,
+                          int) -> decltype(fn(sub.Info(), sub), void()) {
+  const TopicInfo info = sub.Info();
+  fn(info, sub);
+}
+
+template <typename Fn>
+void InvokeGroupRawCbImpl(Fn &fn, const char *topic, RawSubscriber &sub, long) {
+  fn(topic, sub);
+}
+
+template <typename Obj>
+void DestroyPalObject(void *p) {
+  pal::Delete(static_cast<Obj *>(p));
+}
+
+struct GroupMemberAttach {
+  void *owned_sub{nullptr};
+  void (*destroy_sub)(void *){nullptr};
+  WaitChannelItem wait_item{};
+  Callback<int()> dispatch{};
+};
+
+using GroupAttachCb = Callback<bool(const TopicInfo &, const char *,
+                                    const char *, GroupMemberAttach *)>;
+
+template <typename T, typename Fn>
+struct GroupTypedMemberDispatch {
+  Subscriber<T> *sub;
+  const char *key;
+  Fn *fn;
+
+  int operator()() {
+    T msg{};
+    SampleMeta meta{};
+    if (sub->TryTake(&msg, &meta) != UMX_OK) {
+      return 0;
+    }
+    InvokeGroupTypedCbImpl(*fn, key, msg, meta, 0);
+    return 1;
+  }
+};
+
+template <typename Fn>
+struct GroupBytesMemberDispatch {
+  RawSubscriber *sub;
+  const char *key;
+  Fn *fn;
+
+  int operator()() {
+    BytesView view;
+    if (sub->TryTakeView(&view) != UMX_OK) {
+      return 0;
+    }
+    InvokeGroupBytesCbImpl(*fn, key, view, 0);
+    return 1;
+  }
+};
+
+template <typename Fn>
+struct GroupRawMemberDispatch {
+  RawSubscriber *sub;
+  const char *topic;
+  Fn *fn;
+
+  int operator()() {
+    if (!sub->HasData()) {
+      return 0;
+    }
+    InvokeGroupRawCbImpl(*fn, topic, *sub, 0);
+    return 2;
+  }
+};
+
+template <typename T, typename Fn>
+struct GroupTypedAttacher {
+  Node *node;
+  uint32_t expected_hash;
+  ConsumePolicy policy;
+  uint64_t max_age_ns;
+  Fn *fn;
+
+  bool operator()(const TopicInfo &info, const char * /*full_topic*/,
+                  const char *key, GroupMemberAttach *out) const {
+    if (info.mode != ChannelMode::kInline || info.payload_size != sizeof(T)) {
+      return false;
+    }
+    if (expected_hash != 0u && info.type_hash != expected_hash) {
+      return false;
+    }
+    TopicQos q{};
+    q.queue_depth = info.queue_depth;
+    q.overflow = info.overflow;
+    q.durability = info.durability;
+    q.scope = info.scope;
+    q.encoding = info.encoding;
+
+    Topic<T> concrete(info.topic, q,
+                      expected_hash != 0u ? expected_hash : info.type_hash);
+    Subscriber<T> sub = node->Subscribe(concrete, policy);
+    if (!sub) return false;
+    if (max_age_ns > 0u) sub.SetMaxAgeNs(max_age_ns);
+
+    auto *owned = pal::New<Subscriber<T>>(static_cast<Subscriber<T> &&>(sub));
+    if (!owned) return false;
+
+    out->owned_sub = owned;
+    out->destroy_sub = &DestroyPalObject<Subscriber<T>>;
+    out->wait_item = owned->MakeWaitItem();
+    out->dispatch = Callback<int()>(
+        GroupTypedMemberDispatch<T, Fn>{owned, key, fn});
+    return out->dispatch.valid();
+  }
+};
+
+template <typename Fn>
+struct GroupBytesAttacher {
+  Node *node;
+  uint32_t expected_hash;
+  ConsumePolicy policy;
+  uint64_t max_age_ns;
+  Fn *fn;
+
+  bool operator()(const TopicInfo &info, const char * /*full_topic*/,
+                  const char *key, GroupMemberAttach *out) const {
+    if (info.mode != ChannelMode::kZeroCopy) {
+      return false;
+    }
+    if (expected_hash != 0u && info.type_hash != expected_hash) {
+      return false;
+    }
+    RawSubscriber sub = node->SubscribeRaw(info.topic, policy);
+    if (!sub) return false;
+    if (max_age_ns > 0u) sub.SetMaxAgeNs(max_age_ns);
+
+    auto *owned = pal::New<RawSubscriber>(static_cast<RawSubscriber &&>(sub));
+    if (!owned) return false;
+
+    out->owned_sub = owned;
+    out->destroy_sub = &DestroyPalObject<RawSubscriber>;
+    out->wait_item = owned->MakeWaitItem();
+    out->dispatch = Callback<int()>(GroupBytesMemberDispatch<Fn>{owned, key, fn});
+    return out->dispatch.valid();
+  }
+};
+
+template <typename Fn>
+struct GroupRawAttacher {
+  Node *node;
+  ConsumePolicy policy;
+  uint64_t max_age_ns;
+  bool exportable_only;
+  Fn *fn;
+
+  bool operator()(const TopicInfo &info, const char *full_topic,
+                  const char * /*key*/, GroupMemberAttach *out) const {
+    if (exportable_only && info.scope != Scope::kExportable) {
+      return false;
+    }
+    RawSubscriber sub = node->SubscribeRaw(info.topic, policy);
+    if (!sub) return false;
+    if (max_age_ns > 0u) sub.SetMaxAgeNs(max_age_ns);
+
+    auto *owned = pal::New<RawSubscriber>(static_cast<RawSubscriber &&>(sub));
+    if (!owned) return false;
+
+    out->owned_sub = owned;
+    out->destroy_sub = &DestroyPalObject<RawSubscriber>;
+    out->wait_item = owned->MakeWaitItem();
+    out->dispatch =
+        Callback<int()>(GroupRawMemberDispatch<Fn>{owned, full_topic, fn});
+    return out->dispatch.valid();
+  }
+};
+
 }  // namespace detail
 
 // ============================================================================
@@ -346,6 +553,66 @@ class EventLoop {
     return AddTimer(period_ns, std::move(cb));
   }
 
+  // ---- 4. Dynamic Hot-Discovery Group Subscription: OnGroupData ----
+
+  /// Dynamically discover and aggregate all sub-topics under `group.prefix`.
+  /// Immediately attaches currently existing members and rescans every
+  /// `opts.poll_interval_ns` on the EventLoop thread (zero background threads).
+  /// Callback receives `(const char *key, const T &msg)` or
+  /// `(const char *key, const T &msg, const SampleMeta &meta)`.
+  template <typename T, typename Fn>
+  EventHandle OnGroupData(
+      Node &node, const TopicGroup<T> &group, Fn &&on_data,
+      const GroupWatchOptions &opts = GroupWatchOptions{}) noexcept {
+    if (!node.valid() || !group.prefix) return EventHandle{};
+    using Decayed = typename std::decay<Fn>::type;
+    auto *cb_storage = pal::New<Decayed>(std::forward<Fn>(on_data));
+    if (!cb_storage) return EventHandle{};
+    detail::GroupAttachCb attach(detail::GroupTypedAttacher<T, Decayed>{
+        &node, group.type_hash, opts.policy, opts.max_age_ns, cb_storage});
+    return AddGroup(&node, group.prefix, opts.poll_interval_ns,
+                    std::move(attach), cb_storage,
+                    &detail::DestroyPalObject<Decayed>);
+  }
+
+  /// Dynamically discover and aggregate variable-length zero-copy sub-topics
+  /// under `group.prefix`. Callback receives `(const char *key, const BytesView &)`
+  /// (or `BytesView &&`, or 3-arg with `const SampleMeta &`).
+  template <typename Fn>
+  EventHandle OnGroupData(
+      Node &node, const BytesTopicGroup &group, Fn &&on_data,
+      const GroupWatchOptions &opts = GroupWatchOptions{}) noexcept {
+    if (!node.valid() || !group.prefix) return EventHandle{};
+    using Decayed = typename std::decay<Fn>::type;
+    auto *cb_storage = pal::New<Decayed>(std::forward<Fn>(on_data));
+    if (!cb_storage) return EventHandle{};
+    detail::GroupAttachCb attach(detail::GroupBytesAttacher<Decayed>{
+        &node, group.type_hash, opts.policy, opts.max_age_ns, cb_storage});
+    return AddGroup(&node, group.prefix, opts.poll_interval_ns,
+                    std::move(attach), cb_storage,
+                    &detail::DestroyPalObject<Decayed>);
+  }
+
+  /// Dynamically discover and aggregate type-erased Raw topics under `prefix`
+  /// (nullptr or "/" matches all topics in `node`'s domain).
+  /// Callback receives `(const char *topic, RawSubscriber &)` or
+  /// `(const TopicInfo &, RawSubscriber &)`.
+  template <typename Fn>
+  EventHandle OnGroupRawData(
+      Node &node, const char *prefix, Fn &&on_data,
+      const GroupWatchOptions &opts = GroupWatchOptions{},
+      bool exportable_only = false) noexcept {
+    if (!node.valid()) return EventHandle{};
+    using Decayed = typename std::decay<Fn>::type;
+    auto *cb_storage = pal::New<Decayed>(std::forward<Fn>(on_data));
+    if (!cb_storage) return EventHandle{};
+    detail::GroupAttachCb attach(detail::GroupRawAttacher<Decayed>{
+        &node, opts.policy, opts.max_age_ns, exportable_only, cb_storage});
+    return AddGroup(&node, prefix ? prefix : "/", opts.poll_interval_ns,
+                    std::move(attach), cb_storage,
+                    &detail::DestroyPalObject<Decayed>);
+  }
+
   /// Remove a previously registered watcher or periodic timer.
   /// Safe to call both from inside a callback (deferred deletion, zero deadlock)
   /// and from an external thread while Run() is executing (synchronously waits
@@ -376,6 +643,8 @@ class EventLoop {
  private:
   struct WatcherEntry;
   struct TimerEntry;
+  struct GroupMember;
+  struct GroupEntry;
 
   static bool WakeupPred(void *ctx) noexcept;
 
@@ -386,8 +655,16 @@ class EventLoop {
                          detail::Callback<void()> &&on_timeout) noexcept;
   EventHandle AddTimer(uint64_t period_ns,
                        detail::Callback<void()> &&on_tick) noexcept;
+  EventHandle AddGroup(Node *node, const char *prefix,
+                       uint64_t poll_interval_ns,
+                       detail::GroupAttachCb &&attach_cb, void *user_cb_ptr,
+                       void (*destroy_user_cb)(void *)) noexcept;
+  void ScanGroup(GroupEntry *group) noexcept;
+  void DestroyGroup(GroupEntry *group, bool already_removed_children) noexcept;
+  void CleanupPendingGroups() noexcept;
   void UnlinkWatcherLocked(WatcherEntry *target) noexcept;
   void UnlinkTimerLocked(TimerEntry *target) noexcept;
+  void UnlinkGroupLocked(GroupEntry *target) noexcept;
   size_t DispatchWatchers(uint32_t round_epoch) noexcept;
   size_t DispatchTimers(uint32_t round_epoch) noexcept;
 
@@ -407,6 +684,7 @@ class EventLoop {
   size_t watcher_count_{0u};
   WatcherEntry *watchers_head_{nullptr};
   TimerEntry *timers_head_{nullptr};
+  GroupEntry *groups_head_{nullptr};
 };
 
 // ============================================================================
@@ -477,6 +755,29 @@ class AsyncDispatcher {
   template <typename Fn>
   EventHandle AddPeriodic(uint64_t period_ns, Fn &&on_tick) noexcept {
     return loop_.AddPeriodic(period_ns, std::forward<Fn>(on_tick));
+  }
+
+  template <typename T, typename Fn>
+  EventHandle OnGroupData(
+      Node &node, const TopicGroup<T> &group, Fn &&on_data,
+      const GroupWatchOptions &opts = GroupWatchOptions{}) noexcept {
+    return loop_.OnGroupData(node, group, std::forward<Fn>(on_data), opts);
+  }
+
+  template <typename Fn>
+  EventHandle OnGroupData(
+      Node &node, const BytesTopicGroup &group, Fn &&on_data,
+      const GroupWatchOptions &opts = GroupWatchOptions{}) noexcept {
+    return loop_.OnGroupData(node, group, std::forward<Fn>(on_data), opts);
+  }
+
+  template <typename Fn>
+  EventHandle OnGroupRawData(
+      Node &node, const char *prefix, Fn &&on_data,
+      const GroupWatchOptions &opts = GroupWatchOptions{},
+      bool exportable_only = false) noexcept {
+    return loop_.OnGroupRawData(node, prefix, std::forward<Fn>(on_data), opts,
+                                exportable_only);
   }
 
   bool Remove(EventHandle handle) noexcept { return loop_.Remove(handle); }

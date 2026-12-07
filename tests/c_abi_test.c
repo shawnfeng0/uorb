@@ -118,6 +118,18 @@ int main(void) {
   C_CHECK(meta.flags == UMX_FLAG_KEYFRAME);
   C_CHECK(meta.payload_len == sizeof(c_vel_t));
   C_CHECK(umx_sub_dropped_count(sub) == 0u);
+  C_CHECK(umx_sub_expired_count(sub) == 0u);
+
+  /* Lifespan (max_age_ns) check via C11 ABI: 1 ns max_age expires old sample */
+  umx_sub_set_max_age_ns(sub, 1ULL);
+  C_CHECK(umx_pub_publish(pub, &in_vel, (uint32_t)sizeof(in_vel), 9002ULL,
+                          UMX_FLAG_NONE) == UMX_OK);
+  for (volatile int spin = 0; spin < 20000; ++spin) {
+  }
+  C_CHECK(umx_sub_try_take(sub, &out_vel, (uint32_t)sizeof(out_vel), NULL) ==
+          UMX_ERR_EMPTY);
+  C_CHECK(umx_sub_expired_count(sub) == 1u);
+  umx_sub_set_max_age_ns(sub, 0ULL);
 
   /* 4. Variable-length zero-copy Bytes Pub/Sub with Loan + Shrink-on-Send */
   umx_bytes_qos_t bqos;

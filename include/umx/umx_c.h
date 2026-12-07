@@ -140,6 +140,8 @@ umx_err umx_sub_try_take(umx_sub_t *sub, void *dst, uint32_t dst_cap,
 umx_err umx_sub_take(umx_sub_t *sub, void *dst, uint32_t dst_cap,
                      int64_t timeout_ns, umx_sample_meta_t *meta_out);
 uint64_t umx_sub_dropped_count(const umx_sub_t *sub);
+void umx_sub_set_max_age_ns(umx_sub_t *sub, uint64_t max_age_ns);
+uint64_t umx_sub_expired_count(const umx_sub_t *sub);
 
 // ============================================================================
 // Variable-Length Zero-Copy Bytes Pub/Sub (ZeroCopyRing)
@@ -176,6 +178,8 @@ void umx_sample_view_meta(const umx_sample_view_t *view,
                           umx_sample_meta_t *meta_out);
 void umx_sample_view_release(umx_sample_view_t *view);
 uint64_t umx_bytes_sub_dropped_count(const umx_bytes_sub_t *sub);
+void umx_bytes_sub_set_max_age_ns(umx_bytes_sub_t *sub, uint64_t max_age_ns);
+uint64_t umx_bytes_sub_expired_count(const umx_bytes_sub_t *sub);
 
 // ============================================================================
 // Type-Erased Raw Subscriber (Auto-Detects InlineRing vs ZeroCopyRing)
@@ -192,6 +196,8 @@ umx_err umx_raw_sub_try_take(umx_raw_sub_t *sub, void *dst, uint32_t dst_cap,
                              umx_sample_meta_t *meta_out);
 umx_err umx_raw_sub_take(umx_raw_sub_t *sub, void *dst, uint32_t dst_cap,
                          int64_t timeout_ns, umx_sample_meta_t *meta_out);
+void umx_raw_sub_set_max_age_ns(umx_raw_sub_t *sub, uint64_t max_age_ns);
+uint64_t umx_raw_sub_expired_count(const umx_raw_sub_t *sub);
 
 #ifdef __cplusplus
 }  // extern "C"

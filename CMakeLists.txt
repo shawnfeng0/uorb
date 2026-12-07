@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.10)
-project(umx VERSION 0.1.0 LANGUAGES C CXX)
+project(umx VERSION 0.2.0 LANGUAGES C CXX)
 
 include(cmake/policy.cmake)
 use_cmake_policy()
@@ -83,6 +83,7 @@ if (UMX_BUILD_TESTS)
         tests/wake_test.cc
         tests/node_test.cc
         tests/event_loop_test.cc
+        tests/v02_group_lifespan_test.cc
     )
     if (UMX_ENABLE_SHM)
         list(APPEND UMX_TEST_SOURCES tests/shm_region_test.cc)

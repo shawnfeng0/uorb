@@ -245,8 +245,12 @@ class Subscriber {
   Subscriber(Subscriber &&other) noexcept
       : backing_(other.backing_),
         reader_(static_cast<InlineReader &&>(other.reader_)),
+        max_age_ns_(other.max_age_ns_),
+        expired_count_(other.expired_count_),
         err_(other.err_) {
     other.backing_ = nullptr;
+    other.max_age_ns_ = 0u;
+    other.expired_count_ = 0u;
     other.err_ = UMX_ERR_INVALID;
   }
 
@@ -255,8 +259,12 @@ class Subscriber {
       Close();
       backing_ = other.backing_;
       reader_ = static_cast<InlineReader &&>(other.reader_);
+      max_age_ns_ = other.max_age_ns_;
+      expired_count_ = other.expired_count_;
       err_ = other.err_;
       other.backing_ = nullptr;
+      other.max_age_ns_ = 0u;
+      other.expired_count_ = 0u;
       other.err_ = UMX_ERR_INVALID;
     }
     return *this;
@@ -274,6 +282,13 @@ class Subscriber {
     }
   }
 
+  /// Configure optional message lifespan (max age from SampleMeta::published_ns).
+  /// 0 disables lifespan filtering (default). Stale samples are skipped and counted
+  /// in `expired_count()`.
+  void SetMaxAgeNs(uint64_t max_age_ns) noexcept { max_age_ns_ = max_age_ns; }
+  uint64_t max_age_ns() const noexcept { return max_age_ns_; }
+  uint64_t expired_count() const noexcept { return expired_count_; }
+
   bool HasData() const noexcept { return valid() && reader_.HasData(); }
 
   umx_err WaitForData(int64_t timeout_ns,
@@ -284,7 +299,22 @@ class Subscriber {
 
   umx_err TryTake(T *out, SampleMeta *meta_out = nullptr) noexcept {
     if (!valid() || !out) return UMX_ERR_INVALID;
-    return reader_.TryTake(out, meta_out);
+    for (;;) {
+      SampleMeta m{};
+      const umx_err rc = reader_.TryTake(out, &m);
+      if (rc != UMX_OK) return rc;
+      if (max_age_ns_ > 0u) {
+        const uint64_t now = pal::MonotonicTimeNs();
+        if (now > m.published_ns && (now - m.published_ns) > max_age_ns_) {
+          ++expired_count_;
+          continue;
+        }
+      }
+      if (meta_out) {
+        *meta_out = m;
+      }
+      return UMX_OK;
+    }
   }
 
   umx_err Take(T *out, int64_t timeout_ns = -1, SampleMeta *meta_out = nullptr,
@@ -296,7 +326,7 @@ class Subscriber {
             ? (pal::MonotonicTimeNs() + static_cast<uint64_t>(timeout_ns))
             : 0u;
     for (;;) {
-      const umx_err rc = reader_.TryTake(out, meta_out);
+      const umx_err rc = TryTake(out, meta_out);
       if (rc != UMX_ERR_EMPTY) {
         return rc;
       }
@@ -334,6 +364,8 @@ class Subscriber {
 
   detail::ChannelBacking *backing_{nullptr};
   InlineReader reader_{};
+  uint64_t max_age_ns_{0u};
+  uint64_t expired_count_{0u};
   umx_err err_{UMX_ERR_INVALID};
 };
 
@@ -481,6 +513,12 @@ class BytesSubscriber {
 
   void Close() noexcept;
 
+  /// Configure optional message lifespan (max age from SampleMeta::published_ns).
+  /// 0 disables lifespan filtering (default).
+  void SetMaxAgeNs(uint64_t max_age_ns) noexcept { max_age_ns_ = max_age_ns; }
+  uint64_t max_age_ns() const noexcept { return max_age_ns_; }
+  uint64_t expired_count() const noexcept { return expired_count_; }
+
   bool HasData() const noexcept { return valid() && reader_.HasData(); }
   umx_err WaitForData(int64_t timeout_ns,
                       const std::atomic<bool> *cancel = nullptr) const noexcept;
@@ -518,6 +556,8 @@ class BytesSubscriber {
 
   detail::ChannelBacking *backing_{nullptr};
   ZeroCopyReader reader_{};
+  uint64_t max_age_ns_{0u};
+  uint64_t expired_count_{0u};
   umx_err err_{UMX_ERR_INVALID};
 };
 
@@ -580,6 +620,12 @@ class RawSubscriber {
 
   void Close() noexcept;
 
+  /// Configure optional message lifespan (max age from SampleMeta::published_ns).
+  /// 0 disables lifespan filtering (default).
+  void SetMaxAgeNs(uint64_t max_age_ns) noexcept { max_age_ns_ = max_age_ns; }
+  uint64_t max_age_ns() const noexcept { return max_age_ns_; }
+  uint64_t expired_count() const noexcept { return expired_count_; }
+
   ChannelMode mode() const noexcept;
   const ChannelContractHeader *contract() const noexcept;
   TopicInfo Info() const noexcept;
@@ -615,6 +661,8 @@ class RawSubscriber {
   ChannelMode mode_{ChannelMode::kInline};
   InlineReader inline_reader_{};
   ZeroCopyReader zc_reader_{};
+  uint64_t max_age_ns_{0u};
+  uint64_t expired_count_{0u};
   umx_err err_{UMX_ERR_INVALID};
 };
 
