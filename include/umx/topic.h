@@ -173,6 +173,7 @@ struct TopicQos {
   Durability durability{Durability::kTransientLocal};
   Scope scope{Scope::kMachine};
   Encoding encoding{Encoding::kRawPod};
+  RetentionPolicy retention{RetentionPolicy::kDefault};
 };
 
 struct BytesTopicQos {
@@ -185,6 +186,7 @@ struct BytesTopicQos {
   Durability durability{Durability::kTransientLocal};
   Scope scope{Scope::kMachine};
   Encoding encoding{Encoding::kRawBytes};
+  RetentionPolicy retention{RetentionPolicy::kDefault};
 };
 
 // ============================================================================

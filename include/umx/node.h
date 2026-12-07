@@ -48,6 +48,7 @@ struct TopicInfo {
   Encoding encoding{Encoding::kRawPod};
   OverflowPolicy overflow{OverflowPolicy::kOverwriteOldest};
   Durability durability{Durability::kTransientLocal};
+  RetentionPolicy retention{RetentionPolicy::kDefault};
   uint32_t type_hash{0u};
   uint32_t payload_size{0u};
   uint32_t queue_depth{0u};
@@ -70,6 +71,7 @@ struct RawChannelConfig {
   Durability durability{Durability::kTransientLocal};
   Scope scope{Scope::kMachine};
   Encoding encoding{Encoding::kRawBytes};
+  RetentionPolicy retention{RetentionPolicy::kDefault};
 };
 
 // ============================================================================
@@ -351,6 +353,8 @@ class Subscriber {
   uint64_t dropped_count() const noexcept {
     return valid() ? reader_.dropped_count() : 0u;
   }
+  uint32_t group_id() const noexcept { return valid() ? reader_.group_id() : 0u; }
+  bool is_strict() const noexcept { return valid() && reader_.is_strict(); }
 
   WaitChannelItem MakeWaitItem() const noexcept {
     return valid() ? reader_.MakeWaitItem() : WaitChannelItem{};
@@ -544,6 +548,8 @@ class BytesSubscriber {
   uint64_t dropped_count() const noexcept {
     return valid() ? reader_.dropped_count() : 0u;
   }
+  uint32_t group_id() const noexcept { return valid() ? reader_.group_id() : 0u; }
+  bool is_strict() const noexcept { return valid() && reader_.is_strict(); }
 
   WaitChannelItem MakeWaitItem() const noexcept {
     return valid() ? reader_.MakeWaitItem() : WaitChannelItem{};
@@ -711,8 +717,15 @@ class Node {
   Subscriber<T> Subscribe(
       const Topic<T> &topic,
       ConsumePolicy policy = ConsumePolicy::kSequential) noexcept {
-    return SubscribeTypedImpl<T>(topic.path, topic.qos, topic.type_hash,
-                                 policy);
+    SubscribeOptions opts{};
+    opts.consume = policy;
+    return SubscribeTypedImpl<T>(topic.path, topic.qos, topic.type_hash, opts);
+  }
+
+  template <typename T>
+  Subscriber<T> Subscribe(const Topic<T> &topic,
+                          const SubscribeOptions &opts) noexcept {
+    return SubscribeTypedImpl<T>(topic.path, topic.qos, topic.type_hash, opts);
   }
 
   template <typename T>
@@ -720,15 +733,33 @@ class Node {
       const BoundTopic<T> &topic,
       ConsumePolicy policy = ConsumePolicy::kSequential) noexcept {
     if (!topic.path.valid()) return Subscriber<T>(UMX_ERR_INVALID);
+    SubscribeOptions opts{};
+    opts.consume = policy;
     return SubscribeTypedImpl<T>(topic.c_str(), topic.qos, topic.type_hash,
-                                 policy);
+                                 opts);
+  }
+
+  template <typename T>
+  Subscriber<T> Subscribe(const BoundTopic<T> &topic,
+                          const SubscribeOptions &opts) noexcept {
+    if (!topic.path.valid()) return Subscriber<T>(UMX_ERR_INVALID);
+    return SubscribeTypedImpl<T>(topic.c_str(), topic.qos, topic.type_hash,
+                                 opts);
   }
 
   template <typename T>
   Subscriber<T> Subscribe(
       const char *path, TopicQos qos = TopicQos{},
       ConsumePolicy policy = ConsumePolicy::kSequential) noexcept {
-    return SubscribeTypedImpl<T>(path, qos, TypeHash<T>(), policy);
+    SubscribeOptions opts{};
+    opts.consume = policy;
+    return SubscribeTypedImpl<T>(path, qos, TypeHash<T>(), opts);
+  }
+
+  template <typename T>
+  Subscriber<T> Subscribe(const char *path, TopicQos qos,
+                          const SubscribeOptions &opts) noexcept {
+    return SubscribeTypedImpl<T>(path, qos, TypeHash<T>(), opts);
   }
 
   // ---- Variable-Length / Zero-Copy Bytes Pub/Sub (ZeroCopyRing) ----
@@ -749,20 +780,43 @@ class Node {
   BytesSubscriber SubscribeBytes(
       const BytesTopic &topic,
       ConsumePolicy policy = ConsumePolicy::kSequential) noexcept {
-    return SubscribeBytes(topic.path, topic.qos, topic.type_hash, policy);
+    SubscribeOptions opts{};
+    opts.consume = policy;
+    return SubscribeBytes(topic.path, topic.qos, topic.type_hash, opts);
+  }
+
+  BytesSubscriber SubscribeBytes(const BytesTopic &topic,
+                                 const SubscribeOptions &opts) noexcept {
+    return SubscribeBytes(topic.path, topic.qos, topic.type_hash, opts);
   }
 
   BytesSubscriber SubscribeBytes(
       const BoundBytesTopic &topic,
       ConsumePolicy policy = ConsumePolicy::kSequential) noexcept {
     if (!topic.path.valid()) return BytesSubscriber(UMX_ERR_INVALID);
-    return SubscribeBytes(topic.c_str(), topic.qos, topic.type_hash, policy);
+    SubscribeOptions opts{};
+    opts.consume = policy;
+    return SubscribeBytes(topic.c_str(), topic.qos, topic.type_hash, opts);
+  }
+
+  BytesSubscriber SubscribeBytes(const BoundBytesTopic &topic,
+                                 const SubscribeOptions &opts) noexcept {
+    if (!topic.path.valid()) return BytesSubscriber(UMX_ERR_INVALID);
+    return SubscribeBytes(topic.c_str(), topic.qos, topic.type_hash, opts);
   }
 
   BytesSubscriber SubscribeBytes(
       const char *path, BytesTopicQos qos = BytesTopicQos{},
       uint32_t type_hash = 0u,
-      ConsumePolicy policy = ConsumePolicy::kSequential) noexcept;
+      ConsumePolicy policy = ConsumePolicy::kSequential) noexcept {
+    SubscribeOptions opts{};
+    opts.consume = policy;
+    return SubscribeBytes(path, qos, type_hash, opts);
+  }
+
+  BytesSubscriber SubscribeBytes(const char *path, BytesTopicQos qos,
+                                 uint32_t type_hash,
+                                 const SubscribeOptions &opts) noexcept;
 
   // ---- Type-Erased Raw Pub/Sub (For Bridges & Tools) ----
 
@@ -772,13 +826,27 @@ class Node {
   /// Open an existing topic without knowing its type or channel mode.
   RawSubscriber SubscribeRaw(
       const char *path,
-      ConsumePolicy policy = ConsumePolicy::kSequential) noexcept;
+      ConsumePolicy policy = ConsumePolicy::kSequential) noexcept {
+    SubscribeOptions opts{};
+    opts.consume = policy;
+    return SubscribeRaw(path, opts);
+  }
+
+  RawSubscriber SubscribeRaw(const char *path,
+                             const SubscribeOptions &opts) noexcept;
 
   /// Open or create a typed-erased topic with explicit raw config (supports
   /// subscriber-first startup).
   RawSubscriber SubscribeRaw(
       const char *path, const RawChannelConfig &cfg,
-      ConsumePolicy policy = ConsumePolicy::kSequential) noexcept;
+      ConsumePolicy policy = ConsumePolicy::kSequential) noexcept {
+    SubscribeOptions opts{};
+    opts.consume = policy;
+    return SubscribeRaw(path, cfg, opts);
+  }
+
+  RawSubscriber SubscribeRaw(const char *path, const RawChannelConfig &cfg,
+                             const SubscribeOptions &opts) noexcept;
 
   // ---- Static Zero-Heap Buffer Registration (MCU / RTOS Mode) ----
 
@@ -822,6 +890,7 @@ class Node {
     cfg.durability = qos.durability;
     cfg.scope = qos.scope;
     cfg.encoding = qos.encoding;
+    cfg.retention = qos.retention;
 
     detail::ChannelBacking *backing = nullptr;
     const umx_err rc = OpenOrCreateInlineBacking(path, cfg, &backing);
@@ -840,7 +909,7 @@ class Node {
   template <typename T>
   Subscriber<T> SubscribeTypedImpl(const char *path, const TopicQos &qos,
                                    uint32_t type_hash,
-                                   ConsumePolicy policy) noexcept {
+                                   const SubscribeOptions &opts) noexcept {
     if (!valid()) return Subscriber<T>(err_);
     InlineRingConfig cfg{};
     cfg.type_hash = type_hash;
@@ -851,6 +920,7 @@ class Node {
     cfg.durability = qos.durability;
     cfg.scope = qos.scope;
     cfg.encoding = qos.encoding;
+    cfg.retention = qos.retention;
 
     detail::ChannelBacking *backing = nullptr;
     const umx_err rc = OpenOrCreateInlineBacking(path, cfg, &backing);
@@ -858,7 +928,7 @@ class Node {
 
     InlineReader reader;
     const umx_err brc =
-        reader.Bind(detail::BackingInlineRing(backing), policy);
+        reader.Bind(detail::BackingInlineRing(backing), opts);
     if (brc != UMX_OK) {
       detail::ReleaseBacking(backing);
       return Subscriber<T>(brc);

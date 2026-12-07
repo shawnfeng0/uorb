@@ -75,6 +75,7 @@ void CopyTopicInfoToC(const umx::TopicInfo &src,
   dst->encoding = static_cast<umx_encoding_t>(src.encoding);
   dst->overflow = static_cast<umx_overflow_policy_t>(src.overflow);
   dst->durability = static_cast<umx_durability_t>(src.durability);
+  dst->retention = static_cast<umx_retention_policy_t>(src.retention);
   dst->type_hash = src.type_hash;
   dst->payload_size = src.payload_size;
   dst->queue_depth = src.queue_depth;
@@ -94,6 +95,7 @@ umx::RawChannelConfig MakeInlineRawCfg(const umx_topic_qos_t *qos) noexcept {
   cfg.durability = static_cast<umx::Durability>(qos->durability);
   cfg.scope = static_cast<umx::Scope>(qos->scope);
   cfg.encoding = static_cast<umx::Encoding>(qos->encoding);
+  cfg.retention = static_cast<umx::RetentionPolicy>(qos->retention);
   return cfg;
 }
 
@@ -109,6 +111,18 @@ umx::BytesTopicQos MakeBytesQos(const umx_bytes_qos_t *qos) noexcept {
   out.durability = static_cast<umx::Durability>(qos->durability);
   out.scope = static_cast<umx::Scope>(qos->scope);
   out.encoding = static_cast<umx::Encoding>(qos->encoding);
+  out.retention = static_cast<umx::RetentionPolicy>(qos->retention);
+  return out;
+}
+
+umx::SubscribeOptions MakeSubOptions(const umx_sub_options_t *opts) noexcept {
+  umx::SubscribeOptions out{};
+  if (!opts) return out;
+  out.consume = static_cast<umx::ConsumePolicy>(opts->consume);
+  out.delivery = static_cast<umx::DeliveryMode>(opts->delivery);
+  out.start_pos = static_cast<umx::StartPosition>(opts->start_pos);
+  out.group_id = opts->group_id;
+  out.owner_id = opts->owner_id;
   return out;
 }
 
@@ -166,6 +180,15 @@ void umx_bytes_qos_default(umx_bytes_qos_t *qos) {
   qos->durability = UMX_DURABILITY_TRANSIENT_LOCAL;
   qos->scope = UMX_SCOPE_MACHINE;
   qos->encoding = UMX_ENCODING_RAW_BYTES;
+  qos->retention = UMX_RETENTION_DEFAULT;
+}
+
+void umx_sub_options_default(umx_sub_options_t *opts) {
+  if (!opts) return;
+  ::memset(opts, 0, sizeof(*opts));
+  opts->consume = UMX_CONSUME_SEQUENTIAL;
+  opts->delivery = UMX_DELIVERY_AUTO;
+  opts->start_pos = UMX_START_AUTO;
 }
 
 // ============================================================================
@@ -251,10 +274,19 @@ uint32_t umx_pub_subscriber_count(const umx_pub_t *pub) {
 umx_err umx_sub_create(umx_node_t *node, const char *topic,
                        const umx_topic_qos_t *qos, umx_consume_policy_t policy,
                        umx_sub_t **out_sub) {
+  umx_sub_options_t opts;
+  umx_sub_options_default(&opts);
+  opts.consume = policy;
+  return umx_sub_create_ex(node, topic, qos, &opts, out_sub);
+}
+
+umx_err umx_sub_create_ex(umx_node_t *node, const char *topic,
+                          const umx_topic_qos_t *qos,
+                          const umx_sub_options_t *opts, umx_sub_t **out_sub) {
   if (!node || !topic || !qos || !out_sub) return UMX_ERR_INVALID;
   *out_sub = nullptr;
-  umx::RawSubscriber s = node->impl.SubscribeRaw(
-      topic, MakeInlineRawCfg(qos), static_cast<umx::ConsumePolicy>(policy));
+  umx::RawSubscriber s =
+      node->impl.SubscribeRaw(topic, MakeInlineRawCfg(qos), MakeSubOptions(opts));
   if (!s) return s.error();
   auto *handle =
       umx::pal::New<umx_sub_s>(static_cast<umx::RawSubscriber &&>(s));
@@ -380,11 +412,21 @@ umx_err umx_bytes_sub_create(umx_node_t *node, const char *topic,
                              const umx_bytes_qos_t *qos,
                              umx_consume_policy_t policy,
                              umx_bytes_sub_t **out_sub) {
+  umx_sub_options_t opts;
+  umx_sub_options_default(&opts);
+  opts.consume = policy;
+  return umx_bytes_sub_create_ex(node, topic, qos, &opts, out_sub);
+}
+
+umx_err umx_bytes_sub_create_ex(umx_node_t *node, const char *topic,
+                                const umx_bytes_qos_t *qos,
+                                const umx_sub_options_t *opts,
+                                umx_bytes_sub_t **out_sub) {
   if (!node || !topic || !out_sub) return UMX_ERR_INVALID;
   *out_sub = nullptr;
   const uint32_t th = qos ? qos->type_hash : 0u;
-  umx::BytesSubscriber s = node->impl.SubscribeBytes(
-      topic, MakeBytesQos(qos), th, static_cast<umx::ConsumePolicy>(policy));
+  umx::BytesSubscriber s =
+      node->impl.SubscribeBytes(topic, MakeBytesQos(qos), th, MakeSubOptions(opts));
   if (!s) return s.error();
   auto *handle =
       umx::pal::New<umx_bytes_sub_s>(static_cast<umx::BytesSubscriber &&>(s));
@@ -474,10 +516,18 @@ uint64_t umx_bytes_sub_expired_count(const umx_bytes_sub_t *sub) {
 
 umx_err umx_raw_sub_open(umx_node_t *node, const char *topic,
                          umx_consume_policy_t policy, umx_raw_sub_t **out_sub) {
+  umx_sub_options_t opts;
+  umx_sub_options_default(&opts);
+  opts.consume = policy;
+  return umx_raw_sub_open_ex(node, topic, &opts, out_sub);
+}
+
+umx_err umx_raw_sub_open_ex(umx_node_t *node, const char *topic,
+                            const umx_sub_options_t *opts,
+                            umx_raw_sub_t **out_sub) {
   if (!node || !topic || !out_sub) return UMX_ERR_INVALID;
   *out_sub = nullptr;
-  umx::RawSubscriber s =
-      node->impl.SubscribeRaw(topic, static_cast<umx::ConsumePolicy>(policy));
+  umx::RawSubscriber s = node->impl.SubscribeRaw(topic, MakeSubOptions(opts));
   if (!s) return s.error();
   auto *handle =
       umx::pal::New<umx_raw_sub_s>(static_cast<umx::RawSubscriber &&>(s));

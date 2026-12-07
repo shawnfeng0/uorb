@@ -202,6 +202,51 @@ int main(void) {
   C_CHECK(lctx.saw_vel);
   C_CHECK(lctx.saw_frame);
 
+  /* 7. v0.2 Kafka-style mixed delivery, AtLeastOneConsumed, & consumer groups */
+  umx_topic_qos_t kqos;
+  umx_topic_qos_default(&kqos);
+  kqos.type_hash = h1;
+  kqos.payload_size = sizeof(c_vel_t);
+  kqos.payload_align = 4u;
+  kqos.queue_depth = 2u;
+  kqos.overflow = UMX_OVERFLOW_OVERWRITE_OLDEST;
+  kqos.durability = UMX_DURABILITY_VOLATILE;
+  kqos.retention = UMX_RETENTION_AT_LEAST_ONE;
+  kqos.scope = UMX_SCOPE_PROCESS;
+
+  umx_pub_t *kpub = NULL;
+  C_CHECK(umx_pub_create(node, "/c_test/kafka", &kqos, &kpub) == UMX_OK);
+
+  c_vel_t kv1 = {101u, 1.0f, 2.0f, 0.0f};
+  c_vel_t kv2 = {102u, 3.0f, 4.0f, 0.0f};
+  c_vel_t kv3 = {103u, 5.0f, 6.0f, 0.0f};
+  C_CHECK(umx_pub_publish(kpub, &kv1, sizeof(kv1), 0u, 0u) == UMX_OK);
+  C_CHECK(umx_pub_publish(kpub, &kv2, sizeof(kv2), 0u, 0u) == UMX_OK);
+  C_CHECK(umx_pub_publish(kpub, &kv3, sizeof(kv3), 0u, 0u) == UMX_ERR_FULL);
+
+  umx_sub_options_t gopts;
+  umx_sub_options_default(&gopts);
+  gopts.delivery = UMX_DELIVERY_STRICT;
+  gopts.start_pos = UMX_START_AUTO;
+  gopts.group_id = 55u;
+
+  umx_sub_t *gw1 = NULL;
+  umx_sub_t *gw2 = NULL;
+  C_CHECK(umx_sub_create_ex(node, "/c_test/kafka", &kqos, &gopts, &gw1) == UMX_OK);
+  C_CHECK(umx_sub_create_ex(node, "/c_test/kafka", &kqos, &gopts, &gw2) == UMX_OK);
+
+  c_vel_t kout1, kout2;
+  memset(&kout1, 0, sizeof(kout1));
+  memset(&kout2, 0, sizeof(kout2));
+  C_CHECK(umx_sub_try_take(gw1, &kout1, sizeof(kout1), NULL) == UMX_OK);
+  C_CHECK(umx_sub_try_take(gw2, &kout2, sizeof(kout2), NULL) == UMX_OK);
+  C_CHECK(kout1.seq_id == 101u && kout2.seq_id == 102u);
+  C_CHECK(umx_pub_publish(kpub, &kv3, sizeof(kv3), 0u, 0u) == UMX_OK);
+
+  umx_sub_destroy(gw2);
+  umx_sub_destroy(gw1);
+  umx_pub_destroy(kpub);
+
   /* Teardown */
   umx_raw_sub_destroy(rsub_vel);
   umx_bytes_sub_destroy(bsub);

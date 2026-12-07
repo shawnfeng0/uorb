@@ -55,6 +55,7 @@ typedef struct {
   umx_durability_t durability;
   umx_scope_t scope;
   umx_encoding_t encoding;
+  umx_retention_policy_t retention;
 } umx_topic_qos_t;
 
 typedef struct {
@@ -68,7 +69,16 @@ typedef struct {
   umx_durability_t durability;
   umx_scope_t scope;
   umx_encoding_t encoding;
+  umx_retention_policy_t retention;
 } umx_bytes_qos_t;
+
+typedef struct {
+  umx_consume_policy_t consume;
+  umx_delivery_mode_t delivery;
+  umx_start_position_t start_pos;
+  uint32_t group_id;  /* 0 => broadcast; != 0 => Kafka competing group */
+  uint32_t owner_id;  /* 0 => auto OS PID on SHM builds */
+} umx_sub_options_t;
 
 typedef struct {
   uint32_t seq;
@@ -87,6 +97,7 @@ typedef struct {
   umx_encoding_t encoding;
   umx_overflow_policy_t overflow;
   umx_durability_t durability;
+  umx_retention_policy_t retention;
   uint32_t type_hash;
   uint32_t payload_size;
   uint32_t queue_depth;
@@ -106,6 +117,7 @@ uint32_t umx_type_hash(const char *type_name, uint32_t payload_size,
 void umx_node_options_default(umx_node_options_t *opts);
 void umx_topic_qos_default(umx_topic_qos_t *qos);
 void umx_bytes_qos_default(umx_bytes_qos_t *qos);
+void umx_sub_options_default(umx_sub_options_t *opts);
 
 // ============================================================================
 // Node Lifecycle & Discovery
@@ -132,6 +144,9 @@ uint32_t umx_pub_subscriber_count(const umx_pub_t *pub);
 umx_err umx_sub_create(umx_node_t *node, const char *topic,
                        const umx_topic_qos_t *qos,
                        umx_consume_policy_t policy, umx_sub_t **out_sub);
+umx_err umx_sub_create_ex(umx_node_t *node, const char *topic,
+                          const umx_topic_qos_t *qos,
+                          const umx_sub_options_t *opts, umx_sub_t **out_sub);
 void umx_sub_destroy(umx_sub_t *sub);
 bool umx_sub_has_data(const umx_sub_t *sub);
 umx_err umx_sub_wait(const umx_sub_t *sub, int64_t timeout_ns);
@@ -165,6 +180,10 @@ umx_err umx_bytes_sub_create(umx_node_t *node, const char *topic,
                              const umx_bytes_qos_t *qos,
                              umx_consume_policy_t policy,
                              umx_bytes_sub_t **out_sub);
+umx_err umx_bytes_sub_create_ex(umx_node_t *node, const char *topic,
+                                const umx_bytes_qos_t *qos,
+                                const umx_sub_options_t *opts,
+                                umx_bytes_sub_t **out_sub);
 void umx_bytes_sub_destroy(umx_bytes_sub_t *sub);
 bool umx_bytes_sub_has_data(const umx_bytes_sub_t *sub);
 umx_err umx_bytes_sub_wait(const umx_bytes_sub_t *sub, int64_t timeout_ns);
@@ -188,6 +207,9 @@ uint64_t umx_bytes_sub_expired_count(const umx_bytes_sub_t *sub);
 umx_err umx_raw_sub_open(umx_node_t *node, const char *topic,
                          umx_consume_policy_t policy,
                          umx_raw_sub_t **out_sub);
+umx_err umx_raw_sub_open_ex(umx_node_t *node, const char *topic,
+                            const umx_sub_options_t *opts,
+                            umx_raw_sub_t **out_sub);
 void umx_raw_sub_destroy(umx_raw_sub_t *sub);
 void umx_raw_sub_info(const umx_raw_sub_t *sub, umx_topic_info_t *info_out);
 bool umx_raw_sub_has_data(const umx_raw_sub_t *sub);

@@ -22,6 +22,10 @@ std::atomic<ClockFn> g_clock_hook{nullptr};
 std::atomic<AllocFn> g_alloc_fn{nullptr};
 std::atomic<FreeFn> g_free_fn{nullptr};
 
+// Clamp each OS timedwait call to 24 hours to avoid 32-bit `time_t` overflow
+// on Cortex-M / 32-bit POSIX systems when callers pass INT64_MAX / UINT64_MAX.
+constexpr uint64_t kMaxWaitSliceNs = 86400ULL * kNsPerSec;
+
 uint64_t NativeMonotonicTimeNs() noexcept {
   struct timespec ts = {0, 0};
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -31,6 +35,9 @@ uint64_t NativeMonotonicTimeNs() noexcept {
 
 bool NativeTimedWaitRelativeNs(pthread_cond_t *cond, pthread_mutex_t *mu,
                                uint64_t wait_ns) noexcept {
+  if (wait_ns > kMaxWaitSliceNs) {
+    wait_ns = kMaxWaitSliceNs;
+  }
 #if defined(__APPLE__)
   struct timespec rel_ts;
   rel_ts.tv_sec = static_cast<time_t>(wait_ns / kNsPerSec);
@@ -209,19 +216,23 @@ bool CondVar::WaitUntilNs(Mutex &mu, uint64_t deadline_ns) noexcept {
     return hook() < deadline_ns;
   }
 
-  const uint64_t now = NativeMonotonicTimeNs();
-  if (now >= deadline_ns) {
-    return false;
+  for (;;) {
+    const uint64_t now = NativeMonotonicTimeNs();
+    if (now >= deadline_ns) {
+      return false;
+    }
+    const uint64_t rem = deadline_ns - now;
+    const bool clamped = (rem > kMaxWaitSliceNs);
+    const uint64_t slice_ns = clamped ? kMaxWaitSliceNs : rem;
+    const bool signaled =
+        NativeTimedWaitRelativeNs(&storage_.handle, &mu.storage_.handle, slice_ns);
+    if (signaled) {
+      return true;
+    }
+    if (!clamped) {
+      return NativeMonotonicTimeNs() < deadline_ns;
+    }
   }
-#if defined(__APPLE__)
-  return NativeTimedWaitRelativeNs(&storage_.handle, &mu.storage_.handle,
-                                   deadline_ns - now);
-#else
-  struct timespec abs_ts;
-  abs_ts.tv_sec = static_cast<time_t>(deadline_ns / kNsPerSec);
-  abs_ts.tv_nsec = static_cast<long>(deadline_ns % kNsPerSec);
-  return pthread_cond_timedwait(&storage_.handle, &mu.storage_.handle, &abs_ts) == 0;
-#endif
 }
 
 // ============================================================================

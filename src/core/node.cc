@@ -203,6 +203,7 @@ void FillTopicInfoFromHeaders(const char *topic,
   out->encoding = static_cast<Encoding>(c->encoding);
   out->overflow = static_cast<OverflowPolicy>(c->overflow_policy);
   out->durability = static_cast<Durability>(c->durability);
+  out->retention = static_cast<RetentionPolicy>(c->retention_policy);
   out->type_hash = c->type_hash;
   out->payload_size = c->payload_size;
   out->queue_depth = c->queue_depth;
@@ -1140,6 +1141,7 @@ BytesPublisher Node::AdvertiseBytes(const char *path, BytesTopicQos qos,
   cfg.durability = qos.durability;
   cfg.scope = qos.scope;
   cfg.encoding = qos.encoding;
+  cfg.retention = qos.retention;
 
   detail::ChannelBacking *backing = nullptr;
   const umx_err rc = OpenOrCreateZeroCopyBacking(path, cfg, &backing);
@@ -1157,7 +1159,7 @@ BytesPublisher Node::AdvertiseBytes(const char *path, BytesTopicQos qos,
 
 BytesSubscriber Node::SubscribeBytes(const char *path, BytesTopicQos qos,
                                      uint32_t type_hash,
-                                     ConsumePolicy policy) noexcept {
+                                     const SubscribeOptions &opts) noexcept {
   if (!valid()) return BytesSubscriber(err_);
   ZeroCopyRingConfig cfg{};
   cfg.type_hash = type_hash;
@@ -1170,13 +1172,14 @@ BytesSubscriber Node::SubscribeBytes(const char *path, BytesTopicQos qos,
   cfg.durability = qos.durability;
   cfg.scope = qos.scope;
   cfg.encoding = qos.encoding;
+  cfg.retention = qos.retention;
 
   detail::ChannelBacking *backing = nullptr;
   const umx_err rc = OpenOrCreateZeroCopyBacking(path, cfg, &backing);
   if (rc != UMX_OK) return BytesSubscriber(rc);
 
   ZeroCopyReader reader;
-  const umx_err brc = reader.Bind(detail::BackingZeroCopyRing(backing), policy);
+  const umx_err brc = reader.Bind(detail::BackingZeroCopyRing(backing), opts);
   if (brc != UMX_OK) {
     detail::ReleaseBacking(backing);
     return BytesSubscriber(brc);
@@ -1197,6 +1200,7 @@ RawPublisher Node::AdvertiseRaw(const char *path,
     icfg.durability = cfg.durability;
     icfg.scope = cfg.scope;
     icfg.encoding = cfg.encoding;
+    icfg.retention = cfg.retention;
 
     detail::ChannelBacking *backing = nullptr;
     const umx_err rc = OpenOrCreateInlineBacking(path, icfg, &backing);
@@ -1223,6 +1227,7 @@ RawPublisher Node::AdvertiseRaw(const char *path,
   zcfg.durability = cfg.durability;
   zcfg.scope = cfg.scope;
   zcfg.encoding = cfg.encoding;
+  zcfg.retention = cfg.retention;
 
   detail::ChannelBacking *backing = nullptr;
   const umx_err rc = OpenOrCreateZeroCopyBacking(path, zcfg, &backing);
@@ -1239,7 +1244,7 @@ RawPublisher Node::AdvertiseRaw(const char *path,
 }
 
 RawSubscriber Node::SubscribeRaw(const char *path,
-                                 ConsumePolicy policy) noexcept {
+                                 const SubscribeOptions &opts) noexcept {
   if (!valid()) return RawSubscriber(err_);
   detail::ChannelBacking *backing = nullptr;
   const umx_err rc = OpenExistingBacking(path, &backing);
@@ -1247,7 +1252,7 @@ RawSubscriber Node::SubscribeRaw(const char *path,
 
   if (backing->mode == ChannelMode::kInline) {
     InlineReader reader;
-    const umx_err brc = reader.Bind(backing->inline_ring, policy);
+    const umx_err brc = reader.Bind(backing->inline_ring, opts);
     if (brc != UMX_OK) {
       detail::ReleaseBacking(backing);
       return RawSubscriber(brc);
@@ -1256,7 +1261,7 @@ RawSubscriber Node::SubscribeRaw(const char *path,
   }
 
   ZeroCopyReader reader;
-  const umx_err brc = reader.Bind(backing->zc_ring, policy);
+  const umx_err brc = reader.Bind(backing->zc_ring, opts);
   if (brc != UMX_OK) {
     detail::ReleaseBacking(backing);
     return RawSubscriber(brc);
@@ -1265,7 +1270,7 @@ RawSubscriber Node::SubscribeRaw(const char *path,
 }
 
 RawSubscriber Node::SubscribeRaw(const char *path, const RawChannelConfig &cfg,
-                                 ConsumePolicy policy) noexcept {
+                                 const SubscribeOptions &opts) noexcept {
   if (!valid()) return RawSubscriber(err_);
   if (cfg.mode == ChannelMode::kInline) {
     InlineRingConfig icfg{};
@@ -1277,6 +1282,7 @@ RawSubscriber Node::SubscribeRaw(const char *path, const RawChannelConfig &cfg,
     icfg.durability = cfg.durability;
     icfg.scope = cfg.scope;
     icfg.encoding = cfg.encoding;
+    icfg.retention = cfg.retention;
 
     detail::ChannelBacking *backing = nullptr;
     const umx_err rc = OpenOrCreateInlineBacking(path, icfg, &backing);
@@ -1284,7 +1290,7 @@ RawSubscriber Node::SubscribeRaw(const char *path, const RawChannelConfig &cfg,
 
     InlineReader reader;
     const umx_err brc =
-        reader.Bind(detail::BackingInlineRing(backing), policy);
+        reader.Bind(detail::BackingInlineRing(backing), opts);
     if (brc != UMX_OK) {
       detail::ReleaseBacking(backing);
       return RawSubscriber(brc);
@@ -1303,6 +1309,7 @@ RawSubscriber Node::SubscribeRaw(const char *path, const RawChannelConfig &cfg,
   zcfg.durability = cfg.durability;
   zcfg.scope = cfg.scope;
   zcfg.encoding = cfg.encoding;
+  zcfg.retention = cfg.retention;
 
   detail::ChannelBacking *backing = nullptr;
   const umx_err rc = OpenOrCreateZeroCopyBacking(path, zcfg, &backing);
@@ -1310,7 +1317,7 @@ RawSubscriber Node::SubscribeRaw(const char *path, const RawChannelConfig &cfg,
 
   ZeroCopyReader reader;
   const umx_err brc =
-      reader.Bind(detail::BackingZeroCopyRing(backing), policy);
+      reader.Bind(detail::BackingZeroCopyRing(backing), opts);
   if (brc != UMX_OK) {
     detail::ReleaseBacking(backing);
     return RawSubscriber(brc);

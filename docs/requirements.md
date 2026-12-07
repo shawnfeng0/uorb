@@ -109,7 +109,7 @@
   - 通过 `Bridge` 声明式配置 `ExportRule` / `ImportRule`（前缀 `Mount/Remap`、对称直落例外、按话题 `min_interval_ns` 限频、单路由可选 `reliable` ARQ 重传），以零隐式线程 `Poll()` 嵌入主循环或 `EventLoop`，实时暴露 `LinkStats`（收发帧数、CRC 错帧、COBS 重同步次数、丢包序号缺口、重传次数）。
 - **`REQ-API-13` `[~]`（暂缓，后置至 v0.2 后期或 v0.3）轻量 RPC API（`Client<Req, Rep>` / `Server<Req, Rep>`）**
   - 遵循 4 条铁律：满队列 Fail-Fast（`UMX_ERR_BUSY`）绝不覆写排队请求；携带 `req_id` + `deadline_ns` 服务端过期直丢；严格按 `req_id` 匹配防迟到响应串台；At-Most-Once 不隐式自动重试。
-- **`REQ-API-14` `[ ]`（v0.2）Kafka 风格同话题混合可靠度订阅、至少消费一次策略与消费者组**
+- **`REQ-API-14` `[x]`（v0.2 Step 2）Kafka 风格同话题混合可靠度订阅、至少消费一次策略与消费者组**
   - **同话题混挂不同可靠度订阅者**：同一个 Topic 可同时挂载：
     - **`kBestEffort`（允许丢弃 / 绝不背压）**：如 debug 监听、可视化、可丢帧处理线程，不参与背压控制，落后时静默跳帧并累计 `dropped_count()`，**绝不阻塞发布者或其它订阅者**；
     - **`kStrict`（严格消费 / 参与背压）**：从订阅位置（`kFromCurrent` / `kFromLatest` / `kFromEarliest`）开始必须逐条收到，队列满时发布端返回 `UMX_ERR_FULL`，绝不覆写尚未消费的槽位（跨进程 `SIGKILL` 后自动通过 PID 存活探测释放背压）。
@@ -147,7 +147,7 @@
 | **REQ-CORE-04** | `[x]` | v0.1 | 跨进程与进程内 `ChannelWake`（Vyukov `Eventcount` 零 RMW 通知快路径 + Linux `futex` / 5.16+ `SYS_futex_waitv` + macOS `os_sync_wait_on_address` + RTOS 零堆桶锁条件变量 + `EINTR` -> `UMX_ERR_CANCELED`）。 |
 | **REQ-CORE-05** | `[ ]` | v0.2 | **固定尺寸大内存原始帧零拷贝无阻塞通道（`SnapshotPool` / `LatestBuffer` 模式）**：面向 720p/1080p/4K 原始图像等固定大尺寸帧，借鉴 `zeroring::LatestBuffer`（鸽巢原理 `N = MaxReaders + 2` 槽）与 `ChunkPool`（32-bit ABA 无锁空闲链表 + 跳过读者钉住槽位），支持 64B 对齐真零拷贝、1 写 N 读、慢读者长时持有单帧绝不阻塞发布者与快读者，并兼容跨进程 SHM + `HeldTable` `SIGKILL` 回收。 |
 | **REQ-CORE-06** | `[ ]` | v0.2 | **进程内非平凡对象通道（`ObjectRing<T>`，仅 `Scope::kProcess`）**：支撑含函数指针、回调、非平凡对象的进程内/RTOS 内通信，支持 placement-new 构造与析构生命周期管理、`kBestEffort`/`kStrict` 混合订阅与消费者组，编译期锁死禁止跨进程/跨系统导出。 |
-| **REQ-CORE-07** | `[ ]` | v0.2 | **底层工程加固（吸收 `zeroring` 最新实践）**：单核 MCU `PauseOrYield()` / `SpinBackoffStep()` 防优先级反转；`CondVar::WaitUntilNs` 24 小时切片防 32-bit `time_t` 溢出；`InlineRing` 原子载荷读写采用 `__atomic_load_n`/`__atomic_store_n`；引入零同步 `SpscByteRing`（BipBuffer）供 `umx_link` 复用；ARM 交叉构建增加 `0 __atomic_*_8` 符号门禁。 |
+| **REQ-CORE-07** | `[x]` | v0.2 | **底层工程加固（吸收 `zeroring` 最新实践）**：单核 MCU `PauseOrYield()` / `SpinBackoffStep()` 防优先级反转；`CondVar::WaitUntilNs` 24 小时切片防 32-bit `time_t` 溢出；`InlineRing` 原子载荷读写采用 `__atomic_load_n`/`__atomic_store_n`；引入零同步 `SpscByteRing`（BipBuffer）供 `umx_link` 复用；ARM 交叉构建增加 `0 __atomic_*_8` 符号门禁。 |
 | **REQ-CORE-08** | `[ ]` | v0.2 | **RTOS 多调度器定向唤醒（消除全局 `AnyWakeHub` 惊群）**：针对进程内/RTOS 同时运行多个不同优先级 `EventLoop` 的场景，优化 `wake.cc` 当前全局单 `AnyWakeHub` 广播机制，支持按调度组/等待者定向通知，避免高频话题发布无效唤醒无关或低优先级调度线程。 |
 
 ---

@@ -362,7 +362,7 @@ TEST(UmxNodeTest, StaticBufferRegistration) {
   ASSERT_TRUE(node);
 
   // Static InlineRing
-  alignas(64) static uint8_t s_inline_buf[1024];
+  alignas(64) static uint8_t s_inline_buf[2048];
   umx::InlineRingConfig icfg{};
   icfg.type_hash = umx::TypeHash<ImuV1>();
   icfg.payload_size = sizeof(ImuV1);

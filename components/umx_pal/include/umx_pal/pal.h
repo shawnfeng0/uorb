@@ -42,10 +42,19 @@ namespace pal {
     defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_8M_BASE__) || \
     defined(__ARM_ARCH_8M_MAIN__)
 constexpr size_t kCacheLineSize = sizeof(void *);
+#ifndef UMX_SINGLE_CORE_MCU
+#define UMX_SINGLE_CORE_MCU 1
+#endif
 #elif defined(__APPLE__) && defined(__aarch64__)
 constexpr size_t kCacheLineSize = 128;
+#ifndef UMX_SINGLE_CORE_MCU
+#define UMX_SINGLE_CORE_MCU 0
+#endif
 #else
 constexpr size_t kCacheLineSize = 64;
+#ifndef UMX_SINGLE_CORE_MCU
+#define UMX_SINGLE_CORE_MCU 0
+#endif
 #endif
 
 /// Conservative cache-line isolation stride for cross-platform SHM layouts.
@@ -54,6 +63,9 @@ constexpr size_t kShmCacheLineSize = 128;
 constexpr uint64_t kNsPerUs = 1000ULL;
 constexpr uint64_t kNsPerMs = 1000000ULL;
 constexpr uint64_t kNsPerSec = 1000000000ULL;
+
+/// Yield the current OS / RTOS thread time slice.
+void ThreadYield() noexcept;
 
 /// Architecture-level spin-loop hint (zero syscall).
 inline void CpuRelax() noexcept {
@@ -66,8 +78,30 @@ inline void CpuRelax() noexcept {
 #endif
 }
 
-/// Yield the current OS / RTOS thread time slice.
-void ThreadYield() noexcept;
+/// Single-core MCU safe relax: yields on Cortex-M (where `yield` is a NOP)
+/// to avoid priority-inversion livelock; uses CpuRelax() on SMP targets.
+inline void PauseOrYield() noexcept {
+#if UMX_SINGLE_CORE_MCU
+  ThreadYield();
+#else
+  CpuRelax();
+#endif
+}
+
+/// Bounded spin-backoff step for short contention loops.
+/// Immediately yields on single-core MCUs; relaxes briefly then yields on SMP.
+inline void SpinBackoffStep(uint32_t iter) noexcept {
+#if UMX_SINGLE_CORE_MCU
+  (void)iter;
+  ThreadYield();
+#else
+  if (iter < 16u) {
+    CpuRelax();
+  } else {
+    ThreadYield();
+  }
+#endif
+}
 
 /// Return a non-zero identifier for the calling OS / RTOS thread.
 uint64_t CurrentThreadId() noexcept;

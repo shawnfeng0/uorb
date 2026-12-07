@@ -13,6 +13,7 @@ target_compile_definitions(app PRIVATE UMX_ENABLE_SHM=0)
 
 target_include_directories(app PRIVATE
     "${UMX_ROOT}/include"
+    "${UMX_ROOT}/src"
     "${UMX_ROOT}/components/umx_pal/include"
     "${UMX_ROOT}/components/umx_ev/include"
     "${UMX_ROOT}/components/umx_ev/src"

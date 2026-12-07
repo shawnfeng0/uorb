@@ -33,6 +33,8 @@ struct InlineRingConfig {
   Durability durability{Durability::kTransientLocal};
   Scope scope{Scope::kMachine};
   Encoding encoding{Encoding::kRawPod};
+  RetentionPolicy retention{RetentionPolicy::kDefault};
+  uint32_t max_tracked_consumers{0};  // 0 => default (16 SHM / 8 MCU), max 16
 };
 
 class InlineWriter;
@@ -71,14 +73,29 @@ class InlineRing {
     return hot_ ? hot_->epoch.load(std::memory_order_acquire) : 0u;
   }
 
+  /// Scan ConsumerTable for dead OS processes (`ESRCH`) and release their
+  /// strict backpressure slots. Returns number of reclaimed consumer entries.
+  uint32_t ReclaimStaleConsumers() noexcept;
+
+  /// Explicitly reclaim all ConsumerTable slots owned by `dead_owner_id`.
+  uint32_t ReclaimOwner(uint32_t dead_owner_id) noexcept;
+
  private:
   friend class InlineWriter;
   friend class InlineReader;
+  friend class InlineLoan;
 
   uint8_t *SlotPtr(uint32_t phys_idx) const noexcept {
     return base_ + contract_->ring_offset +
            static_cast<size_t>(phys_idx) * contract_->slot_stride;
   }
+
+  ConsumerEntry *ConsumerTable() const noexcept {
+    return reinterpret_cast<ConsumerEntry *>(base_ +
+                                             contract_->consumer_table_offset);
+  }
+
+  void AdvanceConsumedSeq() noexcept;
 
   uint8_t *base_{nullptr};
   size_t size_{0};
@@ -150,12 +167,12 @@ class InlineWriter {
 
  private:
   umx_err ClaimNextSeq(uint32_t *out_seq) noexcept;
-  uint32_t RefreshMinReaderSeq(uint32_t fallback_floor) const noexcept;
 
   InlineRing ring_{};
   uint32_t source_id_{0};
   uint32_t writer_pid_{0};
   uint32_t cached_min_seq_{0};
+  uint32_t cached_strict_mask_{0};
   bool registered_{false};
 };
 
@@ -172,7 +189,12 @@ class InlineReader {
   InlineReader &operator=(InlineReader &&other) noexcept;
 
   umx_err Bind(const InlineRing &ring,
-               ConsumePolicy policy = ConsumePolicy::kSequential) noexcept;
+               ConsumePolicy policy = ConsumePolicy::kSequential) noexcept {
+    SubscribeOptions opts{};
+    opts.consume = policy;
+    return Bind(ring, opts);
+  }
+  umx_err Bind(const InlineRing &ring, const SubscribeOptions &opts) noexcept;
   void Close() noexcept;
 
   bool valid() const noexcept { return ring_.valid(); }
@@ -195,18 +217,26 @@ class InlineReader {
 
   uint64_t dropped_count() const noexcept { return dropped_count_; }
   uint32_t next_seq() const noexcept { return next_seq_; }
+  uint32_t group_id() const noexcept { return group_id_; }
+  bool is_strict() const noexcept { return is_strict_; }
 
  private:
+  uint32_t ComputeInitialCursor() const noexcept;
   void SyncCursorForCurrentEpoch() noexcept;
   void PublishReaderCursor() noexcept;
+  umx_err TryTakeGrouped(void *dst, SampleMeta *meta_out) noexcept;
 
   InlineRing ring_{};
   ConsumePolicy policy_{ConsumePolicy::kSequential};
+  DeliveryMode delivery_{DeliveryMode::kAuto};
+  StartPosition start_pos_{StartPosition::kAuto};
+  uint32_t group_id_{0};
+  bool is_strict_{false};
   uint32_t epoch_{0};
   uint32_t next_seq_{0};
   uint64_t dropped_count_{0};
   uint32_t reader_pid_{0};
-  int8_t cursor_slot_{-1};
+  int8_t consumer_slot_{-1};
   bool registered_{false};
   bool has_stall_timer_{false};
   uint32_t stalled_seq_{0};

@@ -10,6 +10,7 @@
 #include <umx/inline_ring.h>
 #include <umx/node.h>
 #include <umx/region.h>
+#include <umx/spsc_byte_ring.h>
 #include <umx/topic.h>
 #include <umx/umx_c.h>
 #include <umx/wake.h>
@@ -493,7 +494,7 @@ void TestChannelWakeOnMcu() {
 
 // 10. L3 Node + Topic<T>/TopicGroup<T> + RegisterStaticInline + C11 ABI on Cortex-M3
 void TestNodeAndCAbiOnMcu() {
-  alignas(64) static uint8_t s_node_static[512];
+  alignas(64) static uint8_t s_node_static[768];
 
   umx::NodeOptions opts{};
   opts.domain = "mcu_dom";
@@ -565,7 +566,7 @@ void TestNodeAndCAbiOnMcu() {
 
 // 11. Three-in-one EventLoop + AsyncDispatcher on Cortex-M3 (real RTOS pthread)
 void TestEventLoopAndAsyncOnMcu() {
-  alignas(64) static uint8_t s_el_buf[512];
+  alignas(64) static uint8_t s_el_buf[768];
 
   umx::NodeOptions opts{};
   opts.domain = "mcu_el_dom";
@@ -643,8 +644,8 @@ void TestEventLoopAndAsyncOnMcu() {
 
 // 12. v0.2 Lifespan filtering & dynamic OnGroupData hot discovery on Cortex-M3
 void TestLifespanAndOnGroupDataOnMcu() {
-  alignas(64) static uint8_t s_g0[512];
-  alignas(64) static uint8_t s_g1[512];
+  alignas(64) static uint8_t s_g0[768];
+  alignas(64) static uint8_t s_g1[768];
 
   g_sim_ms.store(500u, std::memory_order_release);
   umx::pal::SetClockHook(&ReadSimNs);
@@ -710,7 +711,65 @@ void TestLifespanAndOnGroupDataOnMcu() {
   UMX_RTOS_CHECK(loop.Remove(gh));
 
   umx::pal::SetClockHook(nullptr);
-  std::printf("[PASS] 12/12 umx v0.2 Lifespan & OnGroupData hot discovery on Cortex-M3\n");
+  std::printf("[PASS] 12/13 umx v0.2 Lifespan & OnGroupData hot discovery on Cortex-M3\n");
+}
+
+// 13. v0.2 SpscByteRing & Kafka mixed strict/best-effort + ConsumerGroup on Cortex-M3
+void TestSpscAndKafkaOnMcu() {
+  // SpscByteRing empty-wrap > cap/2 check
+  umx::StaticSpscByteRing<32> br;
+  uint8_t src[32];
+  uint8_t dst[32]{};
+  for (uint32_t i = 0; i < 32u; ++i) src[i] = static_cast<uint8_t>(i + 1u);
+  UMX_RTOS_CHECK(br.WriteAll(src, 20u));
+  UMX_RTOS_CHECK(br.Read(dst, 20u) == 20u);
+  auto sp = br.Reserve(32u);
+  UMX_RTOS_CHECK(sp.valid() && sp.capacity == 32u);
+  std::memcpy(sp.data, src, 32u);
+  br.Commit(sp, 32u);
+  UMX_RTOS_CHECK(br.Read(dst, 32u) == 32u);
+  UMX_RTOS_CHECK(std::memcmp(src, dst, 32u) == 0);
+
+  // Mixed kStrict + kBestEffort + kAtLeastOneConsumed + ConsumerGroup on StaticRegion
+  alignas(64) static uint8_t s_kafka_buf[768];
+  umx::InlineRingConfig cfg{};
+  cfg.type_hash = umx::TypeHash<McuImuPod>();
+  cfg.payload_size = sizeof(McuImuPod);
+  cfg.payload_align = alignof(McuImuPod);
+  cfg.queue_depth = 2u;
+  cfg.overflow = umx::OverflowPolicy::kOverwriteOldest;
+  cfg.durability = umx::Durability::kVolatile;
+  cfg.retention = umx::RetentionPolicy::kAtLeastOneConsumed;
+  cfg.scope = umx::Scope::kProcess;
+
+  umx::StaticRegion sr;
+  UMX_RTOS_CHECK(sr.Attach(s_kafka_buf, sizeof(s_kafka_buf), 64u) == UMX_OK);
+  umx::InlineRing ring;
+  UMX_RTOS_CHECK(ring.Init(sr.view(), cfg) == UMX_OK);
+
+  umx::InlineWriter pub;
+  UMX_RTOS_CHECK(pub.Bind(ring, 1u) == UMX_OK);
+  McuImuPod p1{11u, {1, 2, 3}};
+  McuImuPod p2{22u, {4, 5, 6}};
+  McuImuPod p3{33u, {7, 8, 9}};
+  UMX_RTOS_CHECK(pub.Publish(&p1) == UMX_OK);
+  UMX_RTOS_CHECK(pub.Publish(&p2) == UMX_OK);
+  UMX_RTOS_CHECK(pub.Publish(&p3) == UMX_ERR_FULL);
+
+  umx::SubscribeOptions gopts{};
+  gopts.delivery = umx::DeliveryMode::kStrict;
+  gopts.group_id = 7u;
+  umx::InlineReader gw1, gw2;
+  UMX_RTOS_CHECK(gw1.Bind(ring, gopts) == UMX_OK);
+  UMX_RTOS_CHECK(gw2.Bind(ring, gopts) == UMX_OK);
+
+  McuImuPod o1{}, o2{};
+  UMX_RTOS_CHECK(gw1.TryTake(&o1) == UMX_OK && o1.seq_val == 11u);
+  UMX_RTOS_CHECK(gw2.TryTake(&o2) == UMX_OK && o2.seq_val == 22u);
+  UMX_RTOS_CHECK(pub.Publish(&p3) == UMX_OK);
+  UMX_RTOS_CHECK(gw1.TryTake(&o1) == UMX_OK && o1.seq_val == 33u);
+
+  std::printf("[PASS] 13/13 umx v0.2 SpscByteRing & Kafka strict/group on Cortex-M3\n");
 }
 
 int RunAllSmokeTests(const char *platform_banner) {
@@ -727,6 +786,7 @@ int RunAllSmokeTests(const char *platform_banner) {
   TestNodeAndCAbiOnMcu();
   TestEventLoopAndAsyncOnMcu();
   TestLifespanAndOnGroupDataOnMcu();
+  TestSpscAndKafkaOnMcu();
   std::printf("UMX_RTOS_ALL_PASS (%s)\n", platform_banner);
   std::fflush(stdout);
   QemuExit(0);

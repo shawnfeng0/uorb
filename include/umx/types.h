@@ -68,11 +68,29 @@ typedef enum {
 } umx_durability_t;
 
 typedef enum {
+  UMX_RETENTION_DEFAULT = 0,      /**< Protect active kStrict subscribers/groups only */
+  UMX_RETENTION_AT_LEAST_ONE = 1, /**< Retain every sample until consumed by >= 1 reader */
+} umx_retention_policy_t;
+
+typedef enum {
+  UMX_DELIVERY_AUTO = 0,        /**< Inherit channel default (kStrict for RejectNew, else kBestEffort) */
+  UMX_DELIVERY_BEST_EFFORT = 1, /**< Never backpressures publisher; skips silently if slow */
+  UMX_DELIVERY_STRICT = 2,      /**< Must receive every sample; backpressures publisher (UMX_ERR_FULL) */
+} umx_delivery_mode_t;
+
+typedef enum {
+  UMX_START_AUTO = 0,          /**< Inherit channel durability/retention default */
+  UMX_START_FROM_CURRENT = 1,  /**< Start at next newly published sample */
+  UMX_START_FROM_LATEST = 2,   /**< Start at latest committed sample (if any) */
+  UMX_START_FROM_EARLIEST = 3, /**< Start at oldest sample still retained in ring */
+} umx_start_position_t;
+
+typedef enum {
   UMX_ENCODING_RAW_POD = 0,     /**< Native trivially-copyable struct */
   UMX_ENCODING_RAW_BYTES = 1,   /**< Opaque byte buffer / media frame */
   UMX_ENCODING_FLATBUFFERS = 2, /**< FlatBuffers zero-copy payload */
   UMX_ENCODING_PROTOBUF = 3,    /**< Protobuf / Nanopb encoded payload */
-  UMX_ENCODING_UMX_POD = 4,     /**< Built-in lightweight TLV pod */
+  UMX_ENCODING_UMX_POD = 4,     /**< Built-in lightweight binary/TLV codec */
 } umx_encoding_t;
 
 enum {
@@ -118,6 +136,24 @@ enum class OverflowPolicy : uint8_t {
 enum class Durability : uint8_t {
   kVolatile = UMX_DURABILITY_VOLATILE,
   kTransientLocal = UMX_DURABILITY_TRANSIENT_LOCAL,
+};
+
+enum class RetentionPolicy : uint8_t {
+  kDefault = UMX_RETENTION_DEFAULT,
+  kAtLeastOneConsumed = UMX_RETENTION_AT_LEAST_ONE,
+};
+
+enum class DeliveryMode : uint8_t {
+  kAuto = UMX_DELIVERY_AUTO,
+  kBestEffort = UMX_DELIVERY_BEST_EFFORT,
+  kStrict = UMX_DELIVERY_STRICT,
+};
+
+enum class StartPosition : uint8_t {
+  kAuto = UMX_START_AUTO,
+  kFromCurrent = UMX_START_FROM_CURRENT,
+  kFromLatest = UMX_START_FROM_LATEST,
+  kFromEarliest = UMX_START_FROM_EARLIEST,
 };
 
 enum class Encoding : uint8_t {

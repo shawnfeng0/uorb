@@ -37,6 +37,8 @@ struct ZeroCopyRingConfig {
   Durability durability{Durability::kTransientLocal};
   Scope scope{Scope::kMachine};
   Encoding encoding{Encoding::kRawBytes};
+  RetentionPolicy retention{RetentionPolicy::kDefault};
+  uint32_t max_tracked_consumers{0};  // 0 => default (16 SHM / 8 MCU), max 16
 };
 
 /// Region 3: ZeroCopy Arena Header (Offset 256, 128 bytes, 32-bit atomics).
@@ -129,7 +131,12 @@ class ZeroCopyRing {
   uint8_t *ArenaBase() const noexcept {
     return base_ + static_cast<size_t>(contract_->pool_offset);
   }
+  ConsumerEntry *ConsumerTable() const noexcept {
+    return reinterpret_cast<ConsumerEntry *>(base_ +
+                                             contract_->consumer_table_offset);
+  }
 
+  void AdvanceConsumedSeq() noexcept;
   bool TryAdvanceRelease() noexcept;
 
   uint8_t *base_{nullptr};
@@ -245,7 +252,6 @@ class ZeroCopyWriter {
   uint32_t SubscriberCount() const noexcept { return ring_.SubscriberCount(); }
 
  private:
-  uint32_t RefreshMinReaderSeq(uint32_t cur_write) const noexcept;
   bool EvictOneOldestForSpace() noexcept;
 
   ZeroCopyRing ring_{};
@@ -253,6 +259,7 @@ class ZeroCopyWriter {
   uint32_t writer_pid_{0};
   uint32_t cached_tail_gran_{0};
   uint32_t cached_min_seq_{0};
+  uint32_t cached_strict_mask_{0};
   bool registered_{false};
 };
 
@@ -272,7 +279,13 @@ class ZeroCopyReader {
   /// for automatic SIGKILL HeldTable crash reclamation.
   umx_err Bind(const ZeroCopyRing &ring,
                ConsumePolicy policy = ConsumePolicy::kSequential,
-               uint32_t owner_id = 0) noexcept;
+               uint32_t owner_id = 0) noexcept {
+    SubscribeOptions opts{};
+    opts.consume = policy;
+    opts.owner_id = owner_id;
+    return Bind(ring, opts);
+  }
+  umx_err Bind(const ZeroCopyRing &ring, const SubscribeOptions &opts) noexcept;
   void Close() noexcept;
 
   bool valid() const noexcept { return ring_.valid(); }
@@ -293,19 +306,27 @@ class ZeroCopyReader {
 
   uint64_t dropped_count() const noexcept { return dropped_count_; }
   uint32_t next_seq() const noexcept { return next_seq_; }
+  uint32_t group_id() const noexcept { return group_id_; }
+  bool is_strict() const noexcept { return is_strict_; }
 
  private:
+  uint32_t ComputeInitialCursor() const noexcept;
   void SyncCursorForCurrentEpoch() noexcept;
   void PublishReaderCursor() noexcept;
+  umx_err TryTakeViewGrouped(SampleView *out_view) noexcept;
 
   ZeroCopyRing ring_{};
   ConsumePolicy policy_{ConsumePolicy::kSequential};
+  DeliveryMode delivery_{DeliveryMode::kAuto};
+  StartPosition start_pos_{StartPosition::kAuto};
+  uint32_t group_id_{0};
+  bool is_strict_{false};
   uint32_t epoch_{0};
   uint32_t next_seq_{0};
   uint64_t dropped_count_{0};
   uint32_t owner_id_{0};
   int8_t ep_slot_{-1};
-  int8_t cursor_slot_{-1};
+  int8_t consumer_slot_{-1};
   bool registered_{false};
   bool has_stall_timer_{false};
   uint32_t stalled_seq_{0};

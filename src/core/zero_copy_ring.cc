@@ -2,11 +2,7 @@
 
 #include <string.h>
 
-#if UMX_ENABLE_SHM
-#include <errno.h>
-#include <signal.h>
-#include <unistd.h>
-#endif
+#include "core/consumer_table.h"
 
 namespace umx {
 
@@ -28,6 +24,9 @@ constexpr uint32_t kGranuleMask = (1u << kGranuleBits) - 1u;      // 0x7FFFFu (5
 // Descriptor lease_state: (gen16 << 16) | (ring_live_bit15) | active_readers_15b
 constexpr uint32_t kLeaseReadersMask = 0x7FFFu;
 constexpr uint32_t kLeaseRingBit = 0x8000u;
+
+// High bit of ZeroCopySlotDesc::flags marks slot consumed by >= 1 reader.
+constexpr uint32_t kDescConsumedBit = 1u << 31u;
 
 // HeldEndpointSlot states
 constexpr uint32_t kEpFree = 0u;
@@ -143,11 +142,13 @@ inline uint32_t MakeHeldToken(uint32_t gen16, uint32_t phys_idx) noexcept {
 struct ComputedZcLayout {
   uint32_t qdepth;
   uint32_t phys_slots;
+  uint32_t consumer_slots;
   uint32_t held_slots;
   uint32_t granule_bytes;
   uint32_t granule_shift;
   uint32_t arena_granules;
   uint32_t max_payload_bytes;
+  uint32_t consumer_offset;
   uint32_t ring_offset;
   uint32_t held_offset;
   size_t pool_offset;
@@ -169,6 +170,14 @@ bool ComputeZcGeometry(const ZeroCopyRingConfig &cfg,
   }
   if (cfg.max_subscribers == 0u ||
       cfg.max_subscribers > kMaxZeroCopySubscribers) {
+    return false;
+  }
+
+  const uint32_t consumer_slots =
+      (cfg.max_tracked_consumers == 0u)
+          ? static_cast<uint32_t>(kDefaultTrackedConsumers)
+          : cfg.max_tracked_consumers;
+  if (consumer_slots == 0u || consumer_slots > kMaxTrackedConsumers) {
     return false;
   }
 
@@ -205,7 +214,11 @@ bool ComputeZcGeometry(const ZeroCopyRingConfig &cfg,
     return false;
   }
 
-  const uint32_t ring_offset = kBaseHeadersBytes;
+  const uint32_t consumer_offset = kBaseHeadersBytes;
+  const size_t consumer_bytes =
+      static_cast<size_t>(consumer_slots) * sizeof(ConsumerEntry);
+  const uint32_t ring_offset =
+      static_cast<uint32_t>(AlignUp(consumer_offset + consumer_bytes, 64u));
   const size_t desc_bytes =
       static_cast<size_t>(phys_slots) * sizeof(ZeroCopySlotDesc);
   const size_t held_offset = ring_offset + desc_bytes;
@@ -219,12 +232,14 @@ bool ComputeZcGeometry(const ZeroCopyRingConfig &cfg,
 
   out->qdepth = qdepth;
   out->phys_slots = phys_slots;
+  out->consumer_slots = consumer_slots;
   out->held_slots = cfg.max_subscribers;
   out->granule_bytes = granule_bytes;
   out->granule_shift = Log2Pow2(granule_bytes);
   out->arena_granules =
       static_cast<uint32_t>(arena_bytes >> out->granule_shift);
   out->max_payload_bytes = max_payload;
+  out->consumer_offset = consumer_offset;
   out->ring_offset = ring_offset;
   out->held_offset = static_cast<uint32_t>(held_offset);
   out->pool_offset = pool_offset;
@@ -292,57 +307,7 @@ void LoadDescEnvelope(const ZeroCopySlotDesc *desc, uint32_t seq,
   meta->source_id = desc->source_id.load(std::memory_order_relaxed);
   meta->payload_len = actual_len;
   meta->flags =
-      static_cast<uint16_t>(desc->flags.load(std::memory_order_relaxed));
-}
-
-uint32_t ComputeMinRejectNewSeq(const ChannelHotHeader *hot) noexcept {
-  const uint32_t cur_write =
-      hot->write_seq.load(std::memory_order_acquire) & detail::kSeqMask;
-  const uint32_t mask = hot->sub_slot_mask.load(std::memory_order_acquire);
-  if (mask == 0u) {
-    return hot->floor_seq.load(std::memory_order_acquire) & detail::kSeqMask;
-  }
-
-  bool have_min = false;
-  uint32_t max_lag = 0u;
-  uint32_t min_seq = cur_write;
-  for (size_t i = 0; i < kMaxRejectNewSubscribers; ++i) {
-    if ((mask & (1u << i)) != 0u) {
-      const uint32_t c =
-          hot->sub_cursors[i].load(std::memory_order_acquire) & detail::kSeqMask;
-      const uint32_t lag = detail::SeqDiff(cur_write, c);
-      if (lag < detail::kSeqHalf && (!have_min || lag > max_lag)) {
-        max_lag = lag;
-        min_seq = c;
-        have_min = true;
-      }
-    }
-  }
-  return have_min ? min_seq : cur_write;
-}
-
-uint32_t DefaultOwnerId() noexcept {
-#if UMX_ENABLE_SHM
-  return static_cast<uint32_t>(::getpid());
-#else
-  return 0u;
-#endif
-}
-
-bool IsProcessDead(uint32_t pid_u32) noexcept {
-#if UMX_ENABLE_SHM
-  if (pid_u32 == 0u) {
-    return false;
-  }
-  const pid_t pid = static_cast<pid_t>(pid_u32);
-  if (pid <= 0) {
-    return false;
-  }
-  return ::kill(pid, 0) == -1 && errno == ESRCH;
-#else
-  (void)pid_u32;
-  return false;
-#endif
+      static_cast<uint16_t>(desc->flags.load(std::memory_order_relaxed) & 0xFFFFu);
 }
 
 void DecrementLeaseReaderForGen(ZeroCopySlotDesc *desc,
@@ -427,6 +392,7 @@ umx_err ZeroCopyRing::Init(RegionView region, const ZeroCopyRingConfig &cfg,
   contract->scope = static_cast<uint8_t>(cfg.scope);
   contract->overflow_policy = static_cast<uint8_t>(cfg.overflow);
   contract->durability = static_cast<uint8_t>(cfg.durability);
+  contract->retention_policy = static_cast<uint8_t>(cfg.retention);
   contract->type_hash = cfg.type_hash;
   contract->payload_size = cfg.max_payload_size;
   contract->payload_align = cfg.payload_align;
@@ -437,6 +403,8 @@ umx_err ZeroCopyRing::Init(RegionView region, const ZeroCopyRingConfig &cfg,
   contract->ring_offset = lay.ring_offset;
   contract->pool_offset = static_cast<uint64_t>(lay.pool_offset);
   contract->total_bytes = static_cast<uint64_t>(lay.total_bytes);
+  contract->consumer_table_offset = lay.consumer_offset;
+  contract->consumer_table_slots = lay.consumer_slots;
 
   ::new (hot) ChannelHotHeader{};
   hot->ready_flag.store(0u, std::memory_order_relaxed);
@@ -449,10 +417,13 @@ umx_err ZeroCopyRing::Init(RegionView region, const ZeroCopyRingConfig &cfg,
   hot->active_pubs.store(0u, std::memory_order_relaxed);
   hot->active_subs.store(0u, std::memory_order_relaxed);
   hot->floor_seq.store(0u, std::memory_order_relaxed);
-  hot->sub_slot_mask.store(0u, std::memory_order_relaxed);
-  for (size_t i = 0; i < kMaxRejectNewSubscribers; ++i) {
-    hot->sub_cursors[i].store(0u, std::memory_order_relaxed);
-  }
+  hot->strict_mask.store(0u, std::memory_order_relaxed);
+  hot->consumed_seq.store(0u, std::memory_order_relaxed);
+  hot->consumer_table_lock.store(0u, std::memory_order_relaxed);
+
+  detail::ConsumerTableInit(
+      reinterpret_cast<ConsumerEntry *>(region.data + lay.consumer_offset),
+      lay.consumer_slots);
 
   ::new (arena) ZeroCopyArenaHeader{};
   arena->arena_bytes = static_cast<uint32_t>(lay.arena_bytes);
@@ -542,6 +513,11 @@ umx_err ZeroCopyRing::Attach(RegionView region,
   }
 
   // Zero-trust bounds validation on all SHM geometry & offsets!
+  const uint32_t expected_ring_off = static_cast<uint32_t>(
+      AlignUp(kBaseHeadersBytes +
+                  static_cast<size_t>(contract->consumer_table_slots) *
+                      sizeof(ConsumerEntry),
+              64u));
   if (!IsPowerOfTwo(contract->queue_depth) ||
       contract->queue_depth < kMinQueueDepth ||
       contract->queue_depth > kMaxQueueDepth ||
@@ -549,7 +525,12 @@ umx_err ZeroCopyRing::Attach(RegionView region,
       contract->physical_slots < contract->queue_depth ||
       contract->physical_slots > kMaxPhysSlots ||
       contract->slot_stride != sizeof(ZeroCopySlotDesc) ||
-      contract->ring_offset != kBaseHeadersBytes ||
+      contract->consumer_table_offset != kBaseHeadersBytes ||
+      contract->consumer_table_slots == 0u ||
+      contract->consumer_table_slots > kMaxTrackedConsumers ||
+      contract->retention_policy >
+          static_cast<uint8_t>(RetentionPolicy::kAtLeastOneConsumed) ||
+      contract->ring_offset != expected_ring_off ||
       !IsPowerOfTwo(arena->arena_bytes) ||
       arena->arena_bytes < kMinArenaBytes ||
       arena->arena_bytes > kMaxArenaBytes ||
@@ -597,7 +578,9 @@ umx_err ZeroCopyRing::Attach(RegionView region,
     if (exp_qd < kMinQueueDepth) exp_qd = kMinQueueDepth;
     if (contract->queue_depth != exp_qd ||
         contract->overflow_policy != static_cast<uint8_t>(expected_cfg.overflow) ||
-        contract->durability != static_cast<uint8_t>(expected_cfg.durability)) {
+        contract->durability != static_cast<uint8_t>(expected_cfg.durability) ||
+        contract->retention_policy !=
+            static_cast<uint8_t>(expected_cfg.retention)) {
       return UMX_ERR_QOS_MISMATCH;
     }
   }
@@ -624,14 +607,58 @@ size_t ZeroCopyRing::FreeArenaBytes() const noexcept {
          << arena_->granule_shift;
 }
 
+void ZeroCopyRing::AdvanceConsumedSeq() noexcept {
+  if (!valid()) return;
+  const uint32_t cur =
+      hot_->consumed_seq.load(std::memory_order_acquire) & detail::kSeqMask;
+  const uint32_t cur_write =
+      hot_->write_seq.load(std::memory_order_acquire) & detail::kSeqMask;
+  const uint32_t span = detail::SeqDiff(cur_write, cur);
+  if (span == 0u || span >= detail::kSeqHalf) {
+    return;
+  }
+  const uint32_t limit =
+      span > contract_->physical_slots ? contract_->physical_slots : span;
+  uint32_t adv = 0u;
+  for (uint32_t i = 0u; i < limit; ++i) {
+    const uint32_t s = (cur + i) & detail::kSeqMask;
+    const uint32_t phys = s & arena_->desc_mask;
+    const auto *desc = reinterpret_cast<const ZeroCopySlotDesc *>(DescPtr(phys));
+    const uint32_t tag = desc->slot_tag.load(std::memory_order_acquire);
+    const uint32_t slot_s = desc->slot_seq.load(std::memory_order_acquire) & detail::kSeqMask;
+    const bool consumed =
+        (tag == detail::MakeSlotTag(s, detail::kSlotCommitted) &&
+         (desc->flags.load(std::memory_order_acquire) & kDescConsumedBit) != 0u);
+    const bool discarded =
+        (tag == detail::MakeSlotTag(s, detail::kSlotDiscarded)) ||
+        detail::SeqAfter(slot_s, s);
+    if (consumed || discarded) {
+      ++adv;
+    } else {
+      break;
+    }
+  }
+  if (adv > 0u) {
+    detail::AdvanceSeqMonotonicAtomic(&hot_->consumed_seq,
+                                      (cur + adv) & detail::kSeqMask);
+  }
+}
+
 bool ZeroCopyRing::TryAdvanceRelease() noexcept {
   if (!valid()) return false;
 
   const bool is_reject_new =
       contract_->overflow_policy ==
       static_cast<uint8_t>(OverflowPolicy::kRejectNew);
+  const bool is_at_least_one =
+      contract_->retention_policy ==
+      static_cast<uint8_t>(RetentionPolicy::kAtLeastOneConsumed);
   const uint32_t phys_slots = contract_->physical_slots;
   const uint32_t desc_mask = arena_->desc_mask;
+
+  if (is_at_least_one) {
+    AdvanceConsumedSeq();
+  }
 
   bool advanced = false;
   for (;;) {
@@ -644,8 +671,13 @@ bool ZeroCopyRing::TryAdvanceRelease() noexcept {
       return advanced;
     }
 
-    const uint32_t min_rj_seq =
-        is_reject_new ? ComputeMinRejectNewSeq(hot_) : 0u;
+    const uint32_t cur_write =
+        hot_->write_seq.load(std::memory_order_acquire) & detail::kSeqMask;
+    uint32_t min_floor_seq = cur_write;
+    const bool has_floor = detail::ComputeBackpressureFloor(
+        contract_, hot_, ConsumerTable(), contract_->consumer_table_slots,
+        cur_write, &min_floor_seq);
+
     const uint32_t max_batch = inflight < 32u ? inflight : 32u;
     uint32_t batch = 0u;
 
@@ -663,11 +695,16 @@ bool ZeroCopyRing::TryAdvanceRelease() noexcept {
 
       if (tag == detail::MakeSlotTag(s, detail::kSlotCommitted)) {
         uint32_t ls = desc->lease_state.load(std::memory_order_acquire);
-        if (is_reject_new && (ls & kLeaseRingBit) != 0u &&
-            detail::SeqAfter(min_rj_seq, s)) {
-          ls = desc->lease_state.fetch_and(~kLeaseRingBit,
-                                           std::memory_order_acq_rel) &
-               ~kLeaseRingBit;
+        if ((ls & kLeaseRingBit) != 0u && has_floor &&
+            detail::SeqAfter(min_floor_seq, s)) {
+          if (is_reject_new ||
+              detail::SeqDiff(cur_write, s) > contract_->queue_depth) {
+            AdvanceSeqMonotonic(&arena_->oldest_ring_seq,
+                                (s + 1u) & detail::kSeqMask);
+            ls = desc->lease_state.fetch_and(~kLeaseRingBit,
+                                             std::memory_order_acq_rel) &
+                 ~kLeaseRingBit;
+          }
         }
         if ((ls & (kLeaseRingBit | kLeaseReadersMask)) == 0u) {
           ++batch;
@@ -680,7 +717,7 @@ bool ZeroCopyRing::TryAdvanceRelease() noexcept {
       if (tag == detail::MakeSlotTag(s, detail::kSlotWriting) &&
           ((prod13 - cand13) & kProdSeqMask) > 1u) {
         const uint32_t wpid = desc->writer_pid.load(std::memory_order_acquire);
-        if (wpid != 0u && IsProcessDead(wpid)) {
+        if (wpid != 0u && detail::IsOsProcessDead(wpid)) {
           uint32_t exp_tag = tag;
           if (desc->slot_tag.compare_exchange_strong(
                   exp_tag, detail::MakeSlotTag(s, detail::kSlotDiscarded),
@@ -772,10 +809,12 @@ uint32_t ZeroCopyRing::ReclaimOwner(uint32_t dead_owner_id) noexcept {
 
     if (st == kEpBound) {
       const uint32_t cbit = ep->cursor_bit.load(std::memory_order_relaxed);
-      if (cbit < kMaxRejectNewSubscribers) {
-        hot_->sub_slot_mask.fetch_and(~(1u << cbit), std::memory_order_acq_rel);
+      if (cbit < contract_->consumer_table_slots) {
+        detail::ConsumerTableUnbind(hot_, ConsumerTable(),
+                                    contract_->consumer_table_slots,
+                                    static_cast<int8_t>(cbit), dead_owner_id);
       }
-      hot_->active_subs.fetch_sub(1u, std::memory_order_acq_rel);
+      detail::SubClampedAtomic(&hot_->active_subs, 1u);
     }
 
     ep->owner_id.store(0u, std::memory_order_relaxed);
@@ -791,7 +830,10 @@ uint32_t ZeroCopyRing::ReclaimOwner(uint32_t dead_owner_id) noexcept {
 }
 
 uint32_t ZeroCopyRing::ReclaimStaleEndpoints() noexcept {
-  if (!valid()) return 0u;
+  if (!valid() ||
+      contract_->scope == static_cast<uint8_t>(Scope::kProcess)) {
+    return 0u;
+  }
   uint32_t total = 0u;
   for (uint32_t e = 0; e < arena_->held_slots; ++e) {
     const auto *ep = reinterpret_cast<const HeldEndpointSlot *>(HeldPtr(e));
@@ -800,7 +842,7 @@ uint32_t ZeroCopyRing::ReclaimStaleEndpoints() noexcept {
       continue;
     }
     const uint32_t pid = ep->owner_id.load(std::memory_order_acquire);
-    if (IsProcessDead(pid)) {
+    if (detail::IsOsProcessDead(pid)) {
       total += ReclaimOwner(pid);
     }
   }
@@ -902,31 +944,43 @@ umx_err ZeroCopyLoan::Send(uint32_t actual_len, uint64_t stamp_ns,
 
   if (contract->overflow_policy ==
       static_cast<uint8_t>(OverflowPolicy::kOverwriteOldest)) {
-    // Dekker check: if concurrent writers already pushed oldest_ring_seq past seq_,
-    // clear kLeaseRingBit on our own slot.
+    const uint32_t cur_write =
+        hot->write_seq.load(std::memory_order_acquire) & detail::kSeqMask;
+    uint32_t min_floor = cur_write;
+    const bool has_floor = detail::ComputeBackpressureFloor(
+        contract, hot, ring_.ConsumerTable(), contract->consumer_table_slots,
+        cur_write, &min_floor);
+
+    // Dekker check: if concurrent writers already pushed oldest_ring_seq past seq_
+    // and seq_ is not protected by any strict consumer/retention floor, clear kLeaseRingBit.
     const uint32_t cur_oldest =
         arena->oldest_ring_seq.load(std::memory_order_seq_cst) & detail::kSeqMask;
-    if (detail::SeqAfter(cur_oldest, seq_)) {
+    if (detail::SeqAfter(cur_oldest, seq_) &&
+        (!has_floor || detail::SeqAfter(min_floor, seq_))) {
       desc->lease_state.fetch_and(~kLeaseRingBit, std::memory_order_seq_cst);
     }
 
-    // Enforce logical queue_depth window on OverwriteOldest.
-    const uint32_t cur_write =
-        hot->write_seq.load(std::memory_order_acquire) & detail::kSeqMask;
+    // Enforce logical queue_depth window on OverwriteOldest (respecting any active
+    // strict subscriber or kAtLeastOneConsumed floor).
     uint32_t oldest =
         arena->oldest_ring_seq.load(std::memory_order_acquire) & detail::kSeqMask;
     if (detail::SeqDiff(cur_write, oldest) > contract->queue_depth) {
-      const uint32_t target_oldest =
+      uint32_t target_oldest =
           (cur_write - contract->queue_depth) & detail::kSeqMask;
-      AdvanceSeqMonotonic(&arena->oldest_ring_seq, target_oldest);
-      while (detail::SeqAfter(target_oldest, oldest)) {
-        const uint32_t phys = oldest & arena->desc_mask;
-        auto *old_desc = reinterpret_cast<ZeroCopySlotDesc *>(ring_.DescPtr(phys));
-        if (old_desc->slot_seq.load(std::memory_order_acquire) == oldest) {
-          old_desc->lease_state.fetch_and(~kLeaseRingBit,
-                                          std::memory_order_seq_cst);
+      if (has_floor && detail::SeqAfter(target_oldest, min_floor)) {
+        target_oldest = min_floor;
+      }
+      if (detail::SeqAfter(target_oldest, oldest)) {
+        AdvanceSeqMonotonic(&arena->oldest_ring_seq, target_oldest);
+        while (detail::SeqAfter(target_oldest, oldest)) {
+          const uint32_t phys = oldest & arena->desc_mask;
+          auto *old_desc = reinterpret_cast<ZeroCopySlotDesc *>(ring_.DescPtr(phys));
+          if (old_desc->slot_seq.load(std::memory_order_acquire) == oldest) {
+            old_desc->lease_state.fetch_and(~kLeaseRingBit,
+                                            std::memory_order_seq_cst);
+          }
+          oldest = (oldest + 1u) & detail::kSeqMask;
         }
-        oldest = (oldest + 1u) & detail::kSeqMask;
       }
     }
     (void)ring_.TryAdvanceRelease();
@@ -950,6 +1004,10 @@ void ZeroCopyLoan::Discard() noexcept {
   desc->slot_tag.store(detail::MakeSlotTag(seq_, detail::kSlotDiscarded),
                        std::memory_order_release);
   AdvanceSeqMonotonic(&ring_.hot()->write_seq, (seq_ + 1u) & detail::kSeqMask);
+  if (ring_.contract()->retention_policy ==
+      static_cast<uint8_t>(RetentionPolicy::kAtLeastOneConsumed)) {
+    ring_.AdvanceConsumedSeq();
+  }
   (void)ring_.TryAdvanceRelease();
 
   ring_ = ZeroCopyRing{};
@@ -1036,7 +1094,10 @@ void SampleView::Release() noexcept {
         desc->lease_state.fetch_sub(1u, std::memory_order_acq_rel);
     if (((prev - 1u) & (kLeaseRingBit | kLeaseReadersMask)) == 0u ||
         ring_.contract()->overflow_policy ==
-            static_cast<uint8_t>(OverflowPolicy::kRejectNew)) {
+            static_cast<uint8_t>(OverflowPolicy::kRejectNew) ||
+        ring_.contract()->retention_policy ==
+            static_cast<uint8_t>(RetentionPolicy::kAtLeastOneConsumed) ||
+        ring_.hot()->strict_mask.load(std::memory_order_acquire) != 0u) {
       (void)ring_.TryAdvanceRelease();
     }
   }
@@ -1059,6 +1120,7 @@ ZeroCopyWriter::ZeroCopyWriter(ZeroCopyWriter &&other) noexcept
       writer_pid_(other.writer_pid_),
       cached_tail_gran_(other.cached_tail_gran_),
       cached_min_seq_(other.cached_min_seq_),
+      cached_strict_mask_(other.cached_strict_mask_),
       registered_(other.registered_) {
   other.ring_ = ZeroCopyRing{};
   other.registered_ = false;
@@ -1072,6 +1134,7 @@ ZeroCopyWriter &ZeroCopyWriter::operator=(ZeroCopyWriter &&other) noexcept {
     writer_pid_ = other.writer_pid_;
     cached_tail_gran_ = other.cached_tail_gran_;
     cached_min_seq_ = other.cached_min_seq_;
+    cached_strict_mask_ = other.cached_strict_mask_;
     registered_ = other.registered_;
     other.ring_ = ZeroCopyRing{};
     other.registered_ = false;
@@ -1087,10 +1150,15 @@ umx_err ZeroCopyWriter::Bind(const ZeroCopyRing &ring,
   Close();
   ring_ = ring;
   source_id_ = source_id;
-  writer_pid_ = DefaultOwnerId();
+  writer_pid_ = detail::CurrentOsPid();
   cached_tail_gran_ =
       ring_.arena()->tail_granules.load(std::memory_order_acquire) & kGranuleMask;
-  cached_min_seq_ = ComputeMinRejectNewSeq(ring_.hot());
+  const uint32_t cur_write =
+      ring_.hot()->write_seq.load(std::memory_order_acquire) & detail::kSeqMask;
+  (void)detail::ComputeBackpressureFloor(
+      ring_.contract(), ring_.hot(), ring_.ConsumerTable(),
+      ring_.contract()->consumer_table_slots, cur_write, &cached_min_seq_,
+      &cached_strict_mask_);
   ring_.hot()->active_pubs.fetch_add(1u, std::memory_order_acq_rel);
   registered_ = true;
   return UMX_OK;
@@ -1104,13 +1172,10 @@ void ZeroCopyWriter::Close() noexcept {
   ring_ = ZeroCopyRing{};
 }
 
-uint32_t ZeroCopyWriter::RefreshMinReaderSeq(uint32_t cur_write) const noexcept {
-  (void)cur_write;
-  return ComputeMinRejectNewSeq(ring_.hot());
-}
-
 bool ZeroCopyWriter::EvictOneOldestForSpace() noexcept {
   auto *arena = ring_.arena();
+  const auto *contract = ring_.contract();
+  auto *hot = ring_.hot();
   const uint32_t rel13 =
       arena->release_seq13.load(std::memory_order_acquire) & kProdSeqMask;
   const uint32_t prod13 =
@@ -1129,6 +1194,28 @@ bool ZeroCopyWriter::EvictOneOldestForSpace() noexcept {
   }
 
   if (tag == detail::MakeSlotTag(s, detail::kSlotCommitted)) {
+    // Respect any active strict consumer or RetentionPolicy::kAtLeastOneConsumed.
+    if (contract->retention_policy ==
+        static_cast<uint8_t>(RetentionPolicy::kAtLeastOneConsumed)) {
+      ring_.AdvanceConsumedSeq();
+    }
+    const uint32_t cur_write =
+        hot->write_seq.load(std::memory_order_acquire) & detail::kSeqMask;
+    uint32_t min_floor = cur_write;
+    bool has_floor = detail::ComputeBackpressureFloor(
+        contract, hot, ring_.ConsumerTable(), contract->consumer_table_slots,
+        cur_write, &min_floor);
+    if (has_floor && !detail::SeqAfter(min_floor, s)) {
+      if (ring_.ReclaimStaleEndpoints() > 0u) {
+        has_floor = detail::ComputeBackpressureFloor(
+            contract, hot, ring_.ConsumerTable(), contract->consumer_table_slots,
+            cur_write, &min_floor);
+      }
+      if (has_floor && !detail::SeqAfter(min_floor, s)) {
+        return false;
+      }
+    }
+
     const uint32_t ls = desc->lease_state.load(std::memory_order_acquire);
     if ((ls & kLeaseReadersMask) != 0u) {
       // Oldest arena frame is pinned by an active SampleView; probe dead PIDs once.
@@ -1164,6 +1251,9 @@ umx_err ZeroCopyWriter::LoanBytes(uint32_t size,
   const bool is_overwrite =
       contract->overflow_policy ==
       static_cast<uint8_t>(OverflowPolicy::kOverwriteOldest);
+  const bool is_at_least_one =
+      contract->retention_policy ==
+      static_cast<uint8_t>(RetentionPolicy::kAtLeastOneConsumed);
   const uint32_t gbytes = arena->granule_bytes;
   const uint32_t gshift = arena->granule_shift;
   const uint32_t req_granules =
@@ -1171,6 +1261,7 @@ umx_err ZeroCopyWriter::LoanBytes(uint32_t size,
   const uint32_t arena_gran_mask = arena->arena_granules - 1u;
 
   bool reclaimed_stale_rj = false;
+  uint32_t spin_iter = 0u;
   uint32_t state = arena->prod_state.load(std::memory_order_acquire);
 
   for (;;) {
@@ -1179,7 +1270,11 @@ umx_err ZeroCopyWriter::LoanBytes(uint32_t size,
     const uint32_t phys = seq13 & arena->desc_mask;
     auto *desc = reinterpret_cast<ZeroCopySlotDesc *>(ring_.DescPtr(phys));
 
-    // 1. Ensure descriptor slot is free (and RejectNew logical depth is available).
+    const uint32_t live_mask = hot->strict_mask.load(std::memory_order_acquire);
+    const bool has_backpressure =
+        !is_overwrite || is_at_least_one || (live_mask != 0u);
+
+    // 1. Ensure descriptor slot is free (and strict/retention logical depth is available).
     const uint32_t tag = desc->slot_tag.load(std::memory_order_acquire);
     if (detail::SlotTagState(tag) != detail::kSlotEmpty) {
       (void)ring_.TryAdvanceRelease();
@@ -1189,20 +1284,27 @@ umx_err ZeroCopyWriter::LoanBytes(uint32_t size,
           state = arena->prod_state.load(std::memory_order_acquire);
           continue;
         }
-        return is_overwrite ? UMX_ERR_BUSY : UMX_ERR_FULL;
+        return has_backpressure ? UMX_ERR_FULL : UMX_ERR_BUSY;
       }
     }
 
     const uint32_t cur_seq30 = desc->slot_seq.load(std::memory_order_relaxed);
-    if (!is_overwrite) {
-      if (detail::SeqDiff(cur_seq30, cached_min_seq_) >= contract->queue_depth) {
+    if (has_backpressure) {
+      const bool need_refresh =
+          (live_mask != cached_strict_mask_) ||
+          (detail::SeqDiff(cur_seq30, cached_min_seq_) >= contract->queue_depth);
+      if (need_refresh) {
         (void)ring_.TryAdvanceRelease();
-        cached_min_seq_ = RefreshMinReaderSeq(cur_seq30);
-        if (detail::SeqDiff(cur_seq30, cached_min_seq_) >=
-            contract->queue_depth) {
+        uint32_t min_seq = cur_seq30;
+        const bool has_floor = detail::ComputeBackpressureFloor(
+            contract, hot, ring_.ConsumerTable(), contract->consumer_table_slots,
+            cur_seq30, &min_seq, &cached_strict_mask_);
+        cached_min_seq_ = min_seq;
+        if (has_floor &&
+            detail::SeqDiff(cur_seq30, cached_min_seq_) >=
+                contract->queue_depth) {
           if (!reclaimed_stale_rj && ring_.ReclaimStaleEndpoints() > 0u) {
             reclaimed_stale_rj = true;
-            cached_min_seq_ = RefreshMinReaderSeq(cur_seq30);
             state = arena->prod_state.load(std::memory_order_acquire);
             continue;
           }
@@ -1246,7 +1348,7 @@ umx_err ZeroCopyWriter::LoanBytes(uint32_t size,
     }
 
     if (free_gran < claimed_gran) {
-      if (!is_overwrite && !reclaimed_stale_rj &&
+      if (has_backpressure && !reclaimed_stale_rj &&
           ring_.ReclaimStaleEndpoints() > 0u) {
         reclaimed_stale_rj = true;
         cached_tail_gran_ =
@@ -1254,7 +1356,7 @@ umx_err ZeroCopyWriter::LoanBytes(uint32_t size,
         state = arena->prod_state.load(std::memory_order_acquire);
         continue;
       }
-      return is_overwrite ? UMX_ERR_BUSY : UMX_ERR_FULL;
+      return has_backpressure ? UMX_ERR_FULL : UMX_ERR_BUSY;
     }
 
     // 3. Single 32-bit packed CAS claims BOTH descriptor and contiguous byte span!
@@ -1293,7 +1395,7 @@ umx_err ZeroCopyWriter::LoanBytes(uint32_t size,
       return UMX_OK;
     }
 
-    pal::CpuRelax();
+    pal::SpinBackoffStep(spin_iter++);
   }
 }
 
@@ -1320,19 +1422,23 @@ umx_err ZeroCopyWriter::Publish(const void *data, uint32_t size,
 ZeroCopyReader::ZeroCopyReader(ZeroCopyReader &&other) noexcept
     : ring_(other.ring_),
       policy_(other.policy_),
+      delivery_(other.delivery_),
+      start_pos_(other.start_pos_),
+      group_id_(other.group_id_),
+      is_strict_(other.is_strict_),
       epoch_(other.epoch_),
       next_seq_(other.next_seq_),
       dropped_count_(other.dropped_count_),
       owner_id_(other.owner_id_),
       ep_slot_(other.ep_slot_),
-      cursor_slot_(other.cursor_slot_),
+      consumer_slot_(other.consumer_slot_),
       registered_(other.registered_),
       has_stall_timer_(other.has_stall_timer_),
       stalled_seq_(other.stalled_seq_),
       stall_since_ns_(other.stall_since_ns_) {
   other.ring_ = ZeroCopyRing{};
   other.ep_slot_ = -1;
-  other.cursor_slot_ = -1;
+  other.consumer_slot_ = -1;
   other.registered_ = false;
   other.has_stall_timer_ = false;
 }
@@ -1342,34 +1448,69 @@ ZeroCopyReader &ZeroCopyReader::operator=(ZeroCopyReader &&other) noexcept {
     Close();
     ring_ = other.ring_;
     policy_ = other.policy_;
+    delivery_ = other.delivery_;
+    start_pos_ = other.start_pos_;
+    group_id_ = other.group_id_;
+    is_strict_ = other.is_strict_;
     epoch_ = other.epoch_;
     next_seq_ = other.next_seq_;
     dropped_count_ = other.dropped_count_;
     owner_id_ = other.owner_id_;
     ep_slot_ = other.ep_slot_;
-    cursor_slot_ = other.cursor_slot_;
+    consumer_slot_ = other.consumer_slot_;
     registered_ = other.registered_;
     has_stall_timer_ = other.has_stall_timer_;
     stalled_seq_ = other.stalled_seq_;
     stall_since_ns_ = other.stall_since_ns_;
     other.ring_ = ZeroCopyRing{};
     other.ep_slot_ = -1;
-    other.cursor_slot_ = -1;
+    other.consumer_slot_ = -1;
     other.registered_ = false;
     other.has_stall_timer_ = false;
   }
   return *this;
 }
 
-void ZeroCopyReader::SyncCursorForCurrentEpoch() noexcept {
-  auto *hot = ring_.hot();
+uint32_t ZeroCopyReader::ComputeInitialCursor() const noexcept {
+  const auto *hot = ring_.hot();
   const auto *contract = ring_.contract();
-  epoch_ = hot->epoch.load(std::memory_order_acquire);
-  has_stall_timer_ = false;
+  const auto *arena = ring_.arena();
 
   const uint32_t cur_write =
       hot->write_seq.load(std::memory_order_acquire) & detail::kSeqMask;
   const uint32_t pub_cnt = hot->published_count.load(std::memory_order_acquire);
+
+  if (start_pos_ == StartPosition::kFromCurrent) {
+    return cur_write;
+  }
+  if (start_pos_ == StartPosition::kFromLatest) {
+    return (pub_cnt > 0u)
+               ? (hot->latest_seq.load(std::memory_order_acquire) &
+                  detail::kSeqMask)
+               : cur_write;
+  }
+  if (start_pos_ == StartPosition::kFromEarliest) {
+    if (pub_cnt == 0u) return cur_write;
+    const uint32_t oldest =
+        arena->oldest_ring_seq.load(std::memory_order_acquire) & detail::kSeqMask;
+    const uint32_t span = detail::SeqDiff(cur_write, oldest);
+    if (span > 0u && span <= contract->physical_slots) {
+      return oldest;
+    }
+    return hot->latest_seq.load(std::memory_order_acquire) & detail::kSeqMask;
+  }
+
+  // StartPosition::kAuto
+  if (contract->retention_policy ==
+          static_cast<uint8_t>(RetentionPolicy::kAtLeastOneConsumed) &&
+      pub_cnt > 0u) {
+    const uint32_t cseq =
+        hot->consumed_seq.load(std::memory_order_acquire) & detail::kSeqMask;
+    const uint32_t unconsumed = detail::SeqDiff(cur_write, cseq);
+    if (unconsumed > 0u && unconsumed <= contract->queue_depth) {
+      return cseq;
+    }
+  }
 
   if (contract->durability ==
           static_cast<uint8_t>(Durability::kTransientLocal) &&
@@ -1380,50 +1521,68 @@ void ZeroCopyReader::SyncCursorForCurrentEpoch() noexcept {
           hot->floor_seq.load(std::memory_order_acquire) & detail::kSeqMask;
       if (detail::SeqDiff(cur_write, floor) > 0u &&
           detail::SeqDiff(cur_write, floor) <= contract->queue_depth) {
-        next_seq_ = floor;
-      } else {
-        next_seq_ =
-            hot->latest_seq.load(std::memory_order_acquire) & detail::kSeqMask;
+        return floor;
       }
-    } else {
-      next_seq_ =
-          hot->latest_seq.load(std::memory_order_acquire) & detail::kSeqMask;
+      return hot->latest_seq.load(std::memory_order_acquire) & detail::kSeqMask;
     }
-  } else {
-    next_seq_ = cur_write;
+    return hot->latest_seq.load(std::memory_order_acquire) & detail::kSeqMask;
   }
+  return cur_write;
+}
+
+void ZeroCopyReader::SyncCursorForCurrentEpoch() noexcept {
+  auto *hot = ring_.hot();
+  epoch_ = hot->epoch.load(std::memory_order_acquire);
+  has_stall_timer_ = false;
+  next_seq_ = ComputeInitialCursor();
 }
 
 void ZeroCopyReader::PublishReaderCursor() noexcept {
   auto *hot = ring_.hot();
-  if (cursor_slot_ >= 0) {
-    hot->sub_cursors[cursor_slot_].store(next_seq_, std::memory_order_release);
+  if (group_id_ == 0u && consumer_slot_ >= 0) {
+    ConsumerEntry *e = ring_.ConsumerTable() + consumer_slot_;
+    e->claim_seq.store(next_seq_, std::memory_order_release);
+    e->safe_seq.store(next_seq_, std::memory_order_release);
   }
-  AdvanceSeqMonotonic(&hot->floor_seq, next_seq_);
-  if (ring_.contract()->overflow_policy ==
-      static_cast<uint8_t>(OverflowPolicy::kRejectNew)) {
+  if (is_strict_) {
+    AdvanceSeqMonotonic(&hot->floor_seq, next_seq_);
+  }
+  if (is_strict_ ||
+      ring_.contract()->retention_policy ==
+          static_cast<uint8_t>(RetentionPolicy::kAtLeastOneConsumed)) {
     (void)ring_.TryAdvanceRelease();
   }
 }
 
-umx_err ZeroCopyReader::Bind(const ZeroCopyRing &ring, ConsumePolicy policy,
-                             uint32_t owner_id) noexcept {
+umx_err ZeroCopyReader::Bind(const ZeroCopyRing &ring,
+                             const SubscribeOptions &opts) noexcept {
   if (!ring.valid()) {
     return UMX_ERR_INVALID;
   }
+  const bool eff_strict =
+      detail::ResolveEffectiveStrict(ring.contract(), opts.delivery);
+  if (eff_strict && opts.consume == ConsumePolicy::kLatest) {
+    return UMX_ERR_INVALID;
+  }
+
   Close();
 
   ZeroCopyRing mut_ring = ring;
   (void)mut_ring.ReclaimStaleEndpoints();
 
   ring_ = ring;
-  policy_ = policy;
+  policy_ = opts.consume;
+  delivery_ = opts.delivery;
+  start_pos_ = opts.start_pos;
+  group_id_ = opts.group_id;
+  is_strict_ = eff_strict;
   dropped_count_ = 0u;
-  owner_id_ = (owner_id != 0u) ? owner_id : DefaultOwnerId();
+  owner_id_ = (opts.owner_id != 0u) ? opts.owner_id : detail::CurrentOsPid();
   SyncCursorForCurrentEpoch();
 
   auto *hot = ring_.hot();
   auto *arena = ring_.arena();
+  const auto *contract = ring_.contract();
 
   // 1. Claim HeldTable endpoint slot.
   int claimed_ep = -1;
@@ -1448,42 +1607,38 @@ umx_err ZeroCopyReader::Bind(const ZeroCopyRing &ring, ConsumePolicy policy,
   }
   ep_slot_ = static_cast<int8_t>(claimed_ep);
 
-  // 2. Claim RejectNew cursor bit if needed.
-  if (ring_.contract()->overflow_policy ==
-      static_cast<uint8_t>(OverflowPolicy::kRejectNew)) {
-    uint32_t mask = hot->sub_slot_mask.load(std::memory_order_acquire);
-    for (;;) {
-      int free_bit = -1;
-      for (size_t i = 0; i < kMaxRejectNewSubscribers; ++i) {
-        if ((mask & (1u << i)) == 0u) {
-          free_bit = static_cast<int>(i);
-          break;
-        }
-      }
-      if (free_bit < 0) {
-        auto *ep = reinterpret_cast<HeldEndpointSlot *>(
-            ring_.HeldPtr(static_cast<uint32_t>(ep_slot_)));
-        ep->owner_id.store(0u, std::memory_order_relaxed);
-        ep->state.store(kEpFree, std::memory_order_release);
-        ep_slot_ = -1;
-        ring_ = ZeroCopyRing{};
-        return UMX_ERR_BUSY;
-      }
-      hot->sub_cursors[free_bit].store(next_seq_, std::memory_order_release);
-      if (hot->sub_slot_mask.compare_exchange_weak(
-              mask, mask | (1u << free_bit), std::memory_order_acq_rel,
-              std::memory_order_acquire)) {
-        cursor_slot_ = static_cast<int8_t>(free_bit);
-        break;
-      }
+  // 2. Claim ConsumerTable slot if strict or competing consumer group.
+  if (is_strict_ || group_id_ != 0u) {
+    const bool anchor_current =
+        (start_pos_ == StartPosition::kFromCurrent) ||
+        (start_pos_ == StartPosition::kAuto &&
+         contract->durability == static_cast<uint8_t>(Durability::kVolatile) &&
+         contract->retention_policy !=
+             static_cast<uint8_t>(RetentionPolicy::kAtLeastOneConsumed));
+    bool created_new = false;
+    const umx_err rc = detail::ConsumerTableBind(
+        hot, ring_.ConsumerTable(), contract->consumer_table_slots, group_id_,
+        is_strict_, next_seq_, anchor_current, epoch_, owner_id_,
+        /*dec_stale_active_subs=*/false, &consumer_slot_, &created_new);
+    if (rc != UMX_OK) {
+      auto *ep = reinterpret_cast<HeldEndpointSlot *>(
+          ring_.HeldPtr(static_cast<uint32_t>(ep_slot_)));
+      ep->owner_id.store(0u, std::memory_order_relaxed);
+      ep->state.store(kEpFree, std::memory_order_release);
+      ep_slot_ = -1;
+      consumer_slot_ = -1;
+      ring_ = ZeroCopyRing{};
+      return rc;
     }
+    const ConsumerEntry *ce = ring_.ConsumerTable() + consumer_slot_;
+    next_seq_ = ce->claim_seq.load(std::memory_order_acquire) & detail::kSeqMask;
   }
 
   auto *ep = reinterpret_cast<HeldEndpointSlot *>(
       ring_.HeldPtr(static_cast<uint32_t>(ep_slot_)));
-  ep->cursor_bit.store(cursor_slot_ >= 0 ? static_cast<uint32_t>(cursor_slot_)
-                                         : kNoCursorBit,
-                       std::memory_order_relaxed);
+  ep->cursor_bit.store(
+      consumer_slot_ >= 0 ? static_cast<uint32_t>(consumer_slot_) : kNoCursorBit,
+      std::memory_order_relaxed);
   ep->state.store(kEpBound, std::memory_order_release);
 
   hot->active_subs.fetch_add(1u, std::memory_order_acq_rel);
@@ -1494,6 +1649,7 @@ umx_err ZeroCopyReader::Bind(const ZeroCopyRing &ring, ConsumePolicy policy,
 void ZeroCopyReader::Close() noexcept {
   if (registered_ && ring_.valid()) {
     auto *hot = ring_.hot();
+    const bool was_strict = is_strict_;
     if (ep_slot_ >= 0) {
       auto *ep = reinterpret_cast<HeldEndpointSlot *>(
           ring_.HeldPtr(static_cast<uint32_t>(ep_slot_)));
@@ -1501,11 +1657,12 @@ void ZeroCopyReader::Close() noexcept {
       if (ep->state.compare_exchange_strong(exp, kEpBusy,
                                             std::memory_order_acq_rel,
                                             std::memory_order_acquire)) {
-        if (cursor_slot_ >= 0) {
-          hot->sub_slot_mask.fetch_and(~(1u << cursor_slot_),
-                                       std::memory_order_acq_rel);
+        if (consumer_slot_ >= 0) {
+          detail::ConsumerTableUnbind(hot, ring_.ConsumerTable(),
+                                      ring_.contract()->consumer_table_slots,
+                                      consumer_slot_, owner_id_);
         }
-        hot->active_subs.fetch_sub(1u, std::memory_order_acq_rel);
+        detail::SubClampedAtomic(&hot->active_subs, 1u);
         ep->cursor_bit.store(kNoCursorBit, std::memory_order_relaxed);
 
         if (EndpointHasAnyHeldViews(ep)) {
@@ -1517,14 +1674,17 @@ void ZeroCopyReader::Close() noexcept {
       }
       ep_slot_ = -1;
     }
-    cursor_slot_ = -1;
-    if (ring_.contract()->overflow_policy ==
-        static_cast<uint8_t>(OverflowPolicy::kRejectNew)) {
+    consumer_slot_ = -1;
+    if (was_strict ||
+        ring_.contract()->overflow_policy ==
+            static_cast<uint8_t>(OverflowPolicy::kRejectNew)) {
       (void)ring_.TryAdvanceRelease();
     }
   }
   registered_ = false;
   has_stall_timer_ = false;
+  is_strict_ = false;
+  group_id_ = 0u;
   ring_ = ZeroCopyRing{};
 }
 
@@ -1536,18 +1696,27 @@ bool ZeroCopyReader::HasData() const noexcept {
 
   if (hot->epoch.load(std::memory_order_acquire) != epoch_) {
     return hot->published_count.load(std::memory_order_acquire) > 0u &&
-           contract->durability ==
-               static_cast<uint8_t>(Durability::kTransientLocal);
+           (start_pos_ == StartPosition::kFromLatest ||
+            start_pos_ == StartPosition::kFromEarliest ||
+            contract->durability ==
+                static_cast<uint8_t>(Durability::kTransientLocal));
   }
   if (hot->published_count.load(std::memory_order_acquire) == 0u) {
     return false;
   }
 
+  const uint32_t cursor_seq =
+      (group_id_ != 0u && consumer_slot_ >= 0)
+          ? (ring_.ConsumerTable()[consumer_slot_].claim_seq.load(
+                 std::memory_order_acquire) &
+             detail::kSeqMask)
+          : next_seq_;
+
   if (policy_ == ConsumePolicy::kLatest) {
     const uint32_t latest =
         hot->latest_seq.load(std::memory_order_acquire) & detail::kSeqMask;
     const uint32_t after_latest = (latest + 1u) & detail::kSeqMask;
-    if (!detail::SeqAfter(after_latest, next_seq_)) {
+    if (!detail::SeqAfter(after_latest, cursor_seq)) {
       return false;
     }
     const uint32_t phys = latest & arena->desc_mask;
@@ -1561,17 +1730,15 @@ bool ZeroCopyReader::HasData() const noexcept {
 
   const uint32_t cur_write =
       hot->write_seq.load(std::memory_order_acquire) & detail::kSeqMask;
-  const uint32_t avail = detail::SeqDiff(cur_write, next_seq_);
+  const uint32_t avail = detail::SeqDiff(cur_write, cursor_seq);
   if (avail == 0u || avail >= detail::kSeqHalf) {
     return false;
   }
 
-  uint32_t start_seq = next_seq_;
+  uint32_t start_seq = cursor_seq;
   const uint32_t oldest_live =
       arena->oldest_ring_seq.load(std::memory_order_acquire) & detail::kSeqMask;
-  if (contract->overflow_policy ==
-          static_cast<uint8_t>(OverflowPolicy::kOverwriteOldest) &&
-      detail::SeqAfter(oldest_live, start_seq)) {
+  if (!is_strict_ && detail::SeqAfter(oldest_live, start_seq)) {
     start_seq = oldest_live;
   }
 
@@ -1601,25 +1768,360 @@ bool ZeroCopyReader::HasData() const noexcept {
   return false;
 }
 
+umx_err ZeroCopyReader::TryTakeViewGrouped(SampleView *out_view) noexcept {
+  const auto *contract = ring_.contract();
+  auto *hot = ring_.hot();
+  auto *arena = ring_.arena();
+  ConsumerEntry *entry = ring_.ConsumerTable() + consumer_slot_;
+
+  const uint32_t live_epoch = hot->epoch.load(std::memory_order_acquire);
+  if (UMX_UNLIKELY(live_epoch != epoch_)) {
+    epoch_ = live_epoch;
+    has_stall_timer_ = false;
+    const uint32_t reset_seq = ComputeInitialCursor();
+    detail::ConsumerSyncGroupEpoch(hot, entry, live_epoch, reset_seq, owner_id_);
+  }
+
+  if (hot->published_count.load(std::memory_order_acquire) == 0u) {
+    return UMX_ERR_EMPTY;
+  }
+
+  auto *ep = reinterpret_cast<HeldEndpointSlot *>(
+      ring_.HeldPtr(static_cast<uint32_t>(ep_slot_)));
+  int free_held_idx = -1;
+  for (size_t k = 0; k < kMaxHeldViewsPerSubscriber; ++k) {
+    if (ep->held[k].load(std::memory_order_relaxed) == 0u) {
+      free_held_idx = static_cast<int>(k);
+      break;
+    }
+  }
+  if (free_held_idx < 0) {
+    return UMX_ERR_BUSY;
+  }
+
+  auto try_lease_slot = [&](uint32_t target_seq, ZeroCopySlotDesc *desc,
+                            uint32_t *out_gen16, umx_err *hard_err) -> bool {
+    *hard_err = UMX_OK;
+    uint32_t ls = desc->lease_state.load(std::memory_order_acquire);
+    for (;;) {
+      if ((ls & kLeaseRingBit) == 0u) {
+        return false;
+      }
+      if ((ls & kLeaseReadersMask) == kLeaseReadersMask) {
+        *hard_err = UMX_ERR_BUSY;
+        return false;
+      }
+      if (desc->lease_state.compare_exchange_weak(
+              ls, ls + 1u, std::memory_order_acq_rel,
+              std::memory_order_acquire)) {
+        break;
+      }
+    }
+
+    const uint32_t confirm_tag = desc->slot_tag.load(std::memory_order_acquire);
+    const uint32_t off = desc->payload_offset.load(std::memory_order_relaxed);
+    const uint32_t cap = desc->capacity.load(std::memory_order_relaxed);
+    const uint32_t len = desc->actual_len.load(std::memory_order_relaxed);
+
+    if (confirm_tag != detail::MakeSlotTag(target_seq, detail::kSlotCommitted)) {
+      desc->lease_state.fetch_sub(1u, std::memory_order_acq_rel);
+      (void)ring_.TryAdvanceRelease();
+      return false;
+    }
+    if (cap == 0u || cap > arena->arena_bytes || off > arena->arena_bytes - cap ||
+        len > cap) {
+      desc->lease_state.fetch_sub(1u, std::memory_order_acq_rel);
+      (void)ring_.TryAdvanceRelease();
+      *hard_err = UMX_ERR_CORRUPTED;
+      return false;
+    }
+
+    *out_gen16 = (ls >> 16u) & 0xFFFFu;
+    return true;
+  };
+
+  umx_err result = UMX_ERR_EMPTY;
+  {
+    detail::ConsumerInflightGuard inflight_guard(entry);
+
+    if (policy_ == ConsumePolicy::kLatest) {
+      for (uint32_t retry = 0u; retry < 8u; ++retry) {
+        const uint32_t latest =
+            hot->latest_seq.load(std::memory_order_acquire) & detail::kSeqMask;
+        const uint32_t after_latest = (latest + 1u) & detail::kSeqMask;
+        uint32_t cur_claim =
+            entry->claim_seq.load(std::memory_order_acquire) & detail::kSeqMask;
+        if (!detail::SeqAfter(after_latest, cur_claim)) {
+          result = UMX_ERR_EMPTY;
+          break;
+        }
+        const uint32_t phys = latest & arena->desc_mask;
+        auto *desc = reinterpret_cast<ZeroCopySlotDesc *>(ring_.DescPtr(phys));
+        if (desc->slot_tag.load(std::memory_order_acquire) !=
+            detail::MakeSlotTag(latest, detail::kSlotCommitted)) {
+          pal::SpinBackoffStep(retry);
+          continue;
+        }
+        if (!entry->claim_seq.compare_exchange_weak(
+                cur_claim, after_latest, std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+          continue;
+        }
+        uint32_t gen16 = 0u;
+        umx_err hard_err = UMX_OK;
+        if (!try_lease_slot(latest, desc, &gen16, &hard_err)) {
+          if (hard_err != UMX_OK) {
+            result = hard_err;
+            break;
+          }
+          pal::SpinBackoffStep(retry);
+          continue;
+        }
+        const uint32_t off = desc->payload_offset.load(std::memory_order_relaxed);
+        const uint32_t len = desc->actual_len.load(std::memory_order_relaxed);
+        const uint32_t tok = MakeHeldToken(gen16, phys);
+        ep->held[free_held_idx].store(tok, std::memory_order_release);
+
+        LoadDescEnvelope(desc, latest, len, &out_view->meta_);
+        out_view->ring_ = ring_;
+        out_view->desc_ptr_ = reinterpret_cast<uint8_t *>(desc);
+        out_view->data_ = ring_.ArenaBase() + off;
+        out_view->held_token_ = tok;
+        out_view->ep_slot_ = ep_slot_;
+        out_view->held_idx_ = static_cast<int8_t>(free_held_idx);
+
+        desc->flags.fetch_or(kDescConsumedBit, std::memory_order_release);
+        const uint32_t skipped = detail::SeqDiff(latest, cur_claim);
+        if (skipped > 0u && skipped < detail::kSeqHalf) {
+          dropped_count_ += skipped;
+        }
+        next_seq_ = after_latest;
+        result = UMX_OK;
+        break;
+      }
+    } else {
+      for (;;) {
+        const uint32_t cur_write =
+            hot->write_seq.load(std::memory_order_acquire) & detail::kSeqMask;
+        uint32_t desired =
+            entry->claim_seq.load(std::memory_order_acquire) & detail::kSeqMask;
+        const uint32_t avail = detail::SeqDiff(cur_write, desired);
+        if (avail == 0u || avail >= detail::kSeqHalf) {
+          result = UMX_ERR_EMPTY;
+          break;
+        }
+
+        if (!is_strict_) {
+          const uint32_t oldest_live =
+              arena->oldest_ring_seq.load(std::memory_order_acquire) &
+              detail::kSeqMask;
+          if (detail::SeqAfter(oldest_live, desired)) {
+            if (entry->claim_seq.compare_exchange_weak(
+                    desired, oldest_live, std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+              dropped_count_ += detail::SeqDiff(oldest_live, desired);
+            }
+            has_stall_timer_ = false;
+            continue;
+          }
+        }
+
+        const uint32_t phys = desired & arena->desc_mask;
+        auto *desc = reinterpret_cast<ZeroCopySlotDesc *>(ring_.DescPtr(phys));
+        const uint32_t expected_committed =
+            detail::MakeSlotTag(desired, detail::kSlotCommitted);
+        const uint32_t expected_discarded =
+            detail::MakeSlotTag(desired, detail::kSlotDiscarded);
+
+        uint32_t tag = desc->slot_tag.load(std::memory_order_acquire);
+        if (tag == expected_discarded) {
+          (void)entry->claim_seq.compare_exchange_weak(
+              desired, (desired + 1u) & detail::kSeqMask,
+              std::memory_order_acq_rel, std::memory_order_acquire);
+          has_stall_timer_ = false;
+          continue;
+        }
+
+        if (tag != expected_committed) {
+          if (!is_strict_) {
+            const uint32_t oldest_live =
+                arena->oldest_ring_seq.load(std::memory_order_acquire) &
+                detail::kSeqMask;
+            if (detail::SeqAfter(oldest_live, desired)) {
+              continue;
+            }
+          }
+
+          const uint32_t slot_s =
+              desc->slot_seq.load(std::memory_order_acquire) & detail::kSeqMask;
+          if (detail::SeqAfter(slot_s, desired)) {
+            if (!is_strict_) {
+              const uint32_t oldest_live =
+                  arena->oldest_ring_seq.load(std::memory_order_acquire) &
+                  detail::kSeqMask;
+              if (detail::SeqAfter(oldest_live, desired)) {
+                continue;
+              }
+            }
+            (void)entry->claim_seq.compare_exchange_weak(
+                desired, (desired + 1u) & detail::kSeqMask,
+                std::memory_order_acq_rel, std::memory_order_acquire);
+            has_stall_timer_ = false;
+            continue;
+          }
+
+          const uint32_t fresh_write =
+              hot->write_seq.load(std::memory_order_acquire) & detail::kSeqMask;
+          if (detail::SeqDiff(fresh_write, desired) <= 1u) {
+            result = UMX_ERR_EMPTY;
+            break;
+          }
+
+          bool became_ready = false;
+          for (uint32_t spin = 0u; spin < 16u; ++spin) {
+            pal::SpinBackoffStep(spin);
+            tag = desc->slot_tag.load(std::memory_order_acquire);
+            if (tag == expected_committed || tag == expected_discarded) {
+              became_ready = true;
+              break;
+            }
+          }
+          if (!became_ready) {
+            if (tag == detail::MakeSlotTag(desired, detail::kSlotWriting)) {
+              const uint32_t wpid =
+                  desc->writer_pid.load(std::memory_order_acquire);
+              if (wpid == 0u || wpid == owner_id_ ||
+                  !detail::IsOsProcessDead(wpid)) {
+                result = UMX_ERR_EMPTY;
+                break;
+              }
+            } else {
+#if UMX_ENABLE_SHM
+              const uint64_t now_ns = pal::MonotonicTimeNs();
+              if (!has_stall_timer_ || stalled_seq_ != desired) {
+                has_stall_timer_ = true;
+                stalled_seq_ = desired;
+                stall_since_ns_ = now_ns;
+                result = UMX_ERR_EMPTY;
+                break;
+              }
+              if (now_ns < stall_since_ns_ ||
+                  (now_ns - stall_since_ns_) < kOrphanPreWriteTimeoutNs) {
+                result = UMX_ERR_EMPTY;
+                break;
+              }
+#else
+              result = UMX_ERR_EMPTY;
+              break;
+#endif
+            }
+            uint32_t exp_writing =
+                detail::MakeSlotTag(desired, detail::kSlotWriting);
+            (void)desc->slot_tag.compare_exchange_strong(
+                exp_writing, expected_discarded, std::memory_order_acq_rel,
+                std::memory_order_acquire);
+            if (entry->claim_seq.compare_exchange_weak(
+                    desired, (desired + 1u) & detail::kSeqMask,
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+              ++dropped_count_;
+            }
+            has_stall_timer_ = false;
+            continue;
+          }
+          if (tag == expected_discarded) {
+            (void)entry->claim_seq.compare_exchange_weak(
+                desired, (desired + 1u) & detail::kSeqMask,
+                std::memory_order_acq_rel, std::memory_order_acquire);
+            has_stall_timer_ = false;
+            continue;
+          }
+        }
+
+        // Compete atomically to claim `desired` within this consumer group.
+        const uint32_t next_s = (desired + 1u) & detail::kSeqMask;
+        if (!entry->claim_seq.compare_exchange_weak(
+                desired, next_s, std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+          continue;
+        }
+
+        uint32_t gen16 = 0u;
+        umx_err hard_err = UMX_OK;
+        if (!try_lease_slot(desired, desc, &gen16, &hard_err)) {
+          if (hard_err != UMX_OK) {
+            result = hard_err;
+            break;
+          }
+          ++dropped_count_;
+          continue;
+        }
+
+        const uint32_t off = desc->payload_offset.load(std::memory_order_relaxed);
+        const uint32_t len = desc->actual_len.load(std::memory_order_relaxed);
+        const uint32_t tok = MakeHeldToken(gen16, phys);
+        ep->held[free_held_idx].store(tok, std::memory_order_release);
+
+        LoadDescEnvelope(desc, desired, len, &out_view->meta_);
+        out_view->ring_ = ring_;
+        out_view->desc_ptr_ = reinterpret_cast<uint8_t *>(desc);
+        out_view->data_ = ring_.ArenaBase() + off;
+        out_view->held_token_ = tok;
+        out_view->ep_slot_ = ep_slot_;
+        out_view->held_idx_ = static_cast<int8_t>(free_held_idx);
+
+        desc->flags.fetch_or(kDescConsumedBit, std::memory_order_release);
+        next_seq_ = next_s;
+        has_stall_timer_ = false;
+        result = UMX_OK;
+        break;
+      }
+    }
+  }  // ConsumerInflightGuard exits BEFORE TryAdvanceRelease so safe_seq is up-to-date!
+
+  if (result == UMX_OK) {
+    if (is_strict_) {
+      AdvanceSeqMonotonic(&hot->floor_seq,
+                          entry->safe_seq.load(std::memory_order_acquire));
+    }
+    if (contract->retention_policy ==
+        static_cast<uint8_t>(RetentionPolicy::kAtLeastOneConsumed)) {
+      ring_.AdvanceConsumedSeq();
+    }
+    if (is_strict_ ||
+        contract->retention_policy ==
+            static_cast<uint8_t>(RetentionPolicy::kAtLeastOneConsumed)) {
+      (void)ring_.TryAdvanceRelease();
+    }
+  }
+  return result;
+}
+
 umx_err ZeroCopyReader::TryTakeView(SampleView *out_view) noexcept {
   if (!valid() || !out_view) {
     return UMX_ERR_INVALID;
   }
   out_view->Release();
 
-  const auto *contract = ring_.contract();
+  if (group_id_ != 0u && consumer_slot_ >= 0) {
+    return TryTakeViewGrouped(out_view);
+  }
+
   auto *hot = ring_.hot();
   auto *arena = ring_.arena();
 
   if (UMX_UNLIKELY(hot->epoch.load(std::memory_order_acquire) != epoch_)) {
     const uint64_t saved_drops = dropped_count_;
     const ZeroCopyRing saved_ring = ring_;
-    const ConsumePolicy saved_pol = policy_;
-    const uint32_t saved_owner = owner_id_;
+    SubscribeOptions saved_opts{};
+    saved_opts.consume = policy_;
+    saved_opts.delivery = delivery_;
+    saved_opts.start_pos = start_pos_;
+    saved_opts.group_id = group_id_;
+    saved_opts.owner_id = owner_id_;
     registered_ = false;
     ep_slot_ = -1;
-    cursor_slot_ = -1;
-    const umx_err rebind_err = Bind(saved_ring, saved_pol, saved_owner);
+    consumer_slot_ = -1;
+    const umx_err rebind_err = Bind(saved_ring, saved_opts);
     dropped_count_ = saved_drops;
     if (rebind_err != UMX_OK) {
       return rebind_err;
@@ -1687,7 +2189,7 @@ umx_err ZeroCopyReader::TryTakeView(SampleView *out_view) noexcept {
   };
 
   if (policy_ == ConsumePolicy::kLatest) {
-    for (int retry = 0; retry < 8; ++retry) {
+    for (uint32_t retry = 0u; retry < 8u; ++retry) {
       const uint32_t latest =
           hot->latest_seq.load(std::memory_order_acquire) & detail::kSeqMask;
       const uint32_t after_latest = (latest + 1u) & detail::kSeqMask;
@@ -1699,7 +2201,7 @@ umx_err ZeroCopyReader::TryTakeView(SampleView *out_view) noexcept {
       auto *desc = reinterpret_cast<ZeroCopySlotDesc *>(ring_.DescPtr(phys));
       if (desc->slot_tag.load(std::memory_order_acquire) !=
           detail::MakeSlotTag(latest, detail::kSlotCommitted)) {
-        pal::CpuRelax();
+        pal::SpinBackoffStep(retry);
         continue;
       }
 
@@ -1707,7 +2209,7 @@ umx_err ZeroCopyReader::TryTakeView(SampleView *out_view) noexcept {
       umx_err hard_err = UMX_OK;
       if (!try_lease_slot(latest, desc, &gen16, &hard_err)) {
         if (hard_err != UMX_OK) return hard_err;
-        pal::CpuRelax();
+        pal::SpinBackoffStep(retry);
         continue;
       }
 
@@ -1724,6 +2226,7 @@ umx_err ZeroCopyReader::TryTakeView(SampleView *out_view) noexcept {
       out_view->ep_slot_ = ep_slot_;
       out_view->held_idx_ = static_cast<int8_t>(free_held_idx);
 
+      desc->flags.fetch_or(kDescConsumedBit, std::memory_order_release);
       const uint32_t skipped = detail::SeqDiff(latest, next_seq_);
       if (skipped > 0u && skipped < detail::kSeqHalf) {
         dropped_count_ += skipped;
@@ -1736,10 +2239,6 @@ umx_err ZeroCopyReader::TryTakeView(SampleView *out_view) noexcept {
   }
 
   // ConsumePolicy::kSequential
-  const bool is_overwrite =
-      contract->overflow_policy ==
-      static_cast<uint8_t>(OverflowPolicy::kOverwriteOldest);
-
   for (;;) {
     const uint32_t cur_write =
         hot->write_seq.load(std::memory_order_acquire) & detail::kSeqMask;
@@ -1748,7 +2247,7 @@ umx_err ZeroCopyReader::TryTakeView(SampleView *out_view) noexcept {
       return UMX_ERR_EMPTY;
     }
 
-    if (is_overwrite) {
+    if (!is_strict_) {
       const uint32_t oldest_live =
           arena->oldest_ring_seq.load(std::memory_order_acquire) &
           detail::kSeqMask;
@@ -1777,8 +2276,7 @@ umx_err ZeroCopyReader::TryTakeView(SampleView *out_view) noexcept {
     }
 
     if (tag != expected_committed) {
-      // Check if OverwriteOldest already evicted `desired` while we inspected it.
-      if (is_overwrite) {
+      if (!is_strict_) {
         const uint32_t oldest_live =
             arena->oldest_ring_seq.load(std::memory_order_acquire) &
             detail::kSeqMask;
@@ -1792,7 +2290,7 @@ umx_err ZeroCopyReader::TryTakeView(SampleView *out_view) noexcept {
       const uint32_t slot_s =
           desc->slot_seq.load(std::memory_order_acquire) & detail::kSeqMask;
       if (detail::SeqAfter(slot_s, desired)) {
-        if (is_overwrite) {
+        if (!is_strict_) {
           const uint32_t oldest_live =
               arena->oldest_ring_seq.load(std::memory_order_acquire) &
               detail::kSeqMask;
@@ -1813,8 +2311,8 @@ umx_err ZeroCopyReader::TryTakeView(SampleView *out_view) noexcept {
       }
 
       bool became_ready = false;
-      for (int spin = 0; spin < 16; ++spin) {
-        pal::CpuRelax();
+      for (uint32_t spin = 0u; spin < 16u; ++spin) {
+        pal::SpinBackoffStep(spin);
         tag = desc->slot_tag.load(std::memory_order_acquire);
         if (tag == expected_committed || tag == expected_discarded) {
           became_ready = true;
@@ -1824,7 +2322,7 @@ umx_err ZeroCopyReader::TryTakeView(SampleView *out_view) noexcept {
       if (!became_ready) {
         if (tag == detail::MakeSlotTag(desired, detail::kSlotWriting)) {
           const uint32_t wpid = desc->writer_pid.load(std::memory_order_acquire);
-          if (wpid == 0u || wpid == owner_id_ || !IsProcessDead(wpid)) {
+          if (wpid == 0u || wpid == owner_id_ || !detail::IsOsProcessDead(wpid)) {
             return UMX_ERR_EMPTY;
           }
         } else {
@@ -1869,8 +2367,11 @@ umx_err ZeroCopyReader::TryTakeView(SampleView *out_view) noexcept {
     umx_err hard_err = UMX_OK;
     if (!try_lease_slot(desired, desc, &gen16, &hard_err)) {
       if (hard_err != UMX_OK) return hard_err;
-      // Evicted concurrently under OverwriteOldest; loop will resync to oldest_ring_seq.
-      if (!is_overwrite) {
+      // Evicted concurrently; advance if oldest_ring_seq didn't move past desired.
+      const uint32_t oldest_live =
+          arena->oldest_ring_seq.load(std::memory_order_acquire) &
+          detail::kSeqMask;
+      if (!detail::SeqAfter(oldest_live, desired)) {
         next_seq_ = (desired + 1u) & detail::kSeqMask;
         ++dropped_count_;
       }
@@ -1890,6 +2391,7 @@ umx_err ZeroCopyReader::TryTakeView(SampleView *out_view) noexcept {
     out_view->ep_slot_ = ep_slot_;
     out_view->held_idx_ = static_cast<int8_t>(free_held_idx);
 
+    desc->flags.fetch_or(kDescConsumedBit, std::memory_order_release);
     next_seq_ = (desired + 1u) & detail::kSeqMask;
     has_stall_timer_ = false;
     PublishReaderCursor();

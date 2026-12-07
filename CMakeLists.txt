@@ -4,7 +4,9 @@ project(umx VERSION 0.2.0 LANGUAGES C CXX)
 include(cmake/policy.cmake)
 use_cmake_policy()
 
-set(CMAKE_CXX_STANDARD 14)
+if (NOT DEFINED CMAKE_CXX_STANDARD)
+    set(CMAKE_CXX_STANDARD 17)
+endif ()
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -16,7 +18,7 @@ include(cmake/git_version.cmake)
 set_git_version(UMX_GIT_TAG)
 message(STATUS "UMX version: ${PROJECT_VERSION} (${UMX_GIT_TAG}), SHM=${UMX_ENABLE_SHM}")
 
-add_compile_options(-Wall -Wextra)
+add_compile_options(-Wall -Wextra -Wshadow)
 
 # =============================================================================
 # L1: umx_pal (minimal portable platform abstraction: POSIX / RTOS)
@@ -84,6 +86,7 @@ if (UMX_BUILD_TESTS)
         tests/node_test.cc
         tests/event_loop_test.cc
         tests/v02_group_lifespan_test.cc
+        tests/v02_kafka_hardening_test.cc
     )
     if (UMX_ENABLE_SHM)
         list(APPEND UMX_TEST_SOURCES tests/shm_region_test.cc)

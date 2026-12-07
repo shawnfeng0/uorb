@@ -36,10 +36,11 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
 
   CXX_FLAGS=(
     -mcpu=cortex-m3 -mthumb -mabi=aapcs -Os -ffunction-sections -fdata-sections
-    -std=c++14 -fno-exceptions -fno-rtti -fno-use-cxa-atexit -Wall -Wextra
+    -std=c++14 -fno-exceptions -fno-rtti -fno-use-cxa-atexit -Wall -Wextra -Wshadow
     -D__NuttX__ -DUMX_RTOS_NUTTX=1 -DUMX_ENABLE_SHM=0
     -isystem "${NUTTX}/include"
     -I"${UMX_ROOT}/include"
+    -I"${UMX_ROOT}/src"
     -I"${UMX_ROOT}/components/umx_pal/include"
     -I"${UMX_ROOT}/components/umx_ev/include"
     -I"${UMX_ROOT}/components/umx_ev/src"
@@ -57,6 +58,15 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/event_loop.cc" -o "${BDIR}/event_loop.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/api/umx_c.cc" -o "${BDIR}/umx_c.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/tests/rtos/umx_rtos_smoke.cc" -o "${BDIR}/umx_rtos_smoke.o"
+
+  # Hard gate (REQ-NFR-04 / REQ-CORE-07): verify ZERO 64-bit atomic helper symbols on Cortex-M3!
+  if arm-none-eabi-nm -u "${BDIR}"/*.o | grep -E '__atomic_.*_8\b'; then
+    echo "[FAIL] Forbidden 64-bit __atomic_*_8 symbol detected in Cortex-M3 objects!"
+    exit 1
+  fi
+  echo "[PASS] ARM Cortex-M3 0 __atomic_*_8 symbol gate passed!"
+  arm-none-eabi-size "${BDIR}/pal_posix.o" "${BDIR}/types.o" "${BDIR}/region.o" \
+    "${BDIR}/wake.o" "${BDIR}/inline_ring.o" "${BDIR}/zero_copy_ring.o"
 
   BOARD_LIB="$(find "${NUTTX}" -name "libboard.a" | head -n 1)"
   HEAD_OBJ="$(find "${NUTTX}/arch/arm/src" -maxdepth 1 -name "*vector*.o" | head -n 1)"
