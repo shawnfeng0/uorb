@@ -119,6 +119,7 @@ ARM Cortex-M3（64 KB SRAM）真实 RTOS 自动化验证（**Zephyr v3.7.0** + *
 
 ## 相关文档
 
+- 需求规格与用户 API 使用需求总表：[docs/requirements.md](docs/requirements.md)
 - 架构设计基准（Source of Truth）：[docs/umx_design.md](docs/umx_design.md)
 - 分层组件架构说明：[ARCHITECTURE.md](ARCHITECTURE.md)
 - 工程约束与 RTOS 开发注意事项：[AGENT.md](AGENT.md)

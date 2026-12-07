@@ -2,7 +2,7 @@
 
 > **UMX（µ Message eXchange）** 是面向嵌入式、RTOS 与机器人系统的轻量级通信框架，统一覆盖 **线程内（InProc / RTOS）** 与 **跨进程（SHM / Linux & macOS）** 的 Pub/Sub、事件驱动与 RPC 通信。
 >
-> 首个全新发布版本为 **v0.1**（在 1.0 稳定版之前保持小步快跑、零历史包袱）。本文档是 `next` 分支的唯一设计基准（Source of Truth），记录核心取舍、不可违背的工程底线、开源参考来源与分步实施路线。
+> 首个全新发布版本为 **v0.1**（在 1.0 稳定版之前保持小步快跑、零历史包袱）。本文档是 `next` 分支的架构设计基准，配套的产品与用户 API 需求追踪总表见 [docs/requirements.md](requirements.md)。
 
 ---
 

@@ -119,6 +119,7 @@ For real ARM Cortex-M3 (64 KB SRAM) hardware-emulated RTOS verification on both 
 
 ## Documentation
 
+- Requirements & User API Backlog (CN): [docs/requirements.md](docs/requirements.md)
 - Architecture & Design Baseline (CN): [docs/umx_design.md](docs/umx_design.md)
 - Component Architecture Overview: [ARCHITECTURE.md](ARCHITECTURE.md)
 - Engineering Invariants & RTOS Rules: [AGENT.md](AGENT.md)
