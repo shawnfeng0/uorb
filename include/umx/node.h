@@ -1013,6 +1013,9 @@ class Node {
 
   // ---- Type-Erased Raw Pub/Sub (For Bridges & Tools) ----
 
+  /// Attach a raw publisher to an already-existing topic (auto-detects mode/QoS).
+  RawPublisher AdvertiseRaw(const char *path) noexcept;
+
   RawPublisher AdvertiseRaw(const char *path,
                             const RawChannelConfig &cfg) noexcept;
 

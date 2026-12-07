@@ -934,7 +934,7 @@ umx_err Node::OpenOrCreateInlineBacking(const char *path,
 
     if (!UseShmForScope(cfg.scope)) {
       InlineRingConfig eff = cfg;
-      eff.scope = Scope::kProcess;
+      if (eff.scope != Scope::kExportable) eff.scope = Scope::kProcess;
       const size_t req = InlineRing::RequiredBytes(eff);
       if (req == 0u) return UMX_ERR_INVALID;
 
@@ -1020,7 +1020,7 @@ umx_err Node::OpenOrCreateZeroCopyBacking(
 
     if (!UseShmForScope(cfg.scope)) {
       ZeroCopyRingConfig eff = cfg;
-      eff.scope = Scope::kProcess;
+      if (eff.scope != Scope::kExportable) eff.scope = Scope::kProcess;
       const size_t req = ZeroCopyRing::RequiredBytes(eff);
       if (req == 0u) return UMX_ERR_INVALID;
 
@@ -1104,7 +1104,7 @@ umx_err Node::OpenOrCreateFramePoolBacking(
 
     if (!UseShmForScope(cfg.scope)) {
       FramePoolConfig eff = cfg;
-      eff.scope = Scope::kProcess;
+      if (eff.scope != Scope::kExportable) eff.scope = Scope::kProcess;
       const size_t req = FramePool::RequiredBytes(eff);
       if (req == 0u) return UMX_ERR_INVALID;
 
@@ -1559,6 +1559,34 @@ FrameSubscriber Node::SubscribeFrames(const char *path, FrameTopicQos qos,
   return FrameSubscriber(backing, static_cast<FramePoolReader &&>(reader));
 }
 
+RawPublisher Node::AdvertiseRaw(const char *path) noexcept {
+  if (!valid()) return RawPublisher(err_);
+  detail::ChannelBacking *backing = nullptr;
+  const umx_err rc = OpenExistingBacking(path, &backing);
+  if (rc != UMX_OK) return RawPublisher(rc);
+
+  if (backing->mode == ChannelMode::kInline) {
+    InlineWriter writer;
+    const umx_err brc = writer.Bind(backing->inline_ring, source_id_);
+    if (brc != UMX_OK) {
+      detail::ReleaseBacking(backing);
+      return RawPublisher(brc);
+    }
+    return RawPublisher(backing, static_cast<InlineWriter &&>(writer));
+  }
+  if (backing->mode == ChannelMode::kZeroCopy) {
+    ZeroCopyWriter writer;
+    const umx_err brc = writer.Bind(backing->zc_ring, source_id_);
+    if (brc != UMX_OK) {
+      detail::ReleaseBacking(backing);
+      return RawPublisher(brc);
+    }
+    return RawPublisher(backing, static_cast<ZeroCopyWriter &&>(writer));
+  }
+  detail::ReleaseBacking(backing);
+  return RawPublisher(UMX_ERR_UNSUPPORTED);
+}
+
 RawPublisher Node::AdvertiseRaw(const char *path,
                                 const RawChannelConfig &cfg) noexcept {
   if (!valid()) return RawPublisher(err_);
@@ -1632,13 +1660,17 @@ RawSubscriber Node::SubscribeRaw(const char *path,
     return RawSubscriber(backing, static_cast<InlineReader &&>(reader));
   }
 
-  ZeroCopyReader reader;
-  const umx_err brc = reader.Bind(backing->zc_ring, opts);
-  if (brc != UMX_OK) {
-    detail::ReleaseBacking(backing);
-    return RawSubscriber(brc);
+  if (backing->mode == ChannelMode::kZeroCopy) {
+    ZeroCopyReader reader;
+    const umx_err brc = reader.Bind(backing->zc_ring, opts);
+    if (brc != UMX_OK) {
+      detail::ReleaseBacking(backing);
+      return RawSubscriber(brc);
+    }
+    return RawSubscriber(backing, static_cast<ZeroCopyReader &&>(reader));
   }
-  return RawSubscriber(backing, static_cast<ZeroCopyReader &&>(reader));
+  detail::ReleaseBacking(backing);
+  return RawSubscriber(UMX_ERR_UNSUPPORTED);
 }
 
 RawSubscriber Node::SubscribeRaw(const char *path, const RawChannelConfig &cfg,
@@ -1705,7 +1737,7 @@ umx_err Node::RegisterStaticInline(const char *path, void *buffer, size_t size,
   }
 
   InlineRingConfig eff = cfg;
-  eff.scope = Scope::kProcess;
+  if (eff.scope != Scope::kExportable) eff.scope = Scope::kProcess;
 
   pal::LockGuard<pal::Mutex> lk(detail::g_proc_reg.Mu());
   if (detail::g_proc_reg.FindLocked(domain_, path) != nullptr) {
@@ -1755,7 +1787,7 @@ umx_err Node::RegisterStaticZeroCopy(const char *path, void *buffer,
   }
 
   ZeroCopyRingConfig eff = cfg;
-  eff.scope = Scope::kProcess;
+  if (eff.scope != Scope::kExportable) eff.scope = Scope::kProcess;
 
   pal::LockGuard<pal::Mutex> lk(detail::g_proc_reg.Mu());
   if (detail::g_proc_reg.FindLocked(domain_, path) != nullptr) {
@@ -1804,7 +1836,7 @@ umx_err Node::RegisterStaticFramePool(const char *path, void *buffer,
   }
 
   FramePoolConfig eff = cfg;
-  eff.scope = Scope::kProcess;
+  if (eff.scope != Scope::kExportable) eff.scope = Scope::kProcess;
 
   pal::LockGuard<pal::Mutex> lk(detail::g_proc_reg.Mu());
   if (detail::g_proc_reg.FindLocked(domain_, path) != nullptr) {

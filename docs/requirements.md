@@ -104,7 +104,7 @@
 
 ### 2.11 跨链路桥接、Kafka 风格同话题混合订阅与三层类型序列化（v0.2 新增核心需求）
 
-- **`REQ-API-12` `[ ]`（v0.2）跨物理链路桥接 API（`umx::link`）**
+- **`REQ-API-12` `[x]`（v0.2 Step 5）跨物理链路桥接 API（`umx::link`）**
   - 用户通过极简 `ByteTransport`（`Write`/`Read`）对接 UART / SPI / TCP / UDP，零 OS 头文件侵入核心协议层。
   - 通过 `Bridge` 声明式配置 `ExportRule` / `ImportRule`（前缀 `Mount/Remap`、对称直落例外、按话题 `min_interval_ns` 限频、单路由可选 `reliable` ARQ 重传），以零隐式线程 `Poll()` 嵌入主循环或 `EventLoop`，实时暴露 `LinkStats`（收发帧数、CRC 错帧、COBS 重同步次数、丢包序号缺口、重传次数）。
 - **`REQ-API-13` `[~]`（暂缓，后置至 v0.2 后期或 v0.3）轻量 RPC API（`Client<Req, Rep>` / `Server<Req, Rep>`）**
@@ -172,10 +172,10 @@
 
 | 编号 | 状态 | 目标版本 | 需求描述与验收标准 |
 | :--- | :---: | :---: | :--- |
-| **REQ-LINK-01** | `[ ]` | v0.2 | **抗 UART 丢包与噪声的帧协议**：COBS（`0x00` 定界）+ CRC-32C 校验 + 显式小端紧凑帧头（含单调 `link_seq`、`type_hash`、`encoding`、`sample_flags`、`source_id`、`stamp_ns`、`topic`、`payload`）；中途丢字节/截断/噪声时坏帧 100% 拦截且在下一 `0x00` 边界立即无损重同步。 |
-| **REQ-LINK-02** | `[ ]` | v0.2 | **双模式交付（Best-Effort + 可选 ARQ）**：高频遥测默认 Best-Effort 不阻塞链路并精确统计 `rx_seq_gaps`；关键控制路由支持可选轻量 ARQ（`DATA` + `ACK` + 超时重传 + 接收端 `link_seq` 去重），在丢包串口上保证不丢不重。 |
-| **REQ-LINK-03** | `[ ]` | v0.2 | **安全路由、防回环与限频**：默认仅导出 `Scope::kExportable` 话题；出口忽略带 `UMX_FLAG_REMOTE` 样本防回环风暴，入口自动打标 `UMX_FLAG_REMOTE`；支持前缀 `Mount/Remap`（含对称直落例外，适配双机同构代码如 TWS 左右耳）及按路由 `min_interval_ns` 限频节流。 |
-| **REQ-LINK-04** | `[ ]` | v0.2 | **可插拔传输与随机 UART 丢包故障注入测试**：零 OS 头文件核心 `ByteTransport` + 内置 POSIX `FdTransport`(UART/Pipe/Socketpair)/`TcpTransport`/`UdpTransport`；单测内置确定性随机故障注入器（随机丢字节、随机丢整帧、突发丢包、随机位翻转/噪声、随机 1~N 字节碎片拆包/粘包），验证 0 坏帧漏入、重同步恢复与 ARQ 100% 可靠送达，并覆盖 Cortex-M3 QEMU。 |
+| **REQ-LINK-01** | `[x]` | v0.2 Step 5 | **抗 UART 丢包与噪声的帧协议**：COBS（`0x00` 定界）+ CRC-32C 校验 + 显式小端紧凑帧头（含单调 `link_seq`、`type_hash`、`encoding`、`sample_flags`、`source_id`、`stamp_ns`、`topic`、`payload`）；中途丢字节/截断/噪声时坏帧 100% 拦截且在下一 `0x00` 边界立即无损重同步。 |
+| **REQ-LINK-02** | `[x]` | v0.2 Step 5 | **双模式交付（Best-Effort + 可选 ARQ）**：高频遥测默认 Best-Effort 不阻塞链路并精确统计 `rx_seq_gaps`；关键控制路由支持可选轻量 ARQ（`DATA` + `ACK` + 超时重传 + 接收端 `link_seq` 去重），在丢包串口上保证不丢不重。 |
+| **REQ-LINK-03** | `[x]` | v0.2 Step 5 | **安全路由、防回环与限频**：默认仅导出 `Scope::kExportable` 话题；出口忽略带 `UMX_FLAG_REMOTE` 样本防回环风暴，入口自动打标 `UMX_FLAG_REMOTE`；支持前缀 `Mount/Remap`（含对称直落例外，适配双机同构代码如 TWS 左右耳）及按路由 `min_interval_ns` 限频节流。 |
+| **REQ-LINK-04** | `[x]` | v0.2 Step 5 | **可插拔传输与随机 UART 丢包故障注入测试**：零 OS 头文件核心 `ByteTransport` + 内置 POSIX `FdTransport`(UART/Pipe/Socketpair)/`TcpTransport`/`UdpTransport`；单测内置确定性随机故障注入器（随机丢字节、随机丢整帧、突发丢包、随机位翻转/噪声、随机 1~N 字节碎片拆包/粘包），验证 0 坏帧漏入、重同步恢复与 ARQ 100% 可靠送达，并覆盖 Cortex-M3 QEMU。 |
 
 ---
 

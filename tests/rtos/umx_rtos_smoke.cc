@@ -18,6 +18,9 @@
 #include <umx/zero_copy_ring.h>
 #include <umx/types.h>
 #include <umx_ev/umx_ev.h>
+#include <umx_link/bridge.h>
+#include <umx_link/codec.h>
+#include <umx_link/transport.h>
 #include <umx_pal/pal.h>
 
 #include <atomic>
@@ -826,8 +829,128 @@ void TestFramePoolOnMcu() {
   UMX_RTOS_CHECK(static_cast<const uint8_t *>(v2.data())[0] == 0x5Au);
   v2.Release();
 
-  std::printf("[PASS] 14/14 umx Mode C FramePool (%u B) 64B-aligned zero-copy on Cortex-M3\n",
+  std::printf("[PASS] 14/15 umx Mode C FramePool (%u B) 64B-aligned zero-copy on Cortex-M3\n",
               static_cast<unsigned>(req));
+}
+
+// 15. umx_link COBS + CRC-32C + lossy UART ARQ Bridge on Cortex-M3 (64 KB SRAM)
+class McuLossyRingTransport final : public umx::link::ByteTransport {
+ public:
+  McuLossyRingTransport(umx::SpscByteRing *tx, umx::SpscByteRing *rx,
+                        bool inject_drop)
+      : tx_(tx), rx_(rx), inject_drop_(inject_drop) {}
+
+  size_t Write(const uint8_t *data, size_t len) noexcept override {
+    size_t written = 0u;
+    for (size_t i = 0u; i < len; ++i) {
+      ++byte_counter_;
+      // Deterministically corrupt 1 byte in the first frame to force CRC error + ARQ retry!
+      uint8_t b = data[i];
+      if (inject_drop_ && byte_counter_ == 12u) {
+        b ^= 0xFFu;
+      }
+      if (!tx_->WriteAll(&b, 1u)) break;
+      ++written;
+    }
+    return written;
+  }
+
+  size_t Read(uint8_t *dst, size_t max_len) noexcept override {
+    return rx_->Read(dst, max_len);
+  }
+
+ private:
+  umx::SpscByteRing *tx_;
+  umx::SpscByteRing *rx_;
+  bool inject_drop_;
+  uint32_t byte_counter_{0u};
+};
+
+static uint64_t g_mcu_link_sim_ns = 1000000000ULL;
+static uint64_t McuLinkSimClock() noexcept { return g_mcu_link_sim_ns; }
+
+void TestUmxLinkFaultyUartOnMcu() {
+  // Verify RFC 3720 CRC-32C vector on Cortex-M3
+  const uint8_t vec[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+  UMX_RTOS_CHECK(umx::link::Crc32c(vec, sizeof(vec)) == 0xE3069283u);
+
+  g_mcu_link_sim_ns = 1000000000ULL;
+  umx::pal::SetClockHook(&McuLinkSimClock);
+
+  static umx::StaticSpscByteRing<256> ab, ba;
+  ab.Reset();
+  ba.Reset();
+  McuLossyRingTransport tr_a(&ab, &ba, true);
+  McuLossyRingTransport tr_b(&ba, &ab, false);
+
+  umx::NodeOptions oa{}, ob{};
+  oa.domain = "mcu_la";
+  ob.domain = "mcu_lb";
+  umx::Node na(oa), nb(ob);
+  UMX_RTOS_CHECK(na.valid() && nb.valid());
+
+  umx::link::BridgeOptions bopts{};
+  bopts.max_frame_payload = 32u;
+  bopts.tx_ring_bytes = 256u;
+  bopts.arq_window_size = 2u;
+  bopts.max_rules = 2u;
+  bopts.max_endpoints = 2u;
+  bopts.arq_rto_ns = 5ULL * umx::pal::kNsPerMs;
+  bopts.arq_max_retries = 10u;
+
+  umx::link::Bridge br_a, br_b;
+  UMX_RTOS_CHECK(br_a.Init(na, tr_a, bopts) == UMX_OK);
+  UMX_RTOS_CHECK(br_b.Init(nb, tr_b, bopts) == UMX_OK);
+
+  umx::link::ExportRule er{};
+  er.local_prefix = "/cmd";
+  er.remote_prefix = "/cmd";
+  er.reliable = true;
+  UMX_RTOS_CHECK(br_a.AddExportRule(er) == UMX_OK);
+
+  umx::link::ImportRule ir{};
+  ir.remote_prefix = "/cmd";
+  ir.local_prefix = "/cmd";
+  UMX_RTOS_CHECK(br_b.AddImportRule(ir) == UMX_OK);
+
+  umx::TopicQos tx_qos{};
+  tx_qos.queue_depth = 4u;
+  tx_qos.scope = umx::Scope::kExportable;
+  umx::TopicQos rx_qos{};
+  rx_qos.queue_depth = 4u;
+  rx_qos.scope = umx::Scope::kProcess;
+
+  umx::Topic<McuImuPod> t_tx("/cmd/move", tx_qos);
+  umx::Topic<McuImuPod> t_rx("/cmd/move", rx_qos);
+  auto pub = na.Advertise(t_tx);
+  auto sub = nb.Subscribe(t_rx);
+  UMX_RTOS_CHECK(pub.valid() && sub.valid());
+
+  UMX_RTOS_CHECK(pub.Publish(McuImuPod{1u, {10, 20, 30}}) == UMX_OK);
+  UMX_RTOS_CHECK(pub.Publish(McuImuPod{2u, {40, 50, 60}}) == UMX_OK);
+
+  uint32_t rx_count = 0u;
+  uint32_t seen_mask = 0u;
+  for (uint32_t i = 0u; i < 40u && rx_count < 2u; ++i) {
+    br_a.Poll();
+    br_b.Poll();
+    br_a.Poll();
+    McuImuPod out{};
+    while (sub.TryTake(&out) == UMX_OK) {
+      ++rx_count;
+      UMX_RTOS_CHECK(out.seq_val == 1u || out.seq_val == 2u);
+      seen_mask |= (1u << out.seq_val);
+    }
+    if (rx_count < 2u) {
+      g_mcu_link_sim_ns += 6ULL * umx::pal::kNsPerMs;
+    }
+  }
+  umx::pal::SetClockHook(nullptr);
+  UMX_RTOS_CHECK(rx_count == 2u && seen_mask == 0x6u);
+  UMX_RTOS_CHECK(br_b.stats().rx_crc_errors + br_b.stats().rx_cobs_errors >= 1u);
+  UMX_RTOS_CHECK(br_a.stats().tx_retransmits >= 1u);
+
+  std::printf("[PASS] 15/15 umx_link COBS+CRC32C+ARQ lossy UART Bridge on Cortex-M3\n");
 }
 
 int RunAllSmokeTests(const char *platform_banner) {
@@ -846,6 +969,7 @@ int RunAllSmokeTests(const char *platform_banner) {
   TestLifespanAndOnGroupDataOnMcu();
   TestSpscAndKafkaOnMcu();
   TestFramePoolOnMcu();
+  TestUmxLinkFaultyUartOnMcu();
   std::printf("UMX_RTOS_ALL_PASS (%s)\n", platform_banner);
   std::fflush(stdout);
   QemuExit(0);
