@@ -90,6 +90,7 @@ if (UMX_BUILD_TESTS)
         tests/v02_group_lifespan_test.cc
         tests/v02_kafka_hardening_test.cc
         tests/v02_serialization_test.cc
+        tests/scenarios_test.cc
     )
     if (UMX_ENABLE_SHM)
         list(APPEND UMX_TEST_SOURCES tests/shm_region_test.cc)
@@ -137,6 +138,19 @@ if (UMX_BUILD_EXAMPLES)
 
     add_executable(umx_bench benchmarks/umx_bench.cc)
     target_link_libraries(umx_bench PRIVATE umx)
+
+    # Mandatory end-to-end business scenario examples (REQ-SCENARIO-01..05)
+    foreach (_scen
+        scenario_01_log_collector
+        scenario_02_mixed_pubsub
+        scenario_03_mic_audio_fanout
+        scenario_04_video_stream
+        scenario_05_raw_image_frames
+    )
+        add_executable(example_${_scen} examples/scenarios/${_scen}.cc)
+        target_compile_options(example_${_scen} PRIVATE -fno-exceptions -fno-rtti)
+        target_link_libraries(example_${_scen} PRIVATE umx)
+    endforeach ()
 endif ()
 
 # =============================================================================
