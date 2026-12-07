@@ -45,6 +45,7 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
     -I"${UMX_ROOT}/components/umx_ev/include"
     -I"${UMX_ROOT}/components/umx_ev/src"
     -I"${UMX_ROOT}/components/umx_link/include"
+    -I"${UMX_ROOT}/components/umx_wq/include"
   )
 
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/components/umx_pal/src/pal_posix.cc" -o "${BDIR}/pal_posix.o"
@@ -52,6 +53,7 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/components/umx_ev/src/umx_ev_source.cc" -o "${BDIR}/umx_ev_source.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/components/umx_link/src/codec.cc" -o "${BDIR}/umx_link_codec.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/components/umx_link/src/bridge.cc" -o "${BDIR}/umx_link_bridge.o"
+  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/components/umx_wq/src/work_queue.cc" -o "${BDIR}/umx_wq.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/types.cc" -o "${BDIR}/types.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/region.cc" -o "${BDIR}/region.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/wake.cc" -o "${BDIR}/wake.o"
@@ -83,7 +85,7 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
     --defsym=zeroring_test_main=umx_smoke_main \
     "${HEAD_OBJ}" \
     "${BDIR}/pal_posix.o" "${BDIR}/umx_ev.o" "${BDIR}/umx_ev_source.o" \
-    "${BDIR}/umx_link_codec.o" "${BDIR}/umx_link_bridge.o" \
+    "${BDIR}/umx_link_codec.o" "${BDIR}/umx_link_bridge.o" "${BDIR}/umx_wq.o" \
     "${BDIR}/types.o" "${BDIR}/region.o" "${BDIR}/wake.o" "${BDIR}/inline_ring.o" \
     "${BDIR}/zero_copy_ring.o" "${BDIR}/frame_pool.o" "${BDIR}/node.o" "${BDIR}/event_loop.o" "${BDIR}/umx_c.o" \
     "${BDIR}/umx_rtos_smoke.o" \

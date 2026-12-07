@@ -22,6 +22,8 @@
 #include <umx_link/codec.h>
 #include <umx_link/transport.h>
 #include <umx_pal/pal.h>
+#include <umx_wq/sub_work_item.h>
+#include <umx_wq/work_queue.h>
 
 #include <atomic>
 #include <cstdint>
@@ -950,7 +952,66 @@ void TestUmxLinkFaultyUartOnMcu() {
   UMX_RTOS_CHECK(br_b.stats().rx_crc_errors + br_b.stats().rx_cobs_errors >= 1u);
   UMX_RTOS_CHECK(br_a.stats().tx_retransmits >= 1u);
 
-  std::printf("[PASS] 15/15 umx_link COBS+CRC32C+ARQ lossy UART Bridge on Cortex-M3\n");
+  std::printf("[PASS] 15/16 umx_link COBS+CRC32C+ARQ lossy UART Bridge on Cortex-M3\n");
+}
+
+// 16. Zero-heap umx_wq WorkQueue coalescing & TypedSubWorkItem on Cortex-M3
+void TestWorkQueueOnMcu() {
+  umx::wq::WorkQueue wq;
+  uint32_t runs = 0u;
+  umx::wq::WorkItem w(
+      [](void *ctx) { ++(*static_cast<uint32_t *>(ctx)); }, &runs);
+
+  // Coalescing: 5 schedules -> 1 execution, zero heap!
+  for (int i = 0; i < 5; ++i) {
+    UMX_RTOS_CHECK(wq.ScheduleNow(w));
+  }
+  UMX_RTOS_CHECK(wq.pending_ready() == 1u);
+  UMX_RTOS_CHECK(wq.RunOnce(0));
+  UMX_RTOS_CHECK(!wq.RunOnce(0));
+  UMX_RTOS_CHECK(runs == 1u);
+
+  // TypedSubWorkItem draining static InlineRing on WorkQueue
+  alignas(64) static uint8_t s_wq_ring[768];
+  umx::NodeOptions no{};
+  no.domain = "mcu_wq";
+  umx::Node node(no);
+  UMX_RTOS_CHECK(node.valid());
+
+  umx::InlineRingConfig icfg{};
+  icfg.type_hash = umx::TypeHash<McuImuPod>();
+  icfg.payload_size = sizeof(McuImuPod);
+  icfg.payload_align = alignof(McuImuPod);
+  icfg.queue_depth = 2u;
+  icfg.scope = umx::Scope::kProcess;
+  UMX_RTOS_CHECK(node.RegisterStaticInline("/wq/imu", s_wq_ring,
+                                           sizeof(s_wq_ring), icfg) == UMX_OK);
+
+  umx::TopicQos tq{};
+  tq.queue_depth = 2u;
+  tq.scope = umx::Scope::kProcess;
+  umx::Topic<McuImuPod> top("/wq/imu", tq);
+  auto pub = node.Advertise(top);
+  auto sub = node.Subscribe(top);
+  UMX_RTOS_CHECK(pub.valid() && sub.valid());
+
+  uint32_t sub_sum = 0u;
+  umx::wq::TypedSubWorkItem<McuImuPod, 4u> swi;
+  UMX_RTOS_CHECK(swi.Init(
+      wq, sub,
+      [](const McuImuPod &m, const umx::SampleMeta & /*meta*/, void *ctx) {
+        *static_cast<uint32_t *>(ctx) += m.seq_val;
+      },
+      &sub_sum));
+
+  UMX_RTOS_CHECK(pub.Publish(McuImuPod{10u, {0, 0, 0}}) == UMX_OK);
+  UMX_RTOS_CHECK(pub.Publish(McuImuPod{20u, {0, 0, 0}}) == UMX_OK);
+  UMX_RTOS_CHECK(swi.Notify());
+  UMX_RTOS_CHECK(swi.Notify());  // Coalesced!
+  UMX_RTOS_CHECK(wq.RunOnce(0));
+  UMX_RTOS_CHECK(sub_sum == 30u);
+
+  std::printf("[PASS] 16/16 umx_wq zero-heap WorkQueue & SubWorkItem on Cortex-M3\n");
 }
 
 int RunAllSmokeTests(const char *platform_banner) {
@@ -970,6 +1031,7 @@ int RunAllSmokeTests(const char *platform_banner) {
   TestSpscAndKafkaOnMcu();
   TestFramePoolOnMcu();
   TestUmxLinkFaultyUartOnMcu();
+  TestWorkQueueOnMcu();
   std::printf("UMX_RTOS_ALL_PASS (%s)\n", platform_banner);
   std::fflush(stdout);
   QemuExit(0);

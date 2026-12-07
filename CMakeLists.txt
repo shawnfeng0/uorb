@@ -75,6 +75,11 @@ target_link_libraries(umx PUBLIC umx_ev umx_pal)
 add_subdirectory(components/umx_link)
 
 # =============================================================================
+# Lightweight Zero-Heap WorkQueue for RTOS Tiered Scheduling (umx_wq)
+# =============================================================================
+add_subdirectory(components/umx_wq)
+
+# =============================================================================
 # Tests
 # =============================================================================
 if (UMX_BUILD_TESTS)
@@ -97,6 +102,7 @@ if (UMX_BUILD_TESTS)
         tests/v02_serialization_test.cc
         tests/scenarios_test.cc
         components/umx_link/tests/umx_link_test.cc
+        components/umx_wq/tests/umx_wq_test.cc
     )
     if (UMX_ENABLE_SHM)
         list(APPEND UMX_TEST_SOURCES tests/shm_region_test.cc)
@@ -104,7 +110,7 @@ if (UMX_BUILD_TESTS)
 
     add_executable(umx_test ${UMX_TEST_SOURCES})
     target_include_directories(umx_test PRIVATE components/umx_ev/src)
-    target_link_libraries(umx_test PRIVATE umx umx_link umx_ev umx_pal GTest::gtest_main)
+    target_link_libraries(umx_test PRIVATE umx umx_link umx_wq umx_ev umx_pal GTest::gtest_main)
     add_test(NAME umx_test COMMAND umx_test)
 
     # Pure C11 ABI verification target (strictly compiled with the C11 compiler).
@@ -163,7 +169,7 @@ endif ()
 # Install rules
 # =============================================================================
 include(GNUInstallDirs)
-install(TARGETS umx umx_link umx_ev umx_pal
+install(TARGETS umx umx_link umx_wq umx_ev umx_pal
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
@@ -171,3 +177,4 @@ install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY components/umx_pal/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY components/umx_ev/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY components/umx_link/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(DIRECTORY components/umx_wq/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

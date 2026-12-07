@@ -73,6 +73,13 @@ uint64_t CurrentThreadId() noexcept {
 
 void *Thread::RunEntry(void *raw) noexcept {
   auto *arg = static_cast<TrampolineArg *>(raw);
+  if (arg && arg->name[0] != '\0') {
+#if defined(__APPLE__)
+    (void)pthread_setname_np(arg->name);
+#elif defined(__linux__)
+    (void)pthread_setname_np(pthread_self(), arg->name);
+#endif
+  }
   if (arg && arg->fn) {
     arg->fn(arg->ctx);
   }
@@ -86,25 +93,84 @@ bool Thread::Start(ThreadEntryFn fn, void *ctx,
   }
   arg_.fn = fn;
   arg_.ctx = ctx;
+  arg_.name[0] = '\0';
+  if (opts.name && opts.name[0] != '\0') {
+    size_t i = 0u;
+    for (; i < sizeof(arg_.name) - 1u && opts.name[i] != '\0'; ++i) {
+      arg_.name[i] = opts.name[i];
+    }
+    arg_.name[i] = '\0';
+  }
 
-  pthread_attr_t attr;
-  pthread_attr_t *attr_ptr = nullptr;
-  if (opts.stack_bytes > 0u) {
-    if (pthread_attr_init(&attr) != 0) {
+  const bool need_attr =
+      (opts.stack_bytes > 0u) || (opts.stack_buf != nullptr) ||
+      (opts.priority > 0);
+  if (!need_attr) {
+    if (pthread_create(&storage_.handle, nullptr, &Thread::RunEntry, &arg_) !=
+        0) {
       return false;
     }
+    started_ = true;
+    return true;
+  }
+
+  pthread_attr_t attr;
+  if (pthread_attr_init(&attr) != 0) {
+    return false;
+  }
+
+  if (opts.stack_buf != nullptr && opts.stack_bytes > 0u) {
+    if (pthread_attr_setstack(&attr, opts.stack_buf, opts.stack_bytes) != 0) {
+      pthread_attr_destroy(&attr);
+      return false;
+    }
+  } else if (opts.stack_bytes > 0u) {
     if (pthread_attr_setstacksize(&attr, opts.stack_bytes) != 0) {
       pthread_attr_destroy(&attr);
       return false;
     }
-    attr_ptr = &attr;
   }
 
-  const int rc =
-      pthread_create(&storage_.handle, attr_ptr, &Thread::RunEntry, &arg_);
-  if (attr_ptr) {
-    pthread_attr_destroy(&attr);
+  bool tried_prio = false;
+  if (opts.priority > 0) {
+#if defined(SCHED_RR)
+    struct sched_param sp {};
+    int clamped = opts.priority;
+#if !defined(__ZEPHYR__)
+    const int min_p = sched_get_priority_min(SCHED_RR);
+    const int max_p = sched_get_priority_max(SCHED_RR);
+    if (min_p >= 0 && max_p >= min_p) {
+      if (clamped < min_p) clamped = min_p;
+      if (clamped > max_p) clamped = max_p;
+    }
+#endif
+    sp.sched_priority = clamped;
+    if (pthread_attr_setschedpolicy(&attr, SCHED_RR) == 0 &&
+        pthread_attr_setschedparam(&attr, &sp) == 0) {
+#if defined(PTHREAD_EXPLICIT_SCHED)
+      (void)pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+#endif
+      tried_prio = true;
+    }
+#endif
   }
+
+  int rc =
+      pthread_create(&storage_.handle, &attr, &Thread::RunEntry, &arg_);
+  if (rc != 0 && tried_prio) {
+    // Gracefully fall back to default scheduling when unprivileged (EPERM).
+    pthread_attr_destroy(&attr);
+    if (pthread_attr_init(&attr) != 0) {
+      return false;
+    }
+    if (opts.stack_buf != nullptr && opts.stack_bytes > 0u) {
+      (void)pthread_attr_setstack(&attr, opts.stack_buf, opts.stack_bytes);
+    } else if (opts.stack_bytes > 0u) {
+      (void)pthread_attr_setstacksize(&attr, opts.stack_bytes);
+    }
+    rc = pthread_create(&storage_.handle, &attr, &Thread::RunEntry, &arg_);
+  }
+  pthread_attr_destroy(&attr);
   if (rc != 0) {
     return false;
   }

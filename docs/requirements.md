@@ -126,7 +126,7 @@
 
 ### 2.12 RTOS 省内存共享调度与可选 C++20 无栈协程（v0.2 / v0.3）
 
-- **`REQ-API-16` `[ ]`（v0.2）RTOS 分级共享调度（`AsyncDispatcher` 增强 + 轻量 `umx_wq` 工作队列组件）**
+- **`REQ-API-16` `[x]`（v0.2 Step 6）RTOS 分级共享调度（`AsyncDispatcher` 增强 + 轻量 `umx_wq` 工作队列组件）**
   - **核心目标**：解决 RTOS 场景下“每个订阅/业务模块独占线程浪费栈内存”与“不希望在发布者上下文执行回调（防阻塞、防栈深污染、防死锁）”的矛盾；支持按实时性/优先级（如 High / Normal / Low）用 2~4 个固定共享线程承载全系统异步订阅与定时回调。
   - **现有调度增强**：扩展 `pal::ThreadOptions` 与 `AsyncDispatcherOptions`，支持配置线程优先级（`priority`）、线程名（`name`）与可选外部静态栈缓冲（`stack_buf`），便于分级创建多个 `AsyncDispatcher`。
   - **独立轻量工作队列组件（`components/umx_wq/`）**：仅依赖 `umx_pal`，提供 `WorkQueue`（优先级线程 + 侵入式就绪链表）、零堆分配的侵入式 `WorkItem`（支持 `ScheduleNow` / `ScheduleDelayed` 与同项合并去重 coalescing）以及极薄的 `SubWorkItem` 订阅适配层；发布者仅执行 O(1) 标记入队与唤醒，绝不执行业务回调，且允许 UMX 话题订阅、ISR 下半部、外设驱动与普通延时任务统一复用同一批优先级线程。
@@ -148,7 +148,7 @@
 | **REQ-CORE-05** | `[x]` | v0.2 Step 3 | **固定尺寸大内存原始帧零拷贝无阻塞通道（`FramePool` 模式）**：面向 720p/1080p/4K 原始图像等固定大尺寸帧，借鉴 `zeroring::LatestBuffer`（鸽巢原理 `N = MaxReaders + 2` 槽）与 `ChunkPool`（32-bit ABA 无锁空闲链表 + 跳过读者钉住槽位），支持 64B 对齐真零拷贝、1 写 N 读、慢读者长时持有单帧绝不阻塞发布者与快读者，并兼容跨进程 SHM + `HeldTable` `SIGKILL` 回收。 |
 | **REQ-CORE-06** | `[x]` | v0.2 Step 3 | **进程内非平凡对象通道（`ObjectRing<T>`，仅 `Scope::kProcess`）**：支撑含函数指针、回调、非平凡对象的进程内/RTOS 内通信，支持 placement-new 构造与析构生命周期管理、`kBestEffort`/`kStrict` 混合订阅与消费者组，编译期锁死禁止跨进程/跨系统导出。 |
 | **REQ-CORE-07** | `[x]` | v0.2 | **底层工程加固（吸收 `zeroring` 最新实践）**：单核 MCU `PauseOrYield()` / `SpinBackoffStep()` 防优先级反转；`CondVar::WaitUntilNs` 24 小时切片防 32-bit `time_t` 溢出；`InlineRing` 原子载荷读写采用 `__atomic_load_n`/`__atomic_store_n`；引入零同步 `SpscByteRing`（BipBuffer）供 `umx_link` 复用；ARM 交叉构建增加 `0 __atomic_*_8` 符号门禁。 |
-| **REQ-CORE-08** | `[ ]` | v0.2 | **RTOS 多调度器定向唤醒（消除全局 `AnyWakeHub` 惊群）**：针对进程内/RTOS 同时运行多个不同优先级 `EventLoop` 的场景，优化 `wake.cc` 当前全局单 `AnyWakeHub` 广播机制，支持按调度组/等待者定向通知，避免高频话题发布无效唤醒无关或低优先级调度线程。 |
+| **REQ-CORE-08** | `[x]` | v0.2 Step 6 | **RTOS 多调度器定向唤醒（消除全局 `AnyWakeHub` 惊群）**：针对进程内/RTOS 同时运行多个不同优先级 `EventLoop` 的场景，优化 `wake.cc` 当前全局单 `AnyWakeHub` 广播机制，支持按调度组/等待者定向通知，避免高频话题发布无效唤醒无关或低优先级调度线程。 |
 
 ---
 

@@ -51,11 +51,22 @@ struct WakeBucket {
 };
 #endif
 
-struct AnyWakeHub {
+struct AnyWaiterNode {
+  const WaitChannelItem *items{nullptr};
+  size_t count{0u};
+  pal::CondVar cv{};
+  bool signaled{false};
+  AnyWaiterNode *prev{nullptr};
+  AnyWaiterNode *next{nullptr};
+};
+
+// Zero-heap targeted multi-channel waiter registry (REQ-CORE-08):
+// Eliminates global broadcast thundering herd when multiple tiered EventLoops
+// sleep concurrently on RTOS/intra-process channels.
+struct AnyWakeRegistry {
   pal::Mutex mu;
-  pal::CondVar cv;
+  AnyWaiterNode *head{nullptr};
   std::atomic<uint32_t> waiters{0u};
-  std::atomic<uint32_t> epoch{0u};
 };
 
 // Placement-constructed once via 32-bit spin-init (avoids __cxa_guard / __cxa_atexit on RTOS).
@@ -64,7 +75,7 @@ struct IntraWakeState {
 #if defined(UMX_WAKE_USE_INTRA_BUCKETS)
   alignas(WakeBucket) uint8_t buckets_raw[kWakeBucketCount * sizeof(WakeBucket)];
 #endif
-  alignas(AnyWakeHub) uint8_t any_raw[sizeof(AnyWakeHub)];
+  alignas(AnyWakeRegistry) uint8_t any_raw[sizeof(AnyWakeRegistry)];
 
   void EnsureInit() noexcept {
     if (UMX_LIKELY(init_state.load(std::memory_order_acquire) == 2u)) {
@@ -79,7 +90,7 @@ struct IntraWakeState {
         ::new (buckets_raw + i * sizeof(WakeBucket)) WakeBucket();
       }
 #endif
-      ::new (any_raw) AnyWakeHub();
+      ::new (any_raw) AnyWakeRegistry();
       init_state.store(2u, std::memory_order_release);
       return;
     }
@@ -98,27 +109,32 @@ struct IntraWakeState {
   }
 #endif
 
-  AnyWakeHub &AnyHub() noexcept {
+  AnyWakeRegistry &AnyReg() noexcept {
     EnsureInit();
-    return *reinterpret_cast<AnyWakeHub *>(any_raw);
+    return *reinterpret_cast<AnyWakeRegistry *>(any_raw);
   }
 };
 
 IntraWakeState g_intra_wake;
 
-void NotifyAnyHubIfWaiting() noexcept {
-  if (g_intra_wake.init_state.load(std::memory_order_acquire) != 2u) {
+void NotifyTargetedAnyWaiters(const ChannelHotHeader *hot) noexcept {
+  if (!hot || g_intra_wake.init_state.load(std::memory_order_acquire) != 2u) {
     return;
   }
-  AnyWakeHub &hub = g_intra_wake.AnyHub();
-  if (UMX_LIKELY(hub.waiters.load(std::memory_order_seq_cst) == 0u)) {
+  AnyWakeRegistry &reg = g_intra_wake.AnyReg();
+  if (UMX_LIKELY(reg.waiters.load(std::memory_order_seq_cst) == 0u)) {
     return;
   }
-  {
-    pal::LockGuard<pal::Mutex> lk(hub.mu);
-    hub.epoch.fetch_add(1u, std::memory_order_relaxed);
+  pal::LockGuard<pal::Mutex> lk(reg.mu);
+  for (AnyWaiterNode *n = reg.head; n != nullptr; n = n->next) {
+    for (size_t i = 0u; i < n->count; ++i) {
+      if (n->items[i].hot == hot) {
+        n->signaled = true;
+        n->cv.NotifyOne();
+        break;
+      }
+    }
   }
-  hub.cv.NotifyAll();
 }
 
 // ============================================================================
@@ -275,11 +291,25 @@ struct SingleWaiterGuard {
 struct MultiWaiterGuard {
   const WaitChannelItem *items;
   size_t count;
-  bool track_any_hub;
-  MultiWaiterGuard(const WaitChannelItem *it, size_t n, bool any_hub) noexcept
-      : items(it), count(n), track_any_hub(any_hub) {
-    if (track_any_hub) {
-      g_intra_wake.AnyHub().waiters.fetch_add(1u, std::memory_order_seq_cst);
+  AnyWaiterNode *node;
+  MultiWaiterGuard(const WaitChannelItem *it, size_t n,
+                   AnyWaiterNode *waiter_node = nullptr) noexcept
+      : items(it), count(n), node(waiter_node) {
+    if (node) {
+      node->items = it;
+      node->count = n;
+      node->signaled = false;
+      AnyWakeRegistry &reg = g_intra_wake.AnyReg();
+      {
+        pal::LockGuard<pal::Mutex> lk(reg.mu);
+        node->prev = nullptr;
+        node->next = reg.head;
+        if (reg.head) {
+          reg.head->prev = node;
+        }
+        reg.head = node;
+      }
+      reg.waiters.fetch_add(1u, std::memory_order_seq_cst);
     }
     for (size_t i = 0; i < count; ++i) {
       items[i].hot->waiters.fetch_add(1u, std::memory_order_seq_cst);
@@ -289,8 +319,20 @@ struct MultiWaiterGuard {
     for (size_t i = 0; i < count; ++i) {
       items[i].hot->waiters.fetch_sub(1u, std::memory_order_acq_rel);
     }
-    if (track_any_hub) {
-      g_intra_wake.AnyHub().waiters.fetch_sub(1u, std::memory_order_acq_rel);
+    if (node) {
+      AnyWakeRegistry &reg = g_intra_wake.AnyReg();
+      reg.waiters.fetch_sub(1u, std::memory_order_acq_rel);
+      pal::LockGuard<pal::Mutex> lk(reg.mu);
+      if (node->prev) {
+        node->prev->next = node->next;
+      } else if (reg.head == node) {
+        reg.head = node->next;
+      }
+      if (node->next) {
+        node->next->prev = node->prev;
+      }
+      node->prev = nullptr;
+      node->next = nullptr;
     }
   }
   MultiWaiterGuard(const MultiWaiterGuard &) = delete;
@@ -354,7 +396,7 @@ void NotifyChannel(ChannelHotHeader *hot, bool shared) noexcept {
   }
   hot->bell.fetch_add(1u, std::memory_order_seq_cst);
   KernelWakeAll(&hot->bell, shared);
-  NotifyAnyHubIfWaiting();
+  NotifyTargetedAnyWaiters(hot);
 }
 
 umx_err WaitChannelBell(ChannelHotHeader *hot, bool (*pred)(void *ctx),
@@ -492,7 +534,7 @@ umx_err WaitAnyChannel(const WaitChannelItem *items, size_t count,
 
 #if defined(UMX_HAS_LINUX_FUTEX_WAITV)
   if (WakeSupportsNativeWaitv()) {
-    MultiWaiterGuard guard(items, count, /*any_hub=*/false);
+    MultiWaiterGuard guard(items, count, nullptr);
     struct futex_waitv waitv[kMaxWaitAnyChannels];
     for (;;) {
       for (size_t i = 0; i < count; ++i) {
@@ -561,10 +603,10 @@ umx_err WaitAnyChannel(const WaitChannelItem *items, size_t count,
 #endif
 
   if (!any_cross_proc) {
-    MultiWaiterGuard guard(items, count, /*any_hub=*/true);
-    AnyWakeHub &hub = g_intra_wake.AnyHub();
+    AnyWaiterNode waiter_node{};
+    MultiWaiterGuard guard(items, count, &waiter_node);
+    AnyWakeRegistry &reg = g_intra_wake.AnyReg();
     for (;;) {
-      const uint32_t snap_epoch = hub.epoch.load(std::memory_order_acquire);
       if (CheckAnyReady(items, count, out_ready_idx)) {
         return UMX_OK;
       }
@@ -572,16 +614,20 @@ umx_err WaitAnyChannel(const WaitChannelItem *items, size_t count,
         return UMX_ERR_CANCELED;
       }
 
-      pal::LockGuard<pal::Mutex> lk(hub.mu);
+      pal::LockGuard<pal::Mutex> lk(reg.mu);
+      // Re-check once under lock before sleeping in case a notification arrived
+      // before we acquired `reg.mu`.
       auto woke = [&]() noexcept {
-        return hub.epoch.load(std::memory_order_acquire) != snap_epoch ||
+        return waiter_node.signaled ||
                (cancel && cancel->load(std::memory_order_acquire));
       };
       if (woke()) {
+        waiter_node.signaled = false;
         continue;
       }
       if (infinite) {
-        hub.cv.Wait(hub.mu, woke);
+        waiter_node.cv.Wait(reg.mu, woke);
+        waiter_node.signaled = false;
       } else {
         const uint64_t now_ns = pal::MonotonicTimeNs();
         if (now_ns >= deadline_ns) {
@@ -589,7 +635,8 @@ umx_err WaitAnyChannel(const WaitChannelItem *items, size_t count,
                                                             : UMX_ERR_TIMEOUT;
         }
         const uint64_t rem_ns = deadline_ns - now_ns;
-        const bool ok = hub.cv.WaitForNs(hub.mu, rem_ns, woke);
+        const bool ok = waiter_node.cv.WaitForNs(reg.mu, rem_ns, woke);
+        waiter_node.signaled = false;
         if (!ok && pal::MonotonicTimeNs() >= deadline_ns) {
           return CheckAnyReady(items, count, out_ready_idx) ? UMX_OK
                                                             : UMX_ERR_TIMEOUT;
@@ -601,7 +648,7 @@ umx_err WaitAnyChannel(const WaitChannelItem *items, size_t count,
 #if UMX_ENABLE_SHM
   // Cross-process multi-SHM fallback (macOS / Linux < 5.16): zero hidden threads,
   // adaptive micro-sleep (100 us .. 1 ms) with EINTR signal responsiveness.
-  MultiWaiterGuard guard(items, count, /*any_hub=*/false);
+  MultiWaiterGuard guard(items, count, nullptr);
   uint64_t backoff_ns = 100ULL * 1000ULL;  // 100 us
   constexpr uint64_t kMaxBackoffNs = 1ULL * pal::kNsPerMs;
   for (;;) {

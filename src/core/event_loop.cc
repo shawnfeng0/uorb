@@ -921,6 +921,9 @@ umx_err AsyncDispatcher::Start(const AsyncDispatcherOptions &opts) noexcept {
 
   pal::ThreadOptions topts{};
   topts.stack_bytes = opts.stack_bytes;
+  topts.stack_buf = opts.stack_buf;
+  topts.priority = opts.priority;
+  topts.name = opts.name;
   if (!thread_.Start(&AsyncDispatcher::WorkerEntry, this, topts)) {
     running_.store(false, std::memory_order_release);
     return UMX_ERR_NO_MEM;

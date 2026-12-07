@@ -113,7 +113,10 @@ uint64_t CurrentThreadId() noexcept;
 using ThreadEntryFn = void (*)(void *ctx);
 
 struct ThreadOptions {
-  size_t stack_bytes{0u};  ///< 0 => OS / RTOS default stack size
+  size_t stack_bytes{0u};    ///< 0 => OS / RTOS default stack size
+  void *stack_buf{nullptr};  ///< Optional caller-provided static stack buffer (RTOS)
+  int priority{0};           ///< 0 => default priority; >0 => RTOS/POSIX priority
+  const char *name{nullptr}; ///< Optional thread name (truncated to 15 chars)
 };
 
 class Thread {
@@ -135,6 +138,7 @@ class Thread {
   struct TrampolineArg {
     ThreadEntryFn fn{nullptr};
     void *ctx{nullptr};
+    char name[16]{};
   };
 
   static void *RunEntry(void *raw) noexcept;

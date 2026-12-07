@@ -692,7 +692,10 @@ class EventLoop {
 // ============================================================================
 
 struct AsyncDispatcherOptions {
-  size_t stack_bytes{0u};  ///< 0 => platform default; set e.g. 2048-4096 on RTOS
+  size_t stack_bytes{0u};    ///< 0 => platform default; set e.g. 2048-4096 on RTOS
+  void *stack_buf{nullptr};  ///< Optional caller-provided static stack buffer (RTOS)
+  int priority{0};           ///< 0 => default priority; >0 => RTOS/POSIX priority
+  const char *name{nullptr}; ///< Optional worker thread name (max 15 chars)
 };
 
 class AsyncDispatcher {
