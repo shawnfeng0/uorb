@@ -13,6 +13,7 @@
 #include <type_traits>
 
 #include <umx/region.h>
+#include <umx/type_traits.h>
 #include <umx/types.h>
 
 namespace umx {
@@ -189,6 +190,16 @@ struct BytesTopicQos {
   RetentionPolicy retention{RetentionPolicy::kDefault};
 };
 
+struct FrameTopicQos {
+  uint32_t frame_bytes{0u};      ///< Fixed max byte size per raw frame (required > 0)
+  uint32_t slot_count{4u};       ///< Total frame slots in [2, 256]; >= MaxPinned + 2
+  uint32_t payload_align{64u};   ///< Power of 2 in [8, 128]; default 64B (SIMD/DMA)
+  uint32_t max_subscribers{8u};  ///< HeldTable slots in [1, 16]
+  Durability durability{Durability::kTransientLocal};
+  Scope scope{Scope::kMachine};
+  Encoding encoding{Encoding::kRawBytes};
+};
+
 // ============================================================================
 // Stack-Allocated TopicPath (Zero Heap Allocation for TopicGroup::operator[])
 // ============================================================================
@@ -256,10 +267,12 @@ struct TopicPath {
 
 template <typename T>
 struct Topic {
-  static_assert(std::is_trivially_copyable<T>::value,
-                "umx::Topic<T> requires trivially copyable POD struct T");
-  static_assert(std::is_standard_layout<T>::value,
-                "umx::Topic<T> requires standard-layout struct T");
+  static_assert(
+      IsWireSafePod<T>::value,
+      "umx::Topic<T> requires wire-safe POD struct T without pointers or "
+      "function pointers (use <umx/codec_stl.h> for serializable non-trivial "
+      "types, or <umx/local_channel.h> for process-local non-serializable "
+      "objects)");
 
   using MessageType = T;
 
@@ -308,10 +321,10 @@ inline bool ToTopicIndex(Int v, uint32_t *out) noexcept {
 
 template <typename T>
 struct TopicGroup {
-  static_assert(std::is_trivially_copyable<T>::value,
-                "umx::TopicGroup<T> requires trivially copyable POD struct T");
-  static_assert(std::is_standard_layout<T>::value,
-                "umx::TopicGroup<T> requires standard-layout struct T");
+  static_assert(
+      IsWireSafePod<T>::value,
+      "umx::TopicGroup<T> requires wire-safe POD struct T without pointers or "
+      "function pointers");
 
   using MessageType = T;
 
@@ -392,6 +405,57 @@ struct BytesTopicGroup {
 };
 
 // ============================================================================
+// Fixed-Size Large-Frame Zero-Copy FrameTopic & FrameTopicGroup (Mode C)
+// ============================================================================
+
+struct FrameTopic {
+  const char *path;
+  FrameTopicQos qos;
+  uint32_t type_hash;
+
+  constexpr explicit FrameTopic(const char *p,
+                                FrameTopicQos q = FrameTopicQos{},
+                                uint32_t hash = 0u) noexcept
+      : path(p), qos(q), type_hash(hash) {}
+};
+
+struct BoundFrameTopic {
+  TopicPath path;
+  FrameTopicQos qos;
+  uint32_t type_hash;
+
+  const char *c_str() const noexcept { return path.c_str(); }
+};
+
+struct FrameTopicGroup {
+  const char *prefix;
+  FrameTopicQos qos;
+  uint32_t type_hash;
+
+  constexpr explicit FrameTopicGroup(const char *pfx,
+                                     FrameTopicQos q = FrameTopicQos{},
+                                     uint32_t hash = 0u) noexcept
+      : prefix(pfx), qos(q), type_hash(hash) {}
+
+  template <typename Int,
+            typename std::enable_if<std::is_integral<Int>::value &&
+                                        !std::is_same<Int, bool>::value,
+                                    int>::type = 0>
+  BoundFrameTopic operator[](Int index) const noexcept {
+    uint32_t idx = 0u;
+    if (!detail::ToTopicIndex(index, &idx)) {
+      return BoundFrameTopic{TopicPath{}, qos, type_hash};
+    }
+    return BoundFrameTopic{TopicPath::MakeFromIndex(prefix, idx), qos,
+                           type_hash};
+  }
+
+  BoundFrameTopic operator[](const char *key) const noexcept {
+    return BoundFrameTopic{TopicPath::MakeFromKey(prefix, key), qos, type_hash};
+  }
+};
+
+// ============================================================================
 // Pluggable Codec<T> Trait (Protobuf / Nanopb / FlatBuffers / MessagePack)
 // ============================================================================
 
@@ -403,7 +467,7 @@ struct BytesTopicGroup {
 ///   - static size_t MaxEncodedSize(const MyType &msg) noexcept;
 ///   - static bool Encode(const MyType &msg, void *dst, size_t cap, uint32_t *out_len) noexcept;
 ///   - static bool Decode(const void *src, size_t len, MyType *out_msg) noexcept;
-template <typename T, typename Enable = void>
+template <typename T, typename Enable>
 struct Codec;
 
 }  // namespace umx

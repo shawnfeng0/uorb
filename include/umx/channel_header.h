@@ -35,6 +35,7 @@ constexpr size_t kMaxRejectNewSubscribers = kDefaultTrackedConsumers;
 enum class ChannelMode : uint8_t {
   kInline = 0,
   kZeroCopy = 1,
+  kFramePool = 2,
 };
 
 enum class ConsumePolicy : uint8_t {

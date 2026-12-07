@@ -32,6 +32,7 @@ typedef struct umx_sample_view_s umx_sample_view_t;
 typedef enum {
   UMX_CHANNEL_INLINE = 0,
   UMX_CHANNEL_ZERO_COPY = 1,
+  UMX_CHANNEL_FRAME_POOL = 2,
 } umx_channel_mode_t;
 
 typedef enum {

@@ -115,7 +115,7 @@
     - **`kStrict`（严格消费 / 参与背压）**：从订阅位置（`kFromCurrent` / `kFromLatest` / `kFromEarliest`）开始必须逐条收到，队列满时发布端返回 `UMX_ERR_FULL`，绝不覆写尚未消费的槽位（跨进程 `SIGKILL` 后自动通过 PID 存活探测释放背压）。
   - **补充保留策略（`RetentionPolicy`）**：支持 `kAtLeastOneConsumed`（每条消息在被至少一个订阅者/消费者组消费前不允许覆盖或提前回收）与 `kStrictSubscribersOnly`（只保护已注册的 `kStrict` 订阅者/组）。
   - **Kafka 风格消费者组（`ConsumerGroup`）**：支持在订阅时指定 `group_id`（`0` = 独立广播，非 `0` = 竞争消费者组）；同组多个订阅者通过 32-bit 无锁 CAS 竞争分摊消息（每条消息仅被组内一个 worker 消费），不同组之间各自独立收到完整消息流，且每个消费者组可独立配置 `kStrict` 或 `kBestEffort`。
-- **`REQ-API-15` `[ ]`（v0.2）四层零宏类型分级与序列化架构（方案 1：核心零 IDL + C++17 零宏反射 + FlatBuffers 优先适配）**
+- **`REQ-API-15` `[x]`（v0.2 Step 3）四层零宏类型分级与序列化架构（方案 1：核心零 IDL + C++17 零宏反射 + FlatBuffers 优先适配）**
   - **严格零宏原则**：不要求用户编写任何字段声明宏（如 `UMX_FIELDS`/`UMX_SERIALIZABLE`），用户照常编写原生 C++ `struct`，由编译器结合 C++17 `std::is_aggregate` + 结构化绑定自动完成成员遍历、递归类型检查与结构哈希计算。
   - **Tier 1 — 平凡 Wire-Safe POD**：经编译期递归成员扫描确认无隐蔽指针/函数指针后，直接走 `InlineRing` / `SnapshotPool` 零拷贝直传（支持进程内、跨进程 SHM 与跨系统链路）。
   - **Tier 2 — 可序列化非平凡类型（零宏自动反射）**：独立可选头文件 `<umx/codec_stl.h>` 开箱支持 `std::string`、`std::vector<T>`、`std::array<T,N>`、`std::optional<T>`、`std::pair`/`std::tuple`、`std::map`/`std::unordered_map`/`std::set`、C 数组及任意嵌套聚合 `struct`（最多 64 字段），紧凑小端二进制编码 + 递归结构 `TypeHash`，原地编入 `ZeroCopyRing` + Shrink-on-Send（MCU 不 `#include` 仍保持核心零 STL 依赖）。
@@ -145,8 +145,8 @@
 | **REQ-CORE-02** | `[x]` | v0.1 | `InlineRing` 定长无锁 SeqLock 环（2x 物理槽、`writer_pid` `ESRCH` 确定性 `SIGKILL` 恢复）。 |
 | **REQ-CORE-03** | `[x]` | v0.1 | `ZeroCopyRing` 连续无空洞环形 `ByteArena`（消除固定分档内存空洞 + 自适应粒度单 32-bit 原子 CAS + **Shrink-on-Send** + `HeldTable` 跨进程 `SIGKILL` 租约与游标回收）。 |
 | **REQ-CORE-04** | `[x]` | v0.1 | 跨进程与进程内 `ChannelWake`（Vyukov `Eventcount` 零 RMW 通知快路径 + Linux `futex` / 5.16+ `SYS_futex_waitv` + macOS `os_sync_wait_on_address` + RTOS 零堆桶锁条件变量 + `EINTR` -> `UMX_ERR_CANCELED`）。 |
-| **REQ-CORE-05** | `[ ]` | v0.2 | **固定尺寸大内存原始帧零拷贝无阻塞通道（`SnapshotPool` / `LatestBuffer` 模式）**：面向 720p/1080p/4K 原始图像等固定大尺寸帧，借鉴 `zeroring::LatestBuffer`（鸽巢原理 `N = MaxReaders + 2` 槽）与 `ChunkPool`（32-bit ABA 无锁空闲链表 + 跳过读者钉住槽位），支持 64B 对齐真零拷贝、1 写 N 读、慢读者长时持有单帧绝不阻塞发布者与快读者，并兼容跨进程 SHM + `HeldTable` `SIGKILL` 回收。 |
-| **REQ-CORE-06** | `[ ]` | v0.2 | **进程内非平凡对象通道（`ObjectRing<T>`，仅 `Scope::kProcess`）**：支撑含函数指针、回调、非平凡对象的进程内/RTOS 内通信，支持 placement-new 构造与析构生命周期管理、`kBestEffort`/`kStrict` 混合订阅与消费者组，编译期锁死禁止跨进程/跨系统导出。 |
+| **REQ-CORE-05** | `[x]` | v0.2 Step 3 | **固定尺寸大内存原始帧零拷贝无阻塞通道（`FramePool` 模式）**：面向 720p/1080p/4K 原始图像等固定大尺寸帧，借鉴 `zeroring::LatestBuffer`（鸽巢原理 `N = MaxReaders + 2` 槽）与 `ChunkPool`（32-bit ABA 无锁空闲链表 + 跳过读者钉住槽位），支持 64B 对齐真零拷贝、1 写 N 读、慢读者长时持有单帧绝不阻塞发布者与快读者，并兼容跨进程 SHM + `HeldTable` `SIGKILL` 回收。 |
+| **REQ-CORE-06** | `[x]` | v0.2 Step 3 | **进程内非平凡对象通道（`ObjectRing<T>`，仅 `Scope::kProcess`）**：支撑含函数指针、回调、非平凡对象的进程内/RTOS 内通信，支持 placement-new 构造与析构生命周期管理、`kBestEffort`/`kStrict` 混合订阅与消费者组，编译期锁死禁止跨进程/跨系统导出。 |
 | **REQ-CORE-07** | `[x]` | v0.2 | **底层工程加固（吸收 `zeroring` 最新实践）**：单核 MCU `PauseOrYield()` / `SpinBackoffStep()` 防优先级反转；`CondVar::WaitUntilNs` 24 小时切片防 32-bit `time_t` 溢出；`InlineRing` 原子载荷读写采用 `__atomic_load_n`/`__atomic_store_n`；引入零同步 `SpscByteRing`（BipBuffer）供 `umx_link` 复用；ARM 交叉构建增加 `0 __atomic_*_8` 符号门禁。 |
 | **REQ-CORE-08** | `[ ]` | v0.2 | **RTOS 多调度器定向唤醒（消除全局 `AnyWakeHub` 惊群）**：针对进程内/RTOS 同时运行多个不同优先级 `EventLoop` 的场景，优化 `wake.cc` 当前全局单 `AnyWakeHub` 广播机制，支持按调度组/等待者定向通知，避免高频话题发布无效唤醒无关或低优先级调度线程。 |
 

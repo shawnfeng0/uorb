@@ -15,6 +15,7 @@
 #include <atomic>
 #include <type_traits>
 
+#include <umx/frame_pool.h>
 #include <umx/inline_ring.h>
 #include <umx/region.h>
 #include <umx/topic.h>
@@ -30,6 +31,7 @@ void RetainBacking(ChannelBacking *b) noexcept;
 void ReleaseBacking(ChannelBacking *b) noexcept;
 InlineRing BackingInlineRing(ChannelBacking *b) noexcept;
 ZeroCopyRing BackingZeroCopyRing(ChannelBacking *b) noexcept;
+FramePool BackingFramePool(ChannelBacking *b) noexcept;
 ChannelMode BackingMode(const ChannelBacking *b) noexcept;
 const ChannelContractHeader *BackingContract(const ChannelBacking *b) noexcept;
 }  // namespace detail
@@ -154,9 +156,10 @@ class Loan {
 template <typename T>
 class Publisher {
  public:
-  static_assert(std::is_trivially_copyable<T>::value &&
-                    std::is_standard_layout<T>::value,
-                "umx::Publisher<T> requires wire-safe POD struct T");
+  static_assert(
+      IsWireSafePod<T>::value,
+      "umx::Publisher<T> requires wire-safe POD struct T without pointers or "
+      "function pointers (use EncodedPublisher<T> or LocalChannel<T>)");
 
   Publisher() noexcept = default;
   explicit Publisher(umx_err err) noexcept : err_(err) {}
@@ -233,9 +236,10 @@ class Publisher {
 template <typename T>
 class Subscriber {
  public:
-  static_assert(std::is_trivially_copyable<T>::value &&
-                    std::is_standard_layout<T>::value,
-                "umx::Subscriber<T> requires wire-safe POD struct T");
+  static_assert(
+      IsWireSafePod<T>::value,
+      "umx::Subscriber<T> requires wire-safe POD struct T without pointers or "
+      "function pointers (use EncodedSubscriber<T> or LocalChannel<T>)");
 
   Subscriber() noexcept = default;
   explicit Subscriber(umx_err err) noexcept : err_(err) {}
@@ -568,6 +572,164 @@ class BytesSubscriber {
 };
 
 // ============================================================================
+// Fixed-Size Large-Frame Zero-Copy FrameLoan, FrameView, FramePublisher/Sub
+// ============================================================================
+
+class FrameLoan {
+ public:
+  FrameLoan() noexcept = default;
+  explicit FrameLoan(umx_err err) noexcept : err_(err) {}
+  ~FrameLoan() noexcept { Discard(); }
+
+  FrameLoan(const FrameLoan &) = delete;
+  FrameLoan &operator=(const FrameLoan &) = delete;
+
+  FrameLoan(FrameLoan &&other) noexcept;
+  FrameLoan &operator=(FrameLoan &&other) noexcept;
+
+  bool valid() const noexcept { return err_ == UMX_OK && loan_.valid(); }
+  explicit operator bool() const noexcept { return valid(); }
+  umx_err error() const noexcept { return err_; }
+
+  void *data() noexcept { return loan_.data(); }
+  const void *data() const noexcept { return loan_.data(); }
+  uint8_t *bytes() noexcept { return loan_.bytes(); }
+  uint32_t capacity() const noexcept { return loan_.capacity(); }
+  uint32_t slot_index() const noexcept { return loan_.slot_index(); }
+
+  umx_err Send(uint32_t actual_len, uint64_t stamp_ns = 0u,
+               uint16_t flags = 0u) noexcept;
+  umx_err SendFull(uint64_t stamp_ns = 0u, uint16_t flags = 0u) noexcept {
+    return Send(capacity(), stamp_ns, flags);
+  }
+  void Discard() noexcept;
+
+ private:
+  friend class FramePublisher;
+
+  FrameLoan(detail::ChannelBacking *b, FramePoolLoan &&l) noexcept;
+
+  detail::ChannelBacking *backing_{nullptr};
+  FramePoolLoan loan_{};
+  umx_err err_{UMX_ERR_INVALID};
+};
+
+class FrameView {
+ public:
+  FrameView() noexcept = default;
+  ~FrameView() noexcept { Release(); }
+
+  FrameView(const FrameView &) = delete;
+  FrameView &operator=(const FrameView &) = delete;
+
+  FrameView(FrameView &&other) noexcept;
+  FrameView &operator=(FrameView &&other) noexcept;
+
+  bool valid() const noexcept { return view_.valid(); }
+  explicit operator bool() const noexcept { return valid(); }
+
+  const void *data() const noexcept { return view_.data(); }
+  const uint8_t *bytes() const noexcept { return view_.bytes(); }
+  uint32_t size() const noexcept { return view_.size(); }
+  uint32_t slot_index() const noexcept { return view_.slot_index(); }
+  const SampleMeta &meta() const noexcept { return view_.meta(); }
+
+  void Release() noexcept;
+
+ private:
+  friend class FrameSubscriber;
+
+  FrameView(detail::ChannelBacking *b, FramePoolView &&v) noexcept;
+
+  detail::ChannelBacking *backing_{nullptr};
+  FramePoolView view_{};
+};
+
+class FramePublisher {
+ public:
+  FramePublisher() noexcept = default;
+  explicit FramePublisher(umx_err err) noexcept : err_(err) {}
+  ~FramePublisher() noexcept { Close(); }
+
+  FramePublisher(const FramePublisher &) = delete;
+  FramePublisher &operator=(const FramePublisher &) = delete;
+
+  FramePublisher(FramePublisher &&other) noexcept;
+  FramePublisher &operator=(FramePublisher &&other) noexcept;
+
+  bool valid() const noexcept { return err_ == UMX_OK && writer_.valid(); }
+  explicit operator bool() const noexcept { return valid(); }
+  umx_err error() const noexcept { return err_; }
+
+  void Close() noexcept;
+
+  FrameLoan LoanFrame() noexcept;
+  umx_err Publish(const void *data, uint32_t len, uint64_t stamp_ns = 0u,
+                  uint16_t flags = 0u) noexcept;
+  uint32_t SubscriberCount() const noexcept {
+    return valid() ? writer_.SubscriberCount() : 0u;
+  }
+
+ private:
+  friend class Node;
+
+  FramePublisher(detail::ChannelBacking *b, FramePoolWriter &&w) noexcept;
+
+  detail::ChannelBacking *backing_{nullptr};
+  FramePoolWriter writer_{};
+  umx_err err_{UMX_ERR_INVALID};
+};
+
+class FrameSubscriber {
+ public:
+  FrameSubscriber() noexcept = default;
+  explicit FrameSubscriber(umx_err err) noexcept : err_(err) {}
+  ~FrameSubscriber() noexcept { Close(); }
+
+  FrameSubscriber(const FrameSubscriber &) = delete;
+  FrameSubscriber &operator=(const FrameSubscriber &) = delete;
+
+  FrameSubscriber(FrameSubscriber &&other) noexcept;
+  FrameSubscriber &operator=(FrameSubscriber &&other) noexcept;
+
+  bool valid() const noexcept { return err_ == UMX_OK && reader_.valid(); }
+  explicit operator bool() const noexcept { return valid(); }
+  umx_err error() const noexcept { return err_; }
+
+  void Close() noexcept;
+
+  void SetMaxAgeNs(uint64_t max_age_ns) noexcept { max_age_ns_ = max_age_ns; }
+  uint64_t max_age_ns() const noexcept { return max_age_ns_; }
+  uint64_t expired_count() const noexcept { return expired_count_; }
+
+  bool HasData() const noexcept { return valid() && reader_.HasData(); }
+  umx_err WaitForData(int64_t timeout_ns,
+                      const std::atomic<bool> *cancel = nullptr) const noexcept;
+  umx_err TryTakeView(FrameView *out_view) noexcept;
+  umx_err TakeView(FrameView *out_view, int64_t timeout_ns = -1,
+                   const std::atomic<bool> *cancel = nullptr) noexcept;
+
+  uint64_t dropped_count() const noexcept {
+    return valid() ? reader_.dropped_count() : 0u;
+  }
+
+  WaitChannelItem MakeWaitItem() const noexcept {
+    return valid() ? reader_.MakeWaitItem() : WaitChannelItem{};
+  }
+
+ private:
+  friend class Node;
+
+  FrameSubscriber(detail::ChannelBacking *b, FramePoolReader &&r) noexcept;
+
+  detail::ChannelBacking *backing_{nullptr};
+  FramePoolReader reader_{};
+  uint64_t max_age_ns_{0u};
+  uint64_t expired_count_{0u};
+  umx_err err_{UMX_ERR_INVALID};
+};
+
+// ============================================================================
 // Type-Erased RawPublisher / RawSubscriber (For Bridges, Recorders, & CLI)
 // ============================================================================
 
@@ -818,6 +980,37 @@ class Node {
                                  uint32_t type_hash,
                                  const SubscribeOptions &opts) noexcept;
 
+  // ---- Fixed-Size Large-Frame Zero-Copy Pub/Sub (FramePool, Mode C) ----
+
+  FramePublisher AdvertiseFrames(const FrameTopic &topic) noexcept {
+    return AdvertiseFrames(topic.path, topic.qos, topic.type_hash);
+  }
+
+  FramePublisher AdvertiseFrames(const BoundFrameTopic &topic) noexcept {
+    if (!topic.path.valid()) return FramePublisher(UMX_ERR_INVALID);
+    return AdvertiseFrames(topic.c_str(), topic.qos, topic.type_hash);
+  }
+
+  FramePublisher AdvertiseFrames(const char *path, FrameTopicQos qos,
+                                 uint32_t type_hash = 0u) noexcept;
+
+  FrameSubscriber SubscribeFrames(
+      const FrameTopic &topic,
+      ConsumePolicy policy = ConsumePolicy::kSequential) noexcept {
+    return SubscribeFrames(topic.path, topic.qos, topic.type_hash, policy);
+  }
+
+  FrameSubscriber SubscribeFrames(
+      const BoundFrameTopic &topic,
+      ConsumePolicy policy = ConsumePolicy::kSequential) noexcept {
+    if (!topic.path.valid()) return FrameSubscriber(UMX_ERR_INVALID);
+    return SubscribeFrames(topic.c_str(), topic.qos, topic.type_hash, policy);
+  }
+
+  FrameSubscriber SubscribeFrames(
+      const char *path, FrameTopicQos qos, uint32_t type_hash = 0u,
+      ConsumePolicy policy = ConsumePolicy::kSequential) noexcept;
+
   // ---- Type-Erased Raw Pub/Sub (For Bridges & Tools) ----
 
   RawPublisher AdvertiseRaw(const char *path,
@@ -854,6 +1047,8 @@ class Node {
                                const InlineRingConfig &cfg) noexcept;
   umx_err RegisterStaticZeroCopy(const char *path, void *buffer, size_t size,
                                  const ZeroCopyRingConfig &cfg) noexcept;
+  umx_err RegisterStaticFramePool(const char *path, void *buffer, size_t size,
+                                  const FramePoolConfig &cfg) noexcept;
 
   // ---- Topic Discovery & Cleanup ----
 
@@ -873,6 +1068,9 @@ class Node {
   umx_err OpenOrCreateZeroCopyBacking(const char *path,
                                       const ZeroCopyRingConfig &cfg,
                                       detail::ChannelBacking **out) noexcept;
+  umx_err OpenOrCreateFramePoolBacking(const char *path,
+                                       const FramePoolConfig &cfg,
+                                       detail::ChannelBacking **out) noexcept;
   umx_err OpenExistingBacking(const char *path,
                               detail::ChannelBacking **out) noexcept;
   void TrackPinnedBacking(detail::ChannelBacking *b) noexcept;

@@ -7,6 +7,7 @@
  */
 
 #include <umx/event_loop.h>
+#include <umx/frame_pool.h>
 #include <umx/inline_ring.h>
 #include <umx/node.h>
 #include <umx/region.h>
@@ -769,7 +770,64 @@ void TestSpscAndKafkaOnMcu() {
   UMX_RTOS_CHECK(pub.Publish(&p3) == UMX_OK);
   UMX_RTOS_CHECK(gw1.TryTake(&o1) == UMX_OK && o1.seq_val == 33u);
 
-  std::printf("[PASS] 13/13 umx v0.2 SpscByteRing & Kafka strict/group on Cortex-M3\n");
+  std::printf("[PASS] 13/14 umx v0.2 SpscByteRing & Kafka strict/group on Cortex-M3\n");
+}
+
+// 14. Mode C FramePool static zero-heap zero-copy fixed-size frame sharing on Cortex-M3
+void TestFramePoolOnMcu() {
+  alignas(64) static uint8_t s_fp_buf[1536];
+
+  umx::FramePoolConfig cfg{};
+  cfg.type_hash = 0xCAFEBABEu;
+  cfg.frame_bytes = 64u;
+  cfg.payload_align = 64u;
+  cfg.slot_count = 4u;
+  cfg.max_subscribers = 2u;
+  cfg.durability = umx::Durability::kVolatile;
+  cfg.scope = umx::Scope::kProcess;
+
+  const size_t req = umx::FramePool::RequiredBytes(cfg);
+  UMX_RTOS_CHECK(req > 0u && req <= sizeof(s_fp_buf));
+
+  umx::StaticRegion sr;
+  UMX_RTOS_CHECK(sr.Attach(s_fp_buf, sizeof(s_fp_buf), 64u) == UMX_OK);
+
+  umx::FramePool pool;
+  UMX_RTOS_CHECK(pool.Init(sr.view(), cfg) == UMX_OK);
+
+  umx::FramePoolWriter pub;
+  umx::FramePoolReader sub1, sub2;
+  UMX_RTOS_CHECK(pub.Bind(pool, 9u) == UMX_OK);
+  UMX_RTOS_CHECK(sub1.Bind(pool) == UMX_OK);
+  UMX_RTOS_CHECK(sub2.Bind(pool) == UMX_OK);
+
+  umx::FramePoolLoan loan;
+  UMX_RTOS_CHECK(pub.LoanFrame(&loan) == UMX_OK);
+  UMX_RTOS_CHECK((reinterpret_cast<uintptr_t>(loan.data()) & 63u) == 0u);
+  std::memset(loan.data(), 0x5A, 64u);
+  const void *loan_ptr = loan.data();
+  UMX_RTOS_CHECK(loan.Send(64u, 7777ULL, UMX_FLAG_KEYFRAME) == UMX_OK);
+
+  umx::FramePoolView v1, v2;
+  UMX_RTOS_CHECK(sub1.TryTakeView(&v1) == UMX_OK);
+  UMX_RTOS_CHECK(sub2.TryTakeView(&v2) == UMX_OK);
+  UMX_RTOS_CHECK(v1.data() == loan_ptr && v2.data() == loan_ptr);
+  UMX_RTOS_CHECK(v1.size() == 64u && v1.meta().flags == UMX_FLAG_KEYFRAME);
+  UMX_RTOS_CHECK(static_cast<const uint8_t *>(v1.data())[63] == 0x5Au);
+
+  // While sub2 holds v2, publisher can still cycle remaining 3 slots without blocking.
+  v1.Release();
+  for (uint32_t i = 0; i < 6u; ++i) {
+    umx::FramePoolLoan next;
+    UMX_RTOS_CHECK(pub.LoanFrame(&next) == UMX_OK);
+    UMX_RTOS_CHECK(next.data() != v2.data());
+    UMX_RTOS_CHECK(next.Send(32u) == UMX_OK);
+  }
+  UMX_RTOS_CHECK(static_cast<const uint8_t *>(v2.data())[0] == 0x5Au);
+  v2.Release();
+
+  std::printf("[PASS] 14/14 umx Mode C FramePool (%u B) 64B-aligned zero-copy on Cortex-M3\n",
+              static_cast<unsigned>(req));
 }
 
 int RunAllSmokeTests(const char *platform_banner) {
@@ -787,6 +845,7 @@ int RunAllSmokeTests(const char *platform_banner) {
   TestEventLoopAndAsyncOnMcu();
   TestLifespanAndOnGroupDataOnMcu();
   TestSpscAndKafkaOnMcu();
+  TestFramePoolOnMcu();
   std::printf("UMX_RTOS_ALL_PASS (%s)\n", platform_banner);
   std::fflush(stdout);
   QemuExit(0);

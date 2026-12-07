@@ -39,6 +39,7 @@ set(UMX_SOURCES
     src/core/wake.cc
     src/core/inline_ring.cc
     src/core/zero_copy_ring.cc
+    src/core/frame_pool.cc
     src/core/node.cc
     src/core/event_loop.cc
     src/core/easy_runtime.cc
@@ -82,11 +83,13 @@ if (UMX_BUILD_TESTS)
         tests/region_test.cc
         tests/inline_ring_test.cc
         tests/zero_copy_ring_test.cc
+        tests/frame_pool_test.cc
         tests/wake_test.cc
         tests/node_test.cc
         tests/event_loop_test.cc
         tests/v02_group_lifespan_test.cc
         tests/v02_kafka_hardening_test.cc
+        tests/v02_serialization_test.cc
     )
     if (UMX_ENABLE_SHM)
         list(APPEND UMX_TEST_SOURCES tests/shm_region_test.cc)

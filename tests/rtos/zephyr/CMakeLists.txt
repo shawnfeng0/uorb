@@ -28,6 +28,7 @@ target_sources(app PRIVATE
     "${UMX_ROOT}/src/core/wake.cc"
     "${UMX_ROOT}/src/core/inline_ring.cc"
     "${UMX_ROOT}/src/core/zero_copy_ring.cc"
+    "${UMX_ROOT}/src/core/frame_pool.cc"
     "${UMX_ROOT}/src/core/node.cc"
     "${UMX_ROOT}/src/core/event_loop.cc"
     "${UMX_ROOT}/src/api/umx_c.cc"

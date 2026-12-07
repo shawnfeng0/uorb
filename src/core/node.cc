@@ -29,6 +29,7 @@ struct ChannelBacking {
 
   InlineRing inline_ring{};
   ZeroCopyRing zc_ring{};
+  FramePool frame_pool{};
 
   ChannelBacking *next{nullptr};
 
@@ -150,6 +151,10 @@ ZeroCopyRing BackingZeroCopyRing(ChannelBacking *b) noexcept {
   return b ? b->zc_ring : ZeroCopyRing{};
 }
 
+FramePool BackingFramePool(ChannelBacking *b) noexcept {
+  return b ? b->frame_pool : FramePool{};
+}
+
 ChannelMode BackingMode(const ChannelBacking *b) noexcept {
   return b ? b->mode : ChannelMode::kInline;
 }
@@ -157,6 +162,7 @@ ChannelMode BackingMode(const ChannelBacking *b) noexcept {
 const ChannelContractHeader *BackingContract(const ChannelBacking *b) noexcept {
   if (!b) return nullptr;
   if (b->mode == ChannelMode::kInline) return b->inline_ring.contract();
+  if (b->mode == ChannelMode::kFramePool) return b->frame_pool.contract();
   return b->zc_ring.contract();
 }
 
@@ -242,6 +248,23 @@ umx_err VerifyShmZcCb(const void *addr, size_t size, void *ctx) noexcept {
   const auto *cfg = static_cast<const ZeroCopyRingConfig *>(ctx);
   ZeroCopyRing r;
   return r.Attach(
+      RegionView{const_cast<uint8_t *>(static_cast<const uint8_t *>(addr)),
+                 size},
+      *cfg);
+}
+
+umx_err InitShmFramePoolCb(void *addr, size_t size, bool was_abandoned,
+                           void *ctx) noexcept {
+  const auto *cfg = static_cast<const FramePoolConfig *>(ctx);
+  FramePool p;
+  return p.Init(RegionView{static_cast<uint8_t *>(addr), size}, *cfg,
+                was_abandoned);
+}
+
+umx_err VerifyShmFramePoolCb(const void *addr, size_t size, void *ctx) noexcept {
+  const auto *cfg = static_cast<const FramePoolConfig *>(ctx);
+  FramePool p;
+  return p.Attach(
       RegionView{const_cast<uint8_t *>(static_cast<const uint8_t *>(addr)),
                  size},
       *cfg);
@@ -1056,6 +1079,91 @@ umx_err Node::OpenOrCreateZeroCopyBacking(
 #endif
 }
 
+umx_err Node::OpenOrCreateFramePoolBacking(
+    const char *path, const FramePoolConfig &cfg,
+    detail::ChannelBacking **out) noexcept {
+  *out = nullptr;
+  if (!valid()) return err_;
+  if (!ValidateTopicName(path)) return UMX_ERR_INVALID;
+
+  {
+    pal::LockGuard<pal::Mutex> lk(detail::g_proc_reg.Mu());
+    detail::ChannelBacking *existing =
+        detail::g_proc_reg.FindLocked(domain_, path);
+    if (existing) {
+      if (existing->mode != ChannelMode::kFramePool) {
+        return UMX_ERR_QOS_MISMATCH;
+      }
+      FramePool verify_pool;
+      const umx_err vrc = verify_pool.Attach(existing->region_view(), cfg);
+      if (vrc != UMX_OK) return vrc;
+      detail::RetainBacking(existing);
+      *out = existing;
+      return UMX_OK;
+    }
+
+    if (!UseShmForScope(cfg.scope)) {
+      FramePoolConfig eff = cfg;
+      eff.scope = Scope::kProcess;
+      const size_t req = FramePool::RequiredBytes(eff);
+      if (req == 0u) return UMX_ERR_INVALID;
+
+      auto *b = pal::New<detail::ChannelBacking>();
+      if (!b) return UMX_ERR_NO_MEM;
+      const umx_err arc = b->heap_reg.Allocate(req, 64u);
+      if (arc != UMX_OK) {
+        pal::Delete(b);
+        return arc;
+      }
+      const umx_err irc = b->frame_pool.Init(b->heap_reg.view(), eff);
+      if (irc != UMX_OK) {
+        pal::Delete(b);
+        return irc;
+      }
+      b->mode = ChannelMode::kFramePool;
+      b->is_shm = false;
+      ::memcpy(b->domain, domain_, sizeof(b->domain));
+      const size_t plen = ::strlen(path);
+      ::memcpy(b->topic, path, plen + 1u);
+      detail::g_proc_reg.InsertLocked(b);
+      *out = b;
+      TrackPinnedBacking(b);
+      return UMX_OK;
+    }
+  }
+
+#if UMX_ENABLE_SHM
+  const size_t req = FramePool::RequiredBytes(cfg);
+  if (req == 0u) return UMX_ERR_INVALID;
+
+  auto *b = pal::New<detail::ChannelBacking>();
+  if (!b) return UMX_ERR_NO_MEM;
+
+  FramePoolConfig mut_cfg = cfg;
+  const umx_err orc = b->shm_reg.OpenOrCreate(
+      path, req, MakeShmOptions(), &InitShmFramePoolCb, &VerifyShmFramePoolCb,
+      &mut_cfg);
+  if (orc != UMX_OK) {
+    pal::Delete(b);
+    return orc;
+  }
+  const umx_err arc = b->frame_pool.Attach(b->shm_reg.view(), cfg);
+  if (arc != UMX_OK) {
+    pal::Delete(b);
+    return arc;
+  }
+  b->mode = ChannelMode::kFramePool;
+  b->is_shm = true;
+  ::memcpy(b->domain, domain_, sizeof(b->domain));
+  const size_t plen = ::strlen(path);
+  ::memcpy(b->topic, path, plen + 1u);
+  *out = b;
+  return UMX_OK;
+#else
+  return UMX_ERR_UNSUPPORTED;
+#endif
+}
+
 umx_err Node::OpenExistingBacking(const char *path,
                                   detail::ChannelBacking **out) noexcept {
   *out = nullptr;
@@ -1185,6 +1293,270 @@ BytesSubscriber Node::SubscribeBytes(const char *path, BytesTopicQos qos,
     return BytesSubscriber(brc);
   }
   return BytesSubscriber(backing, static_cast<ZeroCopyReader &&>(reader));
+}
+
+// ============================================================================
+// FrameLoan / FrameView / FramePublisher / FrameSubscriber (Mode C)
+// ============================================================================
+
+FrameLoan::FrameLoan(detail::ChannelBacking *b, FramePoolLoan &&l) noexcept
+    : backing_(b), loan_(static_cast<FramePoolLoan &&>(l)), err_(UMX_OK) {
+  detail::RetainBacking(backing_);
+}
+
+FrameLoan::FrameLoan(FrameLoan &&other) noexcept
+    : backing_(other.backing_),
+      loan_(static_cast<FramePoolLoan &&>(other.loan_)),
+      err_(other.err_) {
+  other.backing_ = nullptr;
+  other.err_ = UMX_ERR_INVALID;
+}
+
+FrameLoan &FrameLoan::operator=(FrameLoan &&other) noexcept {
+  if (this != &other) {
+    Discard();
+    backing_ = other.backing_;
+    loan_ = static_cast<FramePoolLoan &&>(other.loan_);
+    err_ = other.err_;
+    other.backing_ = nullptr;
+    other.err_ = UMX_ERR_INVALID;
+  }
+  return *this;
+}
+
+umx_err FrameLoan::Send(uint32_t actual_len, uint64_t stamp_ns,
+                        uint16_t flags) noexcept {
+  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
+  const umx_err rc = loan_.Send(actual_len, stamp_ns, flags);
+  detail::ReleaseBacking(backing_);
+  backing_ = nullptr;
+  err_ = UMX_ERR_INVALID;
+  return rc;
+}
+
+void FrameLoan::Discard() noexcept {
+  loan_.Discard();
+  if (backing_) {
+    detail::ReleaseBacking(backing_);
+    backing_ = nullptr;
+  }
+}
+
+FrameView::FrameView(detail::ChannelBacking *b, FramePoolView &&v) noexcept
+    : backing_(b), view_(static_cast<FramePoolView &&>(v)) {
+  detail::RetainBacking(backing_);
+}
+
+FrameView::FrameView(FrameView &&other) noexcept
+    : backing_(other.backing_),
+      view_(static_cast<FramePoolView &&>(other.view_)) {
+  other.backing_ = nullptr;
+}
+
+FrameView &FrameView::operator=(FrameView &&other) noexcept {
+  if (this != &other) {
+    Release();
+    backing_ = other.backing_;
+    view_ = static_cast<FramePoolView &&>(other.view_);
+    other.backing_ = nullptr;
+  }
+  return *this;
+}
+
+void FrameView::Release() noexcept {
+  view_.Release();
+  if (backing_) {
+    detail::ReleaseBacking(backing_);
+    backing_ = nullptr;
+  }
+}
+
+FramePublisher::FramePublisher(detail::ChannelBacking *b,
+                               FramePoolWriter &&w) noexcept
+    : backing_(b), writer_(static_cast<FramePoolWriter &&>(w)), err_(UMX_OK) {}
+
+FramePublisher::FramePublisher(FramePublisher &&other) noexcept
+    : backing_(other.backing_),
+      writer_(static_cast<FramePoolWriter &&>(other.writer_)),
+      err_(other.err_) {
+  other.backing_ = nullptr;
+  other.err_ = UMX_ERR_INVALID;
+}
+
+FramePublisher &FramePublisher::operator=(FramePublisher &&other) noexcept {
+  if (this != &other) {
+    Close();
+    backing_ = other.backing_;
+    writer_ = static_cast<FramePoolWriter &&>(other.writer_);
+    err_ = other.err_;
+    other.backing_ = nullptr;
+    other.err_ = UMX_ERR_INVALID;
+  }
+  return *this;
+}
+
+void FramePublisher::Close() noexcept {
+  writer_.Close();
+  if (backing_) {
+    detail::ReleaseBacking(backing_);
+    backing_ = nullptr;
+  }
+}
+
+FrameLoan FramePublisher::LoanFrame() noexcept {
+  if (!valid()) return FrameLoan(err_ != UMX_OK ? err_ : UMX_ERR_INVALID);
+  FramePoolLoan raw_loan;
+  const umx_err rc = writer_.LoanFrame(&raw_loan);
+  if (rc != UMX_OK) return FrameLoan(rc);
+  return FrameLoan(backing_, static_cast<FramePoolLoan &&>(raw_loan));
+}
+
+umx_err FramePublisher::Publish(const void *data, uint32_t len,
+                                uint64_t stamp_ns, uint16_t flags) noexcept {
+  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
+  return writer_.Publish(data, len, stamp_ns, flags);
+}
+
+FrameSubscriber::FrameSubscriber(detail::ChannelBacking *b,
+                                 FramePoolReader &&r) noexcept
+    : backing_(b), reader_(static_cast<FramePoolReader &&>(r)), err_(UMX_OK) {}
+
+FrameSubscriber::FrameSubscriber(FrameSubscriber &&other) noexcept
+    : backing_(other.backing_),
+      reader_(static_cast<FramePoolReader &&>(other.reader_)),
+      max_age_ns_(other.max_age_ns_),
+      expired_count_(other.expired_count_),
+      err_(other.err_) {
+  other.backing_ = nullptr;
+  other.max_age_ns_ = 0u;
+  other.expired_count_ = 0u;
+  other.err_ = UMX_ERR_INVALID;
+}
+
+FrameSubscriber &FrameSubscriber::operator=(FrameSubscriber &&other) noexcept {
+  if (this != &other) {
+    Close();
+    backing_ = other.backing_;
+    reader_ = static_cast<FramePoolReader &&>(other.reader_);
+    max_age_ns_ = other.max_age_ns_;
+    expired_count_ = other.expired_count_;
+    err_ = other.err_;
+    other.backing_ = nullptr;
+    other.max_age_ns_ = 0u;
+    other.expired_count_ = 0u;
+    other.err_ = UMX_ERR_INVALID;
+  }
+  return *this;
+}
+
+void FrameSubscriber::Close() noexcept {
+  reader_.Close();
+  if (backing_) {
+    detail::ReleaseBacking(backing_);
+    backing_ = nullptr;
+  }
+}
+
+umx_err FrameSubscriber::WaitForData(
+    int64_t timeout_ns, const std::atomic<bool> *cancel) const noexcept {
+  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
+  return reader_.WaitForData(timeout_ns, cancel);
+}
+
+umx_err FrameSubscriber::TryTakeView(FrameView *out_view) noexcept {
+  if (!valid() || !out_view) return UMX_ERR_INVALID;
+  for (;;) {
+    FramePoolView raw_view;
+    const umx_err rc = reader_.TryTakeView(&raw_view);
+    if (rc != UMX_OK) return rc;
+    if (max_age_ns_ > 0u) {
+      const uint64_t now = pal::MonotonicTimeNs();
+      if (now > raw_view.meta().published_ns &&
+          (now - raw_view.meta().published_ns) > max_age_ns_) {
+        ++expired_count_;
+        continue;
+      }
+    }
+    *out_view = FrameView(backing_, static_cast<FramePoolView &&>(raw_view));
+    return UMX_OK;
+  }
+}
+
+umx_err FrameSubscriber::TakeView(FrameView *out_view, int64_t timeout_ns,
+                                  const std::atomic<bool> *cancel) noexcept {
+  if (!valid() || !out_view) return UMX_ERR_INVALID;
+  const bool infinite = (timeout_ns < 0);
+  const uint64_t deadline =
+      (timeout_ns > 0)
+          ? (pal::MonotonicTimeNs() + static_cast<uint64_t>(timeout_ns))
+          : 0u;
+  for (;;) {
+    const umx_err rc = TryTakeView(out_view);
+    if (rc != UMX_ERR_EMPTY) return rc;
+    if (timeout_ns == 0) return UMX_ERR_TIMEOUT;
+    int64_t rem = -1;
+    if (!infinite) {
+      const uint64_t now = pal::MonotonicTimeNs();
+      if (now >= deadline) return UMX_ERR_TIMEOUT;
+      rem = static_cast<int64_t>(deadline - now);
+    }
+    const umx_err wrc = reader_.WaitForData(rem, cancel);
+    if (wrc != UMX_OK) return wrc;
+  }
+}
+
+FramePublisher Node::AdvertiseFrames(const char *path, FrameTopicQos qos,
+                                     uint32_t type_hash) noexcept {
+  if (!valid()) return FramePublisher(err_);
+  FramePoolConfig cfg{};
+  cfg.type_hash = type_hash;
+  cfg.frame_bytes = qos.frame_bytes;
+  cfg.slot_count = qos.slot_count;
+  cfg.payload_align = qos.payload_align;
+  cfg.max_subscribers = qos.max_subscribers;
+  cfg.durability = qos.durability;
+  cfg.scope = qos.scope;
+  cfg.encoding = qos.encoding;
+
+  detail::ChannelBacking *backing = nullptr;
+  const umx_err rc = OpenOrCreateFramePoolBacking(path, cfg, &backing);
+  if (rc != UMX_OK) return FramePublisher(rc);
+
+  FramePoolWriter writer;
+  const umx_err brc =
+      writer.Bind(detail::BackingFramePool(backing), source_id_);
+  if (brc != UMX_OK) {
+    detail::ReleaseBacking(backing);
+    return FramePublisher(brc);
+  }
+  return FramePublisher(backing, static_cast<FramePoolWriter &&>(writer));
+}
+
+FrameSubscriber Node::SubscribeFrames(const char *path, FrameTopicQos qos,
+                                      uint32_t type_hash,
+                                      ConsumePolicy policy) noexcept {
+  if (!valid()) return FrameSubscriber(err_);
+  FramePoolConfig cfg{};
+  cfg.type_hash = type_hash;
+  cfg.frame_bytes = qos.frame_bytes;
+  cfg.slot_count = qos.slot_count;
+  cfg.payload_align = qos.payload_align;
+  cfg.max_subscribers = qos.max_subscribers;
+  cfg.durability = qos.durability;
+  cfg.scope = qos.scope;
+  cfg.encoding = qos.encoding;
+
+  detail::ChannelBacking *backing = nullptr;
+  const umx_err rc = OpenOrCreateFramePoolBacking(path, cfg, &backing);
+  if (rc != UMX_OK) return FrameSubscriber(rc);
+
+  FramePoolReader reader;
+  const umx_err brc = reader.Bind(detail::BackingFramePool(backing), policy);
+  if (brc != UMX_OK) {
+    detail::ReleaseBacking(backing);
+    return FrameSubscriber(brc);
+  }
+  return FrameSubscriber(backing, static_cast<FramePoolReader &&>(reader));
 }
 
 RawPublisher Node::AdvertiseRaw(const char *path,
@@ -1423,6 +1795,55 @@ umx_err Node::RegisterStaticZeroCopy(const char *path, void *buffer,
   return UMX_OK;
 }
 
+umx_err Node::RegisterStaticFramePool(const char *path, void *buffer,
+                                      size_t size,
+                                      const FramePoolConfig &cfg) noexcept {
+  if (!valid()) return err_;
+  if (!ValidateTopicName(path) || !buffer || size == 0u) {
+    return UMX_ERR_INVALID;
+  }
+
+  FramePoolConfig eff = cfg;
+  eff.scope = Scope::kProcess;
+
+  pal::LockGuard<pal::Mutex> lk(detail::g_proc_reg.Mu());
+  if (detail::g_proc_reg.FindLocked(domain_, path) != nullptr) {
+    return UMX_ERR_EXIST;
+  }
+
+  auto *b = pal::New<detail::ChannelBacking>();
+  if (!b) return UMX_ERR_NO_MEM;
+  const umx_err src = b->static_reg.Attach(buffer, size, 64u, /*zero_init=*/true);
+  if (src != UMX_OK) {
+    pal::Delete(b);
+    return src;
+  }
+  const umx_err irc = b->frame_pool.Init(b->static_reg.view(), eff);
+  if (irc != UMX_OK) {
+    pal::Delete(b);
+    return irc;
+  }
+
+  b->mode = ChannelMode::kFramePool;
+  b->is_static = true;
+  b->is_shm = false;
+  ::memcpy(b->domain, domain_, sizeof(b->domain));
+  const size_t plen = ::strlen(path);
+  ::memcpy(b->topic, path, plen + 1u);
+  detail::g_proc_reg.InsertLocked(b);
+
+  auto *pnode = pal::New<PinnedListNode>();
+  if (!pnode) {
+    detail::g_proc_reg.UnlinkLocked(b);
+    pal::Delete(b);
+    return UMX_ERR_NO_MEM;
+  }
+  pnode->backing = b;
+  pnode->next = pinned_head_;
+  pinned_head_ = pnode;
+  return UMX_OK;
+}
+
 umx_err Node::ListTopics(const char *prefix, TopicListCallback cb,
                          void *ctx) const noexcept {
   if (!valid() || !cb) return UMX_ERR_INVALID;
@@ -1450,8 +1871,11 @@ umx_err Node::ListTopics(const char *prefix, TopicListCallback cb,
             MatchesTopicPrefix(cur->topic, prefix)) {
           const ChannelContractHeader *c = detail::BackingContract(cur);
           const ChannelHotHeader *h =
-              (cur->mode == ChannelMode::kInline) ? cur->inline_ring.hot()
-                                                  : cur->zc_ring.hot();
+              (cur->mode == ChannelMode::kInline)
+                  ? cur->inline_ring.hot()
+                  : ((cur->mode == ChannelMode::kFramePool)
+                         ? cur->frame_pool.hot()
+                         : cur->zc_ring.hot());
           if (c && h) {
             FillTopicInfoFromHeaders(cur->topic, c, h, false,
                                      &snap[snap_count++]);
