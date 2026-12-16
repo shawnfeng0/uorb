@@ -1740,4 +1740,254 @@ TEST_F(UnitTest, publication_value_type_and_advertise) {
   }
 }
 
+TEST_F(UnitTest, non_pow2_queue_exact_capacity_and_overflow) {
+  static const uint16_t kDepths[] = {3, 5, 6, 10};
+  static const struct orb_metadata topics[] = {
+      {"orb_nonpow2_q3", sizeof(orb_test_s), 0, "", 3, ORB_DURABILITY_DURABLE, uorb::topic_hash("orb_nonpow2_q3"), {}},
+      {"orb_nonpow2_q5", sizeof(orb_test_s), 0, "", 5, ORB_DURABILITY_DURABLE, uorb::topic_hash("orb_nonpow2_q5"), {}},
+      {"orb_nonpow2_q6", sizeof(orb_test_s), 0, "", 6, ORB_DURABILITY_DURABLE, uorb::topic_hash("orb_nonpow2_q6"), {}},
+      {"orb_nonpow2_q10", sizeof(orb_test_s), 0, "", 10, ORB_DURABILITY_DURABLE, uorb::topic_hash("orb_nonpow2_q10"), {}},
+  };
+
+  for (size_t idx = 0; idx < sizeof(kDepths) / sizeof(kDepths[0]); ++idx) {
+    const uint16_t q = kDepths[idx];
+    const orb_metadata &meta = topics[idx];
+
+    orb_pub_t pub = ORB_PUB_INITIALIZER;
+    orb_sub_t sub = ORB_SUB_INITIALIZER;
+    ASSERT_EQ(orb_pub_create(&pub, &meta), ORB_OK);
+    ASSERT_EQ(orb_sub_create(&sub, &meta), ORB_OK);
+
+    auto *node = uorb::DeviceMaster::get_instance().GetDeviceNode(meta, 0);
+    ASSERT_NE(node, nullptr);
+    ASSERT_EQ(physical_slots(*node), static_cast<uint32_t>(q));
+    ASSERT_GT(gen_mod(*node), 0u);
+    ASSERT_EQ(gen_mod(*node) % q, 0u);
+
+    orb_status st{};
+    ASSERT_EQ(orb_get_topic_status(&meta, 0, &st), ORB_OK);
+    ASSERT_EQ(st.queue_size, q);
+
+    // Exact FIFO across full depth q.
+    for (int v = 1; v <= q; ++v) {
+      orb_test_s msg{};
+      msg.val = v;
+      ASSERT_EQ(orb_pub_publish(pub, &msg), ORB_OK);
+    }
+    for (int v = 1; v <= q; ++v) {
+      ASSERT_TRUE(orb_sub_check_update(sub));
+      orb_test_s got{};
+      ASSERT_EQ(orb_sub_copy(sub, &got), ORB_OK);
+      ASSERT_EQ(got.val, v);
+    }
+    ASSERT_FALSE(orb_sub_check_update(sub));
+
+    // Caught-up copy must still return the latest sample.
+    orb_test_s caught_up{};
+    ASSERT_EQ(orb_sub_copy(sub, &caught_up), ORB_OK);
+    ASSERT_EQ(caught_up.val, q);
+
+    // Overflow by 3 retains the exact newest q samples (overflow_by .. q + overflow_by - 1).
+    const int overflow_by = 3;
+    for (int v = 100; v < 100 + q + overflow_by; ++v) {
+      orb_test_s msg{};
+      msg.val = v;
+      ASSERT_EQ(orb_pub_publish(pub, &msg), ORB_OK);
+    }
+    for (int i = 0; i < q; ++i) {
+      ASSERT_TRUE(orb_sub_check_update(sub));
+      orb_test_s got{};
+      ASSERT_EQ(orb_sub_copy(sub, &got), ORB_OK);
+      ASSERT_EQ(got.val, 100 + overflow_by + i);
+    }
+    ASSERT_FALSE(orb_sub_check_update(sub));
+
+    // orb_sub_copy_once reads latest sample cleanly on non-pow2 queue.
+    orb_test_s once{};
+    ASSERT_EQ(orb_sub_copy_once(&meta, &once), ORB_OK);
+    ASSERT_EQ(once.val, 100 + q + overflow_by - 1);
+
+    orb_sub_destroy(&sub);
+    orb_pub_destroy(&pub);
+  }
+}
+
+TEST_F(UnitTest, non_pow2_queue_wrap_around) {
+  static const struct orb_metadata topics[] = {
+      {"orb_nonpow2_wrap_q3", sizeof(orb_test_s), 0, "", 3, ORB_DURABILITY_DURABLE, uorb::topic_hash("orb_nonpow2_wrap_q3"), {}},
+      {"orb_nonpow2_wrap_q5", sizeof(orb_test_s), 0, "", 5, ORB_DURABILITY_DURABLE, uorb::topic_hash("orb_nonpow2_wrap_q5"), {}},
+  };
+
+  for (const auto &meta : topics) {
+    orb_pub_t pub = ORB_PUB_INITIALIZER;
+    orb_sub_t sub = ORB_SUB_INITIALIZER;
+    ASSERT_EQ(orb_pub_create(&pub, &meta), ORB_OK);
+    ASSERT_EQ(orb_sub_create(&sub, &meta), ORB_OK);
+
+    orb_test_s init_msg{};
+    init_msg.val = 1;
+    ASSERT_EQ(orb_pub_publish(pub, &init_msg), ORB_OK);
+
+    auto *node = uorb::DeviceMaster::get_instance().GetDeviceNode(meta, 0);
+    ASSERT_NE(node, nullptr);
+    const uint32_t mod = gen_mod(*node);
+    ASSERT_GT(mod, static_cast<uint32_t>(meta.o_queue_size) * 2u);
+
+    // Jump generation near gen_mod wrap boundary and drain stale samples.
+    set_generation(*node, mod - 2u);
+    orb_test_s drain{};
+    for (int i = 0; i < meta.o_queue_size + 1; ++i) {
+      if (!orb_sub_check_update(sub)) {
+        break;
+      }
+      ASSERT_EQ(orb_sub_copy(sub, &drain), ORB_OK);
+    }
+    ASSERT_FALSE(orb_sub_check_update(sub));
+
+    // Publish across mod - 2 -> mod - 1 -> 0 -> 1 -> ... -> meta.o_queue_size + 1.
+    const int count = meta.o_queue_size + 4;
+    for (int i = 0; i < count; ++i) {
+      orb_test_s m{};
+      m.val = 500 + i;
+      ASSERT_EQ(orb_pub_publish(pub, &m), ORB_OK);
+    }
+    const int skip = count - meta.o_queue_size;
+    for (int i = 0; i < meta.o_queue_size; ++i) {
+      ASSERT_TRUE(orb_sub_check_update(sub));
+      orb_test_s got{};
+      ASSERT_EQ(orb_sub_copy(sub, &got), ORB_OK);
+      ASSERT_EQ(got.val, 500 + skip + i);
+    }
+    ASSERT_FALSE(orb_sub_check_update(sub));
+
+    // Caught-up repeat copy across wrap boundary.
+    orb_test_s latest{};
+    ASSERT_EQ(orb_sub_copy(sub, &latest), ORB_OK);
+    ASSERT_EQ(latest.val, 500 + count - 1);
+
+    orb_sub_destroy(&sub);
+    orb_pub_destroy(&pub);
+  }
+}
+
+TEST_F(UnitTest, state_pp_wrap_around_and_multi_writer_stress) {
+  static const struct orb_metadata state_wrap_topic = {
+      "orb_state_pp_wrap_test", sizeof(orb_test_s), 0, "", 1, ORB_DURABILITY_DURABLE,
+      uorb::topic_hash("orb_state_pp_wrap_test"), {}};
+
+  orb_pub_t pub = ORB_PUB_INITIALIZER;
+  orb_sub_t sub = ORB_SUB_INITIALIZER;
+  ASSERT_EQ(orb_pub_create(&pub, &state_wrap_topic), ORB_OK);
+  ASSERT_EQ(orb_sub_create(&sub, &state_wrap_topic), ORB_OK);
+
+  orb_test_s m{};
+  m.val = 10;
+  ASSERT_EQ(orb_pub_publish(pub, &m), ORB_OK);
+  m.val = 11;
+  ASSERT_EQ(orb_pub_publish(pub, &m), ORB_OK);
+  m.val = 12;
+  ASSERT_EQ(orb_pub_publish(pub, &m), ORB_OK);
+
+  auto *node = uorb::DeviceMaster::get_instance().GetDeviceNode(state_wrap_topic, 0);
+  ASSERT_NE(node, nullptr);
+  ASSERT_EQ(physical_slots(*node), 2u);
+
+  // Set STATE_PP gen to 0x7FFFFFFEu (1 step before 31-bit wrap, where gen must skip 0 -> 1).
+  set_generation(*node, 0x7FFFFFFEu);
+  orb_test_s got{};
+  ASSERT_TRUE(orb_sub_check_update(sub));
+  ASSERT_EQ(orb_sub_copy(sub, &got), ORB_OK);
+  ASSERT_EQ(got.val, 12);
+  ASSERT_FALSE(orb_sub_check_update(sub));
+
+  m.val = 100;
+  ASSERT_EQ(orb_pub_publish(pub, &m), ORB_OK);
+  ASSERT_TRUE(orb_sub_check_update(sub));
+  ASSERT_EQ(orb_sub_copy(sub, &got), ORB_OK);
+  ASSERT_EQ(got.val, 100);
+
+  // Wrap past 0x7FFFFFFFu -> 1u (never 0u).
+  m.val = 101;
+  ASSERT_EQ(orb_pub_publish(pub, &m), ORB_OK);
+  ASSERT_TRUE(orb_sub_check_update(sub));
+  ASSERT_EQ(orb_sub_copy(sub, &got), ORB_OK);
+  ASSERT_EQ(got.val, 101);
+  ASSERT_FALSE(orb_sub_check_update(sub));
+
+  orb_test_s once{};
+  ASSERT_EQ(orb_sub_copy_once(&state_wrap_topic, &once), ORB_OK);
+  ASSERT_EQ(once.val, 101);
+
+  orb_sub_destroy(&sub);
+  orb_pub_destroy(&pub);
+
+  // Concurrent multi-writer / multi-reader STATE_PP stress on large odd-sized struct.
+  struct OddStatePayload {
+    uint64_t seq;
+    uint64_t check_xor;
+    uint8_t bytes[137];
+  };
+  static const struct orb_metadata state_stress_topic = {
+      "orb_state_pp_stress_test", sizeof(OddStatePayload), 0, "", 1, ORB_DURABILITY_DURABLE,
+      uorb::topic_hash("orb_state_pp_stress_test"), {}};
+
+  orb_pub_t s_pub = ORB_PUB_INITIALIZER;
+  ASSERT_EQ(orb_pub_create(&s_pub, &state_stress_topic), ORB_OK);
+  OddStatePayload init_p{};
+  init_p.seq = 1u;
+  init_p.check_xor = 1u ^ 0x5A5A5A5AA5A5A5A5ULL;
+  std::memset(init_p.bytes, 1, sizeof(init_p.bytes));
+  ASSERT_EQ(orb_pub_publish(s_pub, &init_p), ORB_OK);
+
+  constexpr int kWriters = 2;
+  constexpr int kReaders = 4;
+  constexpr int kWrites = 2000;
+  std::atomic<bool> writers_done{false};
+  std::atomic<int> total_reads{0};
+
+  std::vector<std::thread> readers;
+  readers.reserve(kReaders);
+  for (int r = 0; r < kReaders; ++r) {
+    readers.emplace_back([&]() {
+      orb_sub_t r_sub = ORB_SUB_INITIALIZER;
+      ASSERT_EQ(orb_sub_create(&r_sub, &state_stress_topic), ORB_OK);
+      OddStatePayload msg{};
+      int reads = 0;
+      while (!writers_done.load(std::memory_order_acquire) || reads < 10) {
+        ASSERT_EQ(orb_sub_copy(r_sub, &msg), ORB_OK);
+        ASSERT_EQ(msg.seq ^ 0x5A5A5A5AA5A5A5A5ULL, msg.check_xor);
+        const uint8_t eb = static_cast<uint8_t>(msg.seq & 0xFFu);
+        for (size_t i = 0; i < sizeof(msg.bytes); ++i) {
+          ASSERT_EQ(msg.bytes[i], eb);
+        }
+        ++reads;
+      }
+      total_reads.fetch_add(reads, std::memory_order_relaxed);
+      orb_sub_destroy(&r_sub);
+    });
+  }
+
+  std::vector<std::thread> writers;
+  writers.reserve(kWriters);
+  for (int w = 0; w < kWriters; ++w) {
+    writers.emplace_back([&, w]() {
+      OddStatePayload msg{};
+      for (int i = 1; i <= kWrites; ++i) {
+        const uint64_t seq = static_cast<uint64_t>(w) * 100000ULL + static_cast<uint64_t>(i);
+        msg.seq = seq;
+        msg.check_xor = seq ^ 0x5A5A5A5AA5A5A5A5ULL;
+        std::memset(msg.bytes, static_cast<int>(seq & 0xFFu), sizeof(msg.bytes));
+        ASSERT_EQ(orb_pub_publish(s_pub, &msg), ORB_OK);
+      }
+    });
+  }
+
+  for (auto &t : writers) t.join();
+  writers_done.store(true, std::memory_order_release);
+  for (auto &t : readers) t.join();
+
+  ASSERT_GT(total_reads.load(), 0);
+  orb_pub_destroy(&s_pub);
+}
+
 }  // namespace uORBTest

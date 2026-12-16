@@ -44,9 +44,7 @@ This codebase targets embedded/RTOS platforms. The following are
   `pthread_setspecific`) with stack-allocated state so RTOS toolchains
   without C++11 TLS runtime support work cleanly.
 
-The two internal mutex headers (one per library) both wrap
-`pthread_mutex_t` with `PTHREAD_MUTEX_INITIALIZER` support for static
-storage.
+The two internal mutex headers (one per library) both wrap `pthread_mutex_t` with `UORB_ENABLE_PI_MUTEX` (defaults to `1` on `__NuttX__`, `0` on desktop POSIX for zero-cost `PTHREAD_MUTEX_INITIALIZER`, and opt-in `-DUORB_ENABLE_PI_MUTEX=1` on real-time Linux `PREEMPT_RT`; `InitMutexPI` falls back gracefully on Zephyr / Darwin condvar pairings).
 
 ## 4. Per-Library Base Headers (`base/` vs `uevent_base/`)
 
@@ -56,29 +54,30 @@ Each library keeps its own private synchronization helpers under distinct includ
 - `components/uevent/src/uevent_base/` — namespace `uevent::base`
   (`#include "uevent_base/mutex.h"`, `"uevent_base/condition_variable.h"`)
 
-`uevent_source.h` (public header) uses raw `pthread_mutex_t` directly via `<pthread.h>` so public headers do not depend on private `uevent_base/` headers.
+`uevent_source.h` (public header) keeps raw `pthread_mutex_t` directly via `<pthread.h>` (using `PTHREAD_MUTEX_INITIALIZER` inline when `UORB_ENABLE_PI_MUTEX == 0`, and out-of-line `InitMutexPI` in `uevent_source.cc` when enabled) so public headers never depend on private `uevent_base/` headers.
 
 ## 5. Lock Ordering
 
 ### DeviceNode (uorb core)
 
 ```
-DeviceMaster::lock_  →  data_lock_        (node lookup)
+DeviceMaster::lock_  →  data_lock_ (PI)      (node lookup / allocation)
 DeviceNode::Publish:
-  1. data_lock_      →  (write slot, release)
-  2. waiter_lock_    →  EventSource::notify_mu_  →  EventPoll::mu_  (O(1) wakeup only; NO user code)
+  1. data_lock_ (PI) →  (write slot, release)
+  2. g_wait_stripes[] (PI) → EventSource::notify_mu_ (PI) → EventPoll::mu_ (PI; O(1) wakeup only; NO user code)
+RearmWaiter() & Copy() → 100% lock-free (never acquire data_lock_ or g_wait_stripes[])
 ```
 
-- `data_lock_` only serializes concurrent writers in `Publish()`. `Copy()` is
-  completely **lock-free** using per-slot 4-byte `std::atomic<uint32_t>`
-  SeqLock tags (`physical_slots = (queue_size == 1) ? 2 : queue_size`, single
-  allocation with `std::atomic<size_t>` payload words), so readers never block
-  writers or each other.
-- `data_lock_` and `waiter_lock_` are **NEVER held simultaneously**.
+- `data_lock_` (PI) only serializes concurrent writers in `Publish()`. `Copy()` is
+  completely **lock-free**:
+  - `queue_size == 1` (`STATE_PP`): 2-slot ping-pong controlled by a single 32-bit `state_ctrl_` word (`[31b gen | 1b active_idx]`) using plain `memcpy` in non-TSan builds (32-bit/word atomics under TSan).
+  - `queue_size >= 2`: exact non-power-of-two `physical_slots_` (`gen_mod_` modulo arithmetic when non-pow2) with per-slot 4-byte `std::atomic<uint32_t>` SeqLock tags and plain `memcpy` in non-TSan builds.
+  - 32-bit targets avoid 64-bit atomics (`last_publish_time_us_` uses a 32-bit SeqLock on 32-bit platforms); verified by `scripts/check_mcu_gates.sh`.
+- `data_lock_` and global waiter stripe locks `g_wait_stripes[]` are **NEVER held simultaneously**.
 - `uorb` exposes **no raw synchronous user callback hook**: `DeviceNode::NotifyWaiters()`
-  only calls `EventSource::notify_waiters()` on bound subscribers (which never
-  invokes user code, never re-enters `DeviceNode`, and obeys the strict DAG
-  `waiter_lock_ → notify_mu_ → EventPoll::mu_`).
+  clears the bit-0 `ARMED` flag in `waiters_head_` under `g_wait_stripes[]` and calls
+  `EventSource::notify_waiters()` on bound subscribers (which never invokes user code,
+  never re-enters `DeviceNode`, and obeys `g_wait_stripes[] → notify_mu_ → EventPoll::mu_`).
 - All user callbacks execute asynchronously off the publisher path via
   `uorb::EventLoop` (`<uorb/event_loop.h>`, caller thread) or
   `uorb::AsyncDispatcher` (`<uorb/async_dispatcher.h>`, dedicated worker thread)
@@ -87,7 +86,7 @@ DeviceNode::Publish:
 ### AsyncDispatcher (`<uorb/async_dispatcher.h>`)
 
 ```
-AsyncDispatcher::mu_  →  EventSource::notify_mu_ / DeviceNode::waiter_lock_ / EventPoll::mu_  (Subscribe)
+AsyncDispatcher::mu_  →  EventSource::notify_mu_ / g_wait_stripes[] / EventPoll::mu_  (Subscribe)
 WorkerLoop: EventPoll::mu_ (released) → AsyncDispatcher::mu_ (released) → user callback (NO locks held)
 ```
 
@@ -100,6 +99,7 @@ notify_mu_  →  EventPoll::mu_   (notify_waiters calls NotifyReady)
 - `Remove()` releases `mu_` before calling `ClearWakeup()` (which acquires
   `notify_mu_`). This avoids AB-BA deadlock.
 - `ClearWakeup()` must be called **outside** `EventPoll::mu_`.
+- `EventPoll::WaitImpl()` invokes `s->Rearm()` inside `mu_` when re-checking non-ready dequeued sources or before entering the idle `cv_.wait`; `ReceiverLocal::Rearm()` calls `DeviceNode::RearmWaiter()`, which is strictly lock-free (`signaled.store(0)` + `waiters_head_.fetch_or(ARMED, seq_cst)`).
 
 ## 6. EventPoll Destruction Race (Critical)
 
@@ -145,13 +145,17 @@ uevent_source_t orb_sub_event_source(orb_sub_t sub);
 
 ```
 Publish(data)
-  → write to ring buffer under data_lock_
+  → write slot under PI data_lock_ (STATE_PP or exact-depth SeqLock ring)
   → release data_lock_
-  → if waiter_count_ > 0 (Dekker seq_cst fast-path):
+  → if (waiters_head_.load(seq_cst) & ARMED) (Dekker fast-path):
       NotifyWaiters():
-        lock waiter_lock_
-        for each bound ReceiverLocal: entry.source->notify_waiters()
-        unlock waiter_lock_
+        lock g_wait_stripes[node] (PI)
+        atomically clear ARMED bit; for each bound entry with signaled 0→1:
+          entry.source->notify_waiters()
+        unlock g_wait_stripes[node]
+Consumer Copy()
+  → lock-free Copy()
+  → if registered & signaled != 0: lock-free RearmWaiter() + check updates_available()
 ```
 
 ## 8. DeviceNode Lifecycle

@@ -6,6 +6,14 @@
 #include <pthread.h>
 #include <time.h>
 
+#ifndef UORB_ENABLE_PI_MUTEX
+#if defined(__NuttX__)
+#define UORB_ENABLE_PI_MUTEX 1
+#else
+#define UORB_ENABLE_PI_MUTEX 0
+#endif
+#endif
+
 namespace uevent {
 
 class EventPoll;
@@ -20,12 +28,12 @@ class EventPoll;
  */
 class EventSource {
  public:
-#ifdef PTHREAD_MUTEX_INITIALIZER
+#if !UORB_ENABLE_PI_MUTEX && defined(PTHREAD_MUTEX_INITIALIZER)
   EventSource() = default;
   virtual ~EventSource() = default;
 #else
-  EventSource() { pthread_mutex_init(&notify_mu_, nullptr); }
-  virtual ~EventSource() { pthread_mutex_destroy(&notify_mu_); }
+  EventSource();
+  virtual ~EventSource();
 #endif
   EventSource(const EventSource &) = delete;
   EventSource(EventSource &&) = delete;
@@ -63,6 +71,12 @@ class EventSource {
   // whereas RemoveWakeup() (used by ~EventPoll() and failed Add()) calls
   // OnRemoved() before ClearWakeup().
   virtual void OnRemoved() {}
+
+  // Optional edge-triggered notification re-arm hook invoked by EventPoll::WaitImpl()
+  // immediately before checking is_ready() when transitioning back to idle wait
+  // (or after a spurious wakeup). Implementations MUST be 100% lock-free / non-blocking
+  // because EventPoll::mu_ is held by the caller.
+  virtual void Rearm() {}
 
   bool HasWakeup() const { return wakeup_.load(std::memory_order_acquire) != nullptr; }
   bool HasWakeup(const EventPoll *poll) const {
@@ -104,7 +118,7 @@ class EventSource {
   friend class EventPoll;
 
   pthread_mutex_t notify_mu_
-#ifdef PTHREAD_MUTEX_INITIALIZER
+#if !UORB_ENABLE_PI_MUTEX && defined(PTHREAD_MUTEX_INITIALIZER)
       = PTHREAD_MUTEX_INITIALIZER
 #endif
   ;  // serializes notify_waiters() vs ClearWakeup()

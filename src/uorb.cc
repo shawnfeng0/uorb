@@ -27,13 +27,13 @@ using namespace uorb;
 struct ReceiverLocal final : public uevent::EventSource {
   DeviceNode &dev;
   unsigned last_generation;
-  detail::WaiterEntry waiter_entry;
+  detail::WaiterEntry waiter_entry{};
   std::atomic<bool> waiter_registered{false};
 
   explicit ReceiverLocal(DeviceNode &device_node)
       : dev(device_node),
-        last_generation(device_node.initial_generation()),
-        waiter_entry{this, {}} {
+        last_generation(device_node.initial_generation()) {
+    waiter_entry.source = this;
     device_node.add_subscriber();
   }
 
@@ -47,6 +47,12 @@ struct ReceiverLocal final : public uevent::EventSource {
   bool is_owned_by_uevent() const override { return false; }
 
   bool is_ready() const override { return updates_available() > 0; }
+
+  void Rearm() override {
+    if (waiter_registered.load(std::memory_order_acquire)) {
+      dev.RearmWaiter(&waiter_entry);
+    }
+  }
 
   uevent_err SetWakeup(uevent::EventPoll *poll) override {
     const uevent_err err = EventSource::SetWakeup(poll);
@@ -69,7 +75,18 @@ struct ReceiverLocal final : public uevent::EventSource {
     }
   }
 
-  bool Copy(void *buffer) { return dev.Copy(buffer, &last_generation); }
+  bool Copy(void *buffer) {
+    const bool ok = dev.Copy(buffer, &last_generation);
+    if (ok && waiter_registered.load(std::memory_order_acquire) &&
+        waiter_entry.signaled.load(std::memory_order_acquire) != 0u) {
+      dev.RearmWaiter(&waiter_entry);
+      if (updates_available() > 0u) {
+        notify_waiters();
+      }
+    }
+    return ok;
+  }
+
   unsigned updates_available() const { return dev.updates_available(last_generation); }
 };
 

@@ -5,8 +5,19 @@
 #include <uevent/uevent_source.h>
 
 #include "event_poll.h"
+#include "uevent_base/mutex.h"
 
 namespace uevent {
+
+#if UORB_ENABLE_PI_MUTEX || !defined(PTHREAD_MUTEX_INITIALIZER)
+EventSource::EventSource() {
+  uevent::base::InitMutexPI(&notify_mu_, false);
+}
+
+EventSource::~EventSource() {
+  pthread_mutex_destroy(&notify_mu_);
+}
+#endif
 
 void EventSource::notify_waiters() {
   if (!wakeup_.load(std::memory_order_acquire)) {

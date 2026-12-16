@@ -10,6 +10,7 @@
 #include <uorb/topics/orb_test_medium.h>
 #include <uorb/uorb.h>
 
+#include <atomic>
 #include <chrono>
 #include <thread>
 
@@ -455,4 +456,154 @@ TEST(UorbEventSourceTest, FanOutManySubscribers) {
     orb_sub_destroy(&subs[i]);
   }
   orb_pub_destroy(&pub);
+}
+
+TEST(UorbEventSourceTest, EdgeArmedSpuriousWakeupNoStarvation) {
+  static const struct orb_metadata topic_a = {
+      "orb_edge_rearm_a", sizeof(orb_test_s), 0, "", 1, ORB_DURABILITY_VOLATILE,
+      uorb::topic_hash("orb_edge_rearm_a"), {}};
+  static const struct orb_metadata topic_b = {
+      "orb_edge_rearm_b", sizeof(orb_test_s), 0, "", 1, ORB_DURABILITY_VOLATILE,
+      uorb::topic_hash("orb_edge_rearm_b"), {}};
+
+  orb_pub_t pub_a = ORB_PUB_INITIALIZER;
+  orb_pub_t pub_b = ORB_PUB_INITIALIZER;
+  orb_sub_t sub_a = ORB_SUB_INITIALIZER;
+  orb_sub_t sub_b = ORB_SUB_INITIALIZER;
+  ASSERT_EQ(orb_pub_create(&pub_a, &topic_a), ORB_OK);
+  ASSERT_EQ(orb_pub_create(&pub_b, &topic_b), ORB_OK);
+  ASSERT_EQ(orb_sub_create(&sub_a, &topic_a), ORB_OK);
+  ASSERT_EQ(orb_sub_create(&sub_b, &topic_b), ORB_OK);
+
+  uevent_t base = UEVENT_INITIALIZER;
+  ASSERT_EQ(uevent_create(&base), UEVENT_OK);
+  uevent_source_t src_a = orb_sub_event_source(sub_a);
+  uevent_source_t src_b = orb_sub_event_source(sub_b);
+  src_a.data.u32 = 1u;
+  src_b.data.u32 = 2u;
+  ASSERT_EQ(uevent_add(&base, &src_a, 0), UEVENT_OK);
+  ASSERT_EQ(uevent_add(&base, &src_b, 0), UEVENT_OK);
+
+  // Trigger topic B -> puts src_b into ready_queue_ and disarms its edge.
+  orb_test_s msg_b{};
+  msg_b.val = 10;
+  ASSERT_EQ(orb_pub_publish(pub_b, &msg_b), ORB_OK);
+
+  // Consume B directly BEFORE uevent_loop() drains ready_queue_ so src_b sees a
+  // spurious non-ready dequeue while topic A continuously arrives.
+  orb_test_s pre_drain{};
+  ASSERT_EQ(orb_sub_copy(sub_b, &pre_drain), ORB_OK);
+  ASSERT_EQ(pre_drain.val, 10);
+
+  std::atomic<bool> stop_a{false};
+  std::thread flood_a([&]() {
+    orb_test_s ma{};
+    while (!stop_a.load(std::memory_order_acquire)) {
+      ++ma.val;
+      ASSERT_EQ(orb_pub_publish(pub_a, &ma), ORB_OK);
+    }
+  });
+
+  // Pump one iteration so src_b experiences DequeueReadyLocked with !is_ready().
+  uevent_source_t ready[2] = {UEVENT_SOURCE_INITIALIZER, UEVENT_SOURCE_INITIALIZER};
+  int n = uevent_loop(&base, ready, 2, 100);
+  ASSERT_GE(n, 0);
+  for (int i = 0; i < n; ++i) {
+    if (ready[i].data.u32 == 1u) {
+      orb_test_s tmp{};
+      (void)orb_sub_copy(sub_a, &tmp);
+    }
+  }
+
+  // Publish new data on topic B: src_b must have been re-armed and not starved by topic A.
+  msg_b.val = 20;
+  ASSERT_EQ(orb_pub_publish(pub_b, &msg_b), ORB_OK);
+
+  bool got_b = false;
+  for (int iter = 0; iter < 50 && !got_b; ++iter) {
+    for (int i = 0; i < 2; ++i) ready[i] = UEVENT_SOURCE_INITIALIZER;
+    n = uevent_loop(&base, ready, 2, 100);
+    ASSERT_GT(n, 0);
+    for (int i = 0; i < n; ++i) {
+      if (ready[i].data.u32 == 1u) {
+        orb_test_s tmp{};
+        (void)orb_sub_copy(sub_a, &tmp);
+      } else if (ready[i].data.u32 == 2u) {
+        orb_test_s rb{};
+        ASSERT_EQ(orb_sub_copy(sub_b, &rb), ORB_OK);
+        ASSERT_EQ(rb.val, 20);
+        got_b = true;
+      }
+    }
+  }
+
+  stop_a.store(true, std::memory_order_release);
+  flood_a.join();
+  ASSERT_TRUE(got_b);
+
+  ASSERT_EQ(uevent_remove(&base, &src_a), UEVENT_OK);
+  ASSERT_EQ(uevent_remove(&base, &src_b), UEVENT_OK);
+  uevent_destroy(&base);
+  orb_sub_destroy(&sub_a);
+  orb_sub_destroy(&sub_b);
+  orb_pub_destroy(&pub_a);
+  orb_pub_destroy(&pub_b);
+}
+
+TEST(UorbEventSourceTest, HighRateBurstPublishWithSlowWaiterStress) {
+  static const struct orb_metadata burst_topics[] = {
+      {"orb_burst_state_pp", sizeof(orb_test_s), 0, "", 1, ORB_DURABILITY_VOLATILE,
+       uorb::topic_hash("orb_burst_state_pp"), {}},
+      {"orb_burst_nonpow2_q5", sizeof(orb_test_s), 0, "", 5, ORB_DURABILITY_VOLATILE,
+       uorb::topic_hash("orb_burst_nonpow2_q5"), {}},
+  };
+
+  for (const auto &meta : burst_topics) {
+    orb_pub_t pub = ORB_PUB_INITIALIZER;
+    orb_sub_t sub = ORB_SUB_INITIALIZER;
+    ASSERT_EQ(orb_pub_create(&pub, &meta), ORB_OK);
+    ASSERT_EQ(orb_sub_create(&sub, &meta), ORB_OK);
+
+    uevent_t base = UEVENT_INITIALIZER;
+    ASSERT_EQ(uevent_create(&base), UEVENT_OK);
+    uevent_source_t src = orb_sub_event_source(sub);
+    ASSERT_EQ(uevent_add(&base, &src, 0), UEVENT_OK);
+
+    constexpr int kTotalMsgs = 5000;
+    std::atomic<bool> start_burst{false};
+    std::thread publisher([&]() {
+      while (!start_burst.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      orb_test_s msg{};
+      for (int i = 1; i <= kTotalMsgs; ++i) {
+        msg.val = i;
+        ASSERT_EQ(orb_pub_publish(pub, &msg), ORB_OK);
+      }
+    });
+
+    start_burst.store(true, std::memory_order_release);
+
+    int last_val = 0;
+    while (last_val < kTotalMsgs) {
+      uevent_source_t ready[1] = {UEVENT_SOURCE_INITIALIZER};
+      const int n = uevent_loop(&base, ready, 1, 2000);
+      ASSERT_EQ(n, 1);
+      orb_test_s recv{};
+      while (orb_sub_check_update(sub)) {
+        ASSERT_EQ(orb_sub_copy(sub, &recv), ORB_OK);
+        ASSERT_GT(recv.val, last_val);
+        last_val = recv.val;
+      }
+    }
+
+    publisher.join();
+    ASSERT_EQ(last_val, kTotalMsgs);
+    ASSERT_FALSE(orb_sub_check_update(sub));
+
+    ASSERT_EQ(uevent_remove(&base, &src), UEVENT_OK);
+    uevent_destroy(&base);
+    orb_sub_destroy(&sub);
+    orb_pub_destroy(&pub);
+  }
 }

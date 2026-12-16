@@ -230,6 +230,14 @@ class EventPoll {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (s->is_ready()) {
           emit(count++, s);
+        } else {
+          // Ensure an edge-triggered source that experienced a spurious wakeup
+          // (or had data consumed elsewhere) is re-armed while mu_ is held so
+          // sibling active sources do not starve it.
+          s->Rearm();
+          if (s->is_ready()) {
+            emit(count++, s);
+          }
         }
       }
 
@@ -237,6 +245,7 @@ class EventPoll {
       // Collect directly via emit() to avoid double is_ready() calls and queue churn.
       if (count == 0 && ready_head_ == nullptr) {
         for (EventSource *s = sources_head_; s != nullptr; s = s->poll_next_) {
+          s->Rearm();
           if (s->is_ready()) {
             if (count < max_ready) {
               emit(count++, s);

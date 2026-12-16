@@ -59,7 +59,7 @@ The publish/subscribe library built directly on `uevent::EventSource`. Spawns **
 
 **Source files:**
 - `src/device_master.cc` - Topic registry & lookup
-- `src/device_node.cc` - Lock-free SeqLock ring buffer, loan buffer, and `EventSource` waiter list
+- `src/device_node.cc` - Lock-free `STATE_PP` (depth=1) / exact non-pow2 SeqLock ring, loan buffer, PI mutexes, and striped `ARMED` edge waiter list
 - `src/uorb.cc` - C API and `ReceiverLocal` (inherits `uevent::EventSource` directly)
 - `src/async_dispatcher.cc` - Non-template `uorb::AsyncDispatcher` implementation
 
@@ -76,8 +76,9 @@ The publish/subscribe library built directly on `uevent::EventSource`. Spawns **
 - `uevent` + POSIX `pthread`
 
 **Key features:**
-- Lock-free `Copy()` (per-slot 4-byte atomic SeqLock) and mutex-serialized `Publish()`
+- Lock-free `Copy()` (`STATE_PP` single-word ping-pong for depth=1, exact non-pow2 SeqLock ring for depth≥2, `memcpy` fast path in non-TSan builds) and mutex-serialized `Publish()`
 - Stack-free `Loan` API and pluggable RTOS allocator (`orb_set_allocator`, `orb_topic_preallocate`)
+- Configurable priority-inheritance internal locks via `UORB_ENABLE_PI_MUTEX` (`1` on `__NuttX__`, opt-in `-DUORB_ENABLE_PI_MUTEX=1` on Linux `PREEMPT_RT`, fast `PTHREAD_MUTEX_INITIALIZER` by default on desktop POSIX) and global striped waiter locks with lock-free `ARMED` edge re-arming
 - Zero-allocation `orb_sub_event_source(sub)` borrowed `uevent_source_t` view
 - `EventLoop` (caller-driven, zero threads) and `AsyncDispatcher` (explicit background worker thread)
 
@@ -120,6 +121,8 @@ uorb/
 │       └── tests/
 │           ├── condition_variable_test.cc
 │           └── uevent_test.cc
+├── scripts/
+│   └── check_mcu_gates.sh            # Cortex-M3 -Os size & symbol hygiene gate
 ├── tests/                            # Unified test suite & benchmark
 │   ├── msg/
 │   ├── uorb_unit_test.cc / .h
@@ -141,15 +144,15 @@ Instead, `Publish()` performs only an O(1) wakeup signal on bound `uevent::Event
 ```
 Publisher Thread (Publish)
   │
-  ├─ 1. data_lock_ → write slot (atomic SeqLock) → unlock data_lock_
-  │     (Copy() is 100% lock-free, never blocks on data_lock_ or waiter_lock_)
+  ├─ 1. data_lock_ (PI) → write slot (STATE_PP or exact-depth SeqLock) → unlock
+  │     (Copy() is 100% lock-free, never blocks on data_lock_ or g_wait_stripes[])
   │
-  └─ 2. if waiter_count_ > 0 (Dekker seq_cst fast-path):
+  └─ 2. if (waiters_head_ & ARMED) (Dekker seq_cst edge fast-path):
         DeviceNode::NotifyWaiters()
-          └─ waiter_lock_ → EventSource::notify_waiters() (O(1) wakeup only; NO user code)
+          └─ g_wait_stripes[] (PI) → clear ARMED, signal entries → EventSource::notify_waiters()
                 └─► uevent_loop() / uorb::EventLoop (caller thread, 0 implicit threads)
                     OR uorb::AsyncDispatcher (dedicated worker thread via explicit Start())
-                      └─ Copy() + execute user callback with O(1) stack & 0 uORB locks
+                      └─ Copy() + lock-free RearmWaiter() + execute callback with O(1) stack & 0 uORB locks
 ```
 
 | Pattern | Runs Callback On | Spawns Thread | Stack Depth | When to Use |

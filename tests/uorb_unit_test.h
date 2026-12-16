@@ -62,14 +62,21 @@ class uORBTest::UnitTest : public testing::Test {
  public:
   // Assist in testing the wrap-around situation
   static void set_generation(uorb::DeviceNode &node, unsigned generation) {
+    if (node.is_state_pp()) {
+      const uint32_t cur_idx = node.state_ctrl_.load(std::memory_order_acquire) & 1u;
+      const uint32_t g = static_cast<uint32_t>(generation) & uorb::DeviceNode::kStateGenMask;
+      node.state_ctrl_.store((g << 1u) | cur_idx, std::memory_order_release);
+      return;
+    }
     uint8_t *buf = node.buffer_.load(std::memory_order_acquire);
     if (buf != nullptr) {
       auto *seq_base = reinterpret_cast<std::atomic<uint32_t> *>(buf + node.seq_offset_);
       for (uint32_t offset = 0; offset < node.queue_size_; ++offset) {
-        const uint32_t g = generation - node.queue_size_ + offset;
-        seq_base[g & node.physical_mask_].store((g << 1u) + 2u, std::memory_order_release);
+        const uint32_t g = node.GenSub(generation, node.queue_size_ - offset);
+        seq_base[node.GenSlot(g)].store((g << 1u) + 2u, std::memory_order_release);
       }
     }
+    node.has_published_.store(true, std::memory_order_relaxed);
     node.generation_.store(generation, std::memory_order_release);
   }
 
@@ -78,12 +85,16 @@ class uORBTest::UnitTest : public testing::Test {
     return node.physical_slots_;
   }
 
+  static uint32_t gen_mod(const uorb::DeviceNode &node) {
+    return node.gen_mod_;
+  }
+
   static void simulate_in_progress_write(uorb::DeviceNode &node) {
     uint8_t *buf = node.buffer_.load(std::memory_order_acquire);
     ASSERT_NE(buf, nullptr);
     auto *seq_base = reinterpret_cast<std::atomic<uint32_t> *>(buf + node.seq_offset_);
     const uint32_t cur_gen = node.generation_.load(std::memory_order_acquire);
-    const size_t slot = cur_gen & node.physical_mask_;
+    const size_t slot = node.GenSlot(cur_gen);
     seq_base[slot].store((cur_gen << 1u) + 1u, std::memory_order_release);
   }
 

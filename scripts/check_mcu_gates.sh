@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+# Cortex-M3 -Os embedded build, archive size, and forbidden symbol gate checker
+# for uorb + uevent (verifies 0 __atomic_*_8 and 0 __cxa_guard_* dependencies).
+set -euo pipefail
+
+UORB_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+for tool in arm-none-eabi-g++ arm-none-eabi-ar arm-none-eabi-size arm-none-eabi-nm; do
+  if ! command -v "${tool}" >/dev/null 2>&1; then
+    echo "[FAIL] Required toolchain binary not found: ${tool}" >&2
+    exit 1
+  fi
+done
+
+TMPDIR="$(mktemp -d)"
+trap 'rm -rf "${TMPDIR}"' EXIT
+STUB_DIR="${TMPDIR}/posix_stub"
+mkdir -p "${STUB_DIR}"
+
+cat > "${STUB_DIR}/errno.h" <<'EOF'
+#pragma once
+#include_next <errno.h>
+#ifndef EINTR
+#define EINTR 4
+#endif
+#ifndef ETIMEDOUT
+#define ETIMEDOUT 110
+#endif
+EOF
+
+cat > "${STUB_DIR}/unistd.h" <<'EOF'
+#pragma once
+#include_next <unistd.h>
+#ifndef _POSIX_THREADS
+#define _POSIX_THREADS 200809L
+#endif
+#ifndef _POSIX_THREAD_PRIO_INHERIT
+#define _POSIX_THREAD_PRIO_INHERIT 200809L
+#endif
+EOF
+
+cat > "${STUB_DIR}/sched.h" <<'EOF'
+#pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
+struct sched_param { int sched_priority; };
+#define SCHED_OTHER 0
+#define SCHED_FIFO  1
+#define SCHED_RR    2
+int sched_yield(void);
+#ifdef __cplusplus
+}
+#endif
+EOF
+
+cat > "${STUB_DIR}/time.h" <<'EOF'
+#pragma once
+#include_next <time.h>
+#include <stdint.h>
+#ifndef CLOCK_MONOTONIC
+#define CLOCK_MONOTONIC 1
+#endif
+#ifndef _CLOCKID_T_DECLARED
+typedef int clockid_t;
+#define _CLOCKID_T_DECLARED
+#endif
+#ifdef __cplusplus
+extern "C" {
+#endif
+int clock_gettime(clockid_t clk_id, struct timespec *tp);
+#ifdef __cplusplus
+}
+#endif
+EOF
+
+cat > "${STUB_DIR}/pthread.h" <<'EOF'
+#pragma once
+#include <stdint.h>
+#include <time.h>
+#include <sched.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+#ifndef PTHREAD_PRIO_NONE
+#define PTHREAD_PRIO_NONE 0
+#endif
+#ifndef PTHREAD_PRIO_INHERIT
+#define PTHREAD_PRIO_INHERIT 1
+#endif
+#ifndef PTHREAD_EXPLICIT_SCHED
+#define PTHREAD_EXPLICIT_SCHED 1
+#endif
+typedef struct { uint32_t _raw[7]; } pthread_once_t;
+#define PTHREAD_ONCE_INIT {{0u, 0u, 0u, 0u, 0u, 0u, 0u}}
+typedef struct { uint32_t _raw[6]; } pthread_mutex_t;
+typedef struct { uint32_t _raw[1]; } pthread_mutexattr_t;
+typedef struct { uint32_t _raw[6]; } pthread_cond_t;
+typedef struct { uint32_t _raw[2]; } pthread_condattr_t;
+typedef uint32_t pthread_t;
+typedef struct { uint32_t _raw[4]; } pthread_attr_t;
+int pthread_once(pthread_once_t *once_control, void (*init_routine)(void));
+int pthread_mutexattr_init(pthread_mutexattr_t *attr);
+int pthread_mutexattr_destroy(pthread_mutexattr_t *attr);
+int pthread_mutexattr_setprotocol(pthread_mutexattr_t *attr, int protocol);
+int pthread_mutex_init(pthread_mutex_t *mutex, const pthread_mutexattr_t *attr);
+int pthread_mutex_destroy(pthread_mutex_t *mutex);
+int pthread_mutex_lock(pthread_mutex_t *mutex);
+int pthread_mutex_trylock(pthread_mutex_t *mutex);
+int pthread_mutex_unlock(pthread_mutex_t *mutex);
+int pthread_condattr_init(pthread_condattr_t *attr);
+int pthread_condattr_destroy(pthread_condattr_t *attr);
+int pthread_condattr_setclock(pthread_condattr_t *attr, clockid_t clock_id);
+int pthread_cond_init(pthread_cond_t *cond, const pthread_condattr_t *attr);
+int pthread_cond_destroy(pthread_cond_t *cond);
+int pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex);
+int pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex, const struct timespec *abstime);
+int pthread_cond_signal(pthread_cond_t *cond);
+int pthread_cond_broadcast(pthread_cond_t *cond);
+int pthread_attr_init(pthread_attr_t *attr);
+int pthread_attr_destroy(pthread_attr_t *attr);
+int pthread_attr_setstacksize(pthread_attr_t *attr, size_t stacksize);
+int pthread_attr_setinheritsched(pthread_attr_t *attr, int inheritsched);
+int pthread_attr_setschedpolicy(pthread_attr_t *attr, int policy);
+int pthread_attr_setschedparam(pthread_attr_t *attr, const struct sched_param *param);
+int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_routine)(void *), void *arg);
+int pthread_join(pthread_t thread, void **retval);
+pthread_t pthread_self(void);
+int pthread_equal(pthread_t t1, pthread_t t2);
+int pthread_setname_np(pthread_t thread, const char *name);
+#ifdef __cplusplus
+}
+#endif
+EOF
+
+CXX_FLAGS=(
+  -mcpu=cortex-m3 -mthumb -mabi=aapcs -Os -std=c++14
+  -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit
+  -ffunction-sections -fdata-sections
+  -Wall -Wextra -Werror
+  -DUORB_GIT_TAG=\"mcu-gate\"
+  -DUORB_ENABLE_PI_MUTEX=1
+  -isystem "${STUB_DIR}"
+  -I"${UORB_ROOT}/include"
+  -I"${UORB_ROOT}/src"
+  -I"${UORB_ROOT}/components/uevent/include"
+  -I"${UORB_ROOT}/components/uevent/src"
+)
+
+UORB_SRCS=(
+  "${UORB_ROOT}/src/device_master.cc"
+  "${UORB_ROOT}/src/device_node.cc"
+  "${UORB_ROOT}/src/uorb.cc"
+  "${UORB_ROOT}/src/async_dispatcher.cc"
+)
+
+UEVENT_SRCS=(
+  "${UORB_ROOT}/components/uevent/src/uevent.cc"
+  "${UORB_ROOT}/components/uevent/src/uevent_source.cc"
+)
+
+UORB_OBJS=()
+for src in "${UORB_SRCS[@]}"; do
+  obj="${TMPDIR}/$(basename "${src}" .cc).o"
+  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${src}" -o "${obj}"
+  UORB_OBJS+=("${obj}")
+done
+
+UEVENT_OBJS=()
+for src in "${UEVENT_SRCS[@]}"; do
+  obj="${TMPDIR}/$(basename "${src}" .cc).o"
+  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${src}" -o "${obj}"
+  UEVENT_OBJS+=("${obj}")
+done
+
+arm-none-eabi-ar rcs "${TMPDIR}/libuorb.a" "${UORB_OBJS[@]}"
+arm-none-eabi-ar rcs "${TMPDIR}/libuevent.a" "${UEVENT_OBJS[@]}"
+
+echo "=== [MCU Gate 1] Cortex-M3 -Os Per-Object & Archive Size ==="
+arm-none-eabi-size -B "${UORB_OBJS[@]}" "${UEVENT_OBJS[@]}"
+echo "--- libuorb.a ---"
+arm-none-eabi-size -B "${TMPDIR}/libuorb.a" | awk 'NR>1 {t+=$1; d+=$2; b+=$3} END {printf "libuorb.a:   text=%d data=%d bss=%d text+data=%d\n", t, d, b, t+d}'
+echo "--- libuevent.a ---"
+arm-none-eabi-size -B "${TMPDIR}/libuevent.a" | awk 'NR>1 {t+=$1; d+=$2; b+=$3} END {printf "libuevent.a: text=%d data=%d bss=%d text+data=%d\n", t, d, b, t+d}'
+echo "--- combined ---"
+arm-none-eabi-size -B "${UORB_OBJS[@]}" "${UEVENT_OBJS[@]}" | awk 'NR>1 {t+=$1; d+=$2; b+=$3} END {printf "combined:    text=%d data=%d bss=%d text+data=%d\n", t, d, b, t+d}'
+
+echo "=== [MCU Gate 2] Undefined __atomic_*_8 & __cxa_guard_* Check ==="
+ALL_OBJS=("${UORB_OBJS[@]}" "${UEVENT_OBJS[@]}")
+if arm-none-eabi-nm -u "${ALL_OBJS[@]}" | grep -E '(__atomic_.*_8|__cxa_guard_)'; then
+  echo "[FAIL] Forbidden symbol (__atomic_*_8 or __cxa_guard_*) detected in Cortex-M3 build!" >&2
+  exit 1
+fi
+echo "[PASS] 0 __atomic_*_8 and 0 __cxa_guard_* symbols in Cortex-M3 uorb + uevent objects."
