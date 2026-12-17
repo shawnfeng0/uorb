@@ -1,6 +1,5 @@
 #pragma once
 
-#include <uorb/publication.h>
 #include <uorb/uorb.h>
 
 namespace uorb {
@@ -48,18 +47,6 @@ class PublicationMulti {
     if (err != ORB_OK) return err;
 
     return orb_pub_publish(handle_, &data);
-  }
-
-  /// Borrow a topic-owned message buffer for stack-free in-place construction.
-  LoanedMessage<meta> Loan() {
-    if (Advertise() != ORB_OK) {
-      return LoanedMessage<meta>{};
-    }
-    void *raw = nullptr;
-    if (orb_pub_loan(handle_, &raw) != ORB_OK) {
-      return LoanedMessage<meta>{};
-    }
-    return LoanedMessage<meta>(handle_, static_cast<ValueType *>(raw));
   }
 
   unsigned instance() const { return instance_; }

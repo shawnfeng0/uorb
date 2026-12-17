@@ -59,13 +59,13 @@ The publish/subscribe library built directly on `uevent::EventSource`. Spawns **
 
 **Source files:**
 - `src/device_master.cc` - Topic registry, lookup, and single contiguous `DeviceNode` + trailing ring buffer allocation (`CreateNodeLocked`)
-- `src/device_node.cc` - Lock-free Try-CAS `Publish()` / `Copy()` via 32-bit `ctrl_` (`STATE_PP` + exact non-pow2 0 B/slot inline trailing ring), lock-free CAS `Loan()` staging buffer, and striped `ARMED` edge waiter list (0 allocation locks)
+- `src/device_node.cc` - Lock-free Try-CAS `Publish()` / `Copy()` via 32-bit `ctrl_` (`STATE_PP` + exact non-pow2 0 B/slot inline trailing ring) and striped `ARMED` edge waiter list (0 allocation locks, 0 secondary allocations)
 - `src/uorb.cc` - C API and `ReceiverLocal` (inherits `uevent::EventSource` directly)
 - `src/async_dispatcher.cc` - Non-template `uorb::AsyncDispatcher` implementation
 
 **Headers:**
 - `include/uorb/uorb.h` - Public C API (including `orb_sub_event_source()`)
-- `include/uorb/publication.h` - C++ `Publication` / `PublicationData` / `LoanedMessage`
+- `include/uorb/publication.h` - C++ `Publication` / `PublicationData`
 - `include/uorb/publication_multi.h` - C++ `PublicationMulti` / `PublicationMultiData`
 - `include/uorb/subscription.h` - C++ `Subscription` / `SubscriptionData`
 - `include/uorb/subscription_interval.h` - C++ `SubscriptionInterval`
@@ -76,9 +76,9 @@ The publish/subscribe library built directly on `uevent::EventSource`. Spawns **
 - `uevent` + POSIX `pthread`
 
 **Key features:**
-- Compact `DeviceNode` (`64 B` on x86_64 = 1 cache line / `52 B` on 32-bit MCU) with its trailing ring buffer allocated in a **single contiguous allocation** (`offset == sizeof(DeviceNode)`)
-- Fully lock-free `Publish()`, `Copy()`, `Loan()`, and `RearmWaiter()` via unified 32-bit `ctrl_` (`STATE_PP` 2-slot ping-pong for depth=1, exact non-pow2 `0 B/slot` ring for depth≥2, `memcpy` fast path in non-TSan builds, Try-CAS `WRITING_BIT` returning `ORB_ERR_BUSY` on concurrent write collision)
-- Stack-free `Loan` API (lock-free `loan_in_use_` CAS guarding lazy single-slot `loan_buffer_`) and pluggable RTOS allocator (`orb_set_allocator`, `orb_topic_preallocate`)
+- Compact `DeviceNode` (`56 B` on x86_64 / `48 B` on 32-bit MCU, defaulted destructor, 0 secondary heap allocations) with its trailing ring buffer allocated in a **single contiguous allocation** (`offset == sizeof(DeviceNode)`)
+- Fully lock-free `Publish()`, `Copy()`, and `RearmWaiter()` via unified 32-bit `ctrl_` (`STATE_PP` 2-slot ping-pong for depth=1, exact non-pow2 `0 B/slot` ring for depth≥2, `memcpy` fast path in non-TSan builds, Try-CAS `WRITING_BIT` returning `ORB_ERR_BUSY` on concurrent write collision)
+- Pluggable RTOS allocator (`orb_set_allocator`, `orb_topic_preallocate`) for zero-heap hot paths
 - Configurable priority-inheritance internal locks via `UORB_ENABLE_PI_MUTEX` (`1` on `__NuttX__`, opt-in `-DUORB_ENABLE_PI_MUTEX=1` on Linux `PREEMPT_RT`, fast `PTHREAD_MUTEX_INITIALIZER` by default on desktop POSIX) for global striped waiter locks and `uevent`
 - Zero-allocation `orb_sub_event_source(sub)` borrowed `uevent_source_t` view
 - `EventLoop` (caller-driven, zero threads) and `AsyncDispatcher` (explicit background worker thread)

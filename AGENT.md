@@ -65,11 +65,11 @@ DeviceMaster::lock_  (cold node creation only — single contiguous DeviceNode +
 DeviceNode::Publish:
   1. Publish() (lock-free Try-CAS on 32-bit ctrl_; returns ORB_ERR_BUSY on concurrent write collision)
   2. g_wait_stripes[] (PI) → EventSource::notify_mu_ (PI) → EventPoll::mu_ (PI; O(1) wakeup only; NO user code)
-Publish() / Copy() / Loan() / RearmWaiter() → 100% lock-free (0 allocation locks; never acquire g_wait_stripes[] except Publish edge wakeup)
+Publish() / Copy() / RearmWaiter() → 100% lock-free (0 allocation locks; 0 runtime allocations; never acquire g_wait_stripes[] except Publish edge wakeup)
 ```
 
-- `DeviceNode` (`64 B` on x86_64 = 1 cache line / `52 B` on 32-bit MCU) and its trailing ring buffer (`offset == sizeof(DeviceNode)`) are allocated in a **single contiguous allocation** inside `DeviceMaster::CreateNodeLocked()`. There is no lazy ring allocation and no `g_alloc_lock`.
-- `Publish()` is **100% lock-free** on the data path (Try-CAS `WRITING_BIT` on 32-bit `ctrl_`, returning `ORB_ERR_BUSY` if another writer is mid-publish; zero allocation branches). `Copy()` is **100% lock-free**. `Loan()` claims `loan_in_use_` via lock-free `compare_exchange_strong` before lazily allocating `loan_buffer_` once (rolling back `loan_in_use_` on OOM):
+- `DeviceNode` (`56 B` on x86_64 / `48 B` on 32-bit MCU) and its trailing ring buffer (`offset == sizeof(DeviceNode)`) are allocated in a **single contiguous allocation** inside `DeviceMaster::CreateNodeLocked()`. `DeviceNode` owns zero secondary heap allocations (`~DeviceNode() = default;`) and there is no `g_alloc_lock`.
+- `Publish()` is **100% lock-free** on the data path (Try-CAS `WRITING_BIT` on 32-bit `ctrl_`, returning `ORB_ERR_BUSY` if another writer is mid-publish; zero allocation branches). `Copy()` is **100% lock-free**:
   - `queue_size == 1` (`STATE_PP`): 2-slot ping-pong controlled by `ctrl_` (`[30b gen | WRITING | active_idx]`) using plain `memcpy` in non-TSan builds (4-byte word atomics under TSan).
   - `queue_size >= 2` (`Queue`): exact non-power-of-two ring (`queue_size` slots, **0 B per-slot metadata**, `gen_mod_` modulo arithmetic when non-pow2) governed by `ctrl_` (`[31b commit_gen | WRITING]`) with global dual-watermark preemption skip and plain `memcpy` in non-TSan builds.
   - 32-bit targets avoid 64-bit atomics (`last_publish_time_us_` uses a 32-bit SeqLock on 32-bit platforms); verified by `scripts/check_mcu_gates.sh`.

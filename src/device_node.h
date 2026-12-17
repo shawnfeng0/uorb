@@ -47,11 +47,6 @@ class DeviceNode {
   // Publish data to this node (lock-free Try-CAS; returns ORB_ERR_BUSY on concurrent write collision).
   orb_err Publish(const void *data);
 
-  // Borrow / publish / discard a topic-owned message buffer for stack-free writes.
-  orb_err Loan(void **out_msg);
-  orb_err PublishLoaned(void *loaned_msg);
-  void DiscardLoan(void *loaned_msg);
-
   void FillStatus(orb_status *status) const;
 
   void add_subscriber();
@@ -185,13 +180,12 @@ class DeviceNode {
 
   // Lock ordering:
   //   g_wait_stripes[] (PI) -> EventSource::notify_mu_ (PI) -> EventPoll::mu_ (strict DAG; no user code)
-  //   Publish() / Copy() / Loan() / RearmWaiter() -> 100% lock-free (0 B per-slot metadata)
+  //   Publish() / Copy() / RearmWaiter() -> 100% lock-free (0 B per-slot metadata; 0 runtime allocations)
   // Trailing ring buffer is allocated contiguously immediately after DeviceNode (offset == sizeof(DeviceNode)):
   //   - queue_size_ == 1 (STATE_PP): 2 * slot_stride() ping-pong payload slots; ctrl_=[30b gen | WRITING | active_idx]
   //   - queue_size_ >= 2 (Queue): queue_size_ * slot_stride() ring slots; ctrl_=[31b commit_gen | WRITING]
-  // Fields ordered tightly (8B -> 4B -> 2B -> 1B) -> 64 B (x86_64) / 52 B (32-bit).
-  const orb_metadata &meta_;                    /**< object metadata information */
-  std::atomic<uint8_t *> loan_buffer_{nullptr}; /**< lazy single-slot loan staging buffer (guarded by loan_in_use_ CAS) */
+  // Fields ordered tightly (8B -> 4B -> 2B -> 1B) -> 56 B (x86_64) / 48 B (32-bit).
+  const orb_metadata &meta_; /**< object metadata information */
 #if UINTPTR_MAX > 0xFFFFFFFFu
   std::atomic<uint64_t> last_publish_time_us_{0}; /**< monotonic timestamp of last Publish() */
 #endif
@@ -208,13 +202,12 @@ class DeviceNode {
   std::atomic<uint32_t> subscriber_count_{0};
   std::atomic<uint32_t> publisher_count_{0};
 
-  const uint16_t item_size_;             /**< cached object size */
-  const uint16_t queue_size_;            /**< exact logical maximum elements in the queue */
-  const uint8_t instance_;               /**< orb multi instance identifier */
-  std::atomic<bool> loan_in_use_{false}; /**< true while a loan is checked out */
-  std::atomic<uint8_t> state_flags_{0};  /**< packed kFlag* atomic bits */
+  const uint16_t item_size_;            /**< cached object size */
+  const uint16_t queue_size_;           /**< exact logical maximum elements in the queue */
+  const uint8_t instance_;              /**< orb multi instance identifier */
+  std::atomic<uint8_t> state_flags_{0}; /**< packed kFlag* atomic bits */
 
   DeviceNode(const struct orb_metadata &meta, uint8_t instance);
-  ~DeviceNode();
+  ~DeviceNode() = default;
 };
 }  // namespace uorb

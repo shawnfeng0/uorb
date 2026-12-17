@@ -1593,19 +1593,14 @@ TEST_F(UnitTest, custom_allocator_and_zero_heap_preallocate) {
   EXPECT_EQ(orb_topic_preallocate(nullptr, 0), ORB_ERR_INVALID);
   EXPECT_EQ(orb_topic_preallocate(&prealloc_topic, ORB_MULTI_MAX_INSTANCES), ORB_ERR_INVALID);
 
-  // Install counting allocator (with optional OOM injection).
+  // Install counting allocator.
   static std::atomic<int> alloc_calls{0};
   static std::atomic<int> free_calls{0};
-  static std::atomic<bool> fail_next_alloc{false};
   alloc_calls.store(0);
   free_calls.store(0);
-  fail_next_alloc.store(false);
 
   ASSERT_EQ(orb_set_allocator(
                 [](size_t n) -> void * {
-                  if (fail_next_alloc.exchange(false, std::memory_order_acq_rel)) {
-                    return nullptr;
-                  }
                   alloc_calls.fetch_add(1, std::memory_order_relaxed);
                   return std::malloc(n);
                 },
@@ -1641,24 +1636,6 @@ TEST_F(UnitTest, custom_allocator_and_zero_heap_preallocate) {
   }
   ASSERT_EQ(alloc_calls.load(), allocs_before_hot_path);
 
-  // Loan() OOM must cleanly roll back loan_in_use_ so a subsequent Loan() succeeds with 1 allocation.
-  fail_next_alloc.store(true, std::memory_order_release);
-  void *loaned = nullptr;
-  ASSERT_EQ(orb_pub_loan(pub, &loaned), ORB_ERR_NO_MEM);
-  ASSERT_EQ(loaned, nullptr);
-  ASSERT_EQ(alloc_calls.load(), allocs_before_hot_path);
-
-  ASSERT_EQ(orb_pub_loan(pub, &loaned), ORB_OK);
-  ASSERT_NE(loaned, nullptr);
-  ASSERT_EQ(alloc_calls.load(), allocs_before_hot_path + 1);
-  orb_pub_discard_loan(pub, loaned);
-
-  // Subsequent Loan() reuses loan_buffer_ with ZERO allocations.
-  ASSERT_EQ(orb_pub_loan(pub, &loaned), ORB_OK);
-  ASSERT_NE(loaned, nullptr);
-  ASSERT_EQ(alloc_calls.load(), allocs_before_hot_path + 1);
-  orb_pub_discard_loan(pub, loaned);
-
   // Destroy subscriber before restoring default allocator so free_calls matches.
   orb_sub_destroy(&sub);
   ASSERT_EQ(free_calls.load(), 1);
@@ -1666,85 +1643,6 @@ TEST_F(UnitTest, custom_allocator_and_zero_heap_preallocate) {
 
   // Restore default allocator.
   ASSERT_EQ(orb_set_allocator(nullptr, nullptr), ORB_OK);
-}
-
-TEST_F(UnitTest, loan_publish_discard_busy_and_raii_wrapper) {
-  static const struct orb_metadata loan_topic = {
-      "orb_loan_test", sizeof(orb_test_large_s), 0, "", 2, ORB_DURABILITY_DURABLE,
-      uorb::topic_hash("orb_loan_test"), {}};
-
-  orb_pub_t pub = ORB_PUB_INITIALIZER;
-  orb_sub_t sub = ORB_SUB_INITIALIZER;
-  ASSERT_EQ(orb_pub_create(&pub, &loan_topic), ORB_OK);
-  ASSERT_EQ(orb_sub_create(&sub, &loan_topic), ORB_OK);
-
-  // 1) Invalid arguments.
-  void *raw = nullptr;
-  EXPECT_EQ(orb_pub_loan(ORB_PUB_INITIALIZER, &raw), ORB_ERR_INVALID);
-  EXPECT_EQ(orb_pub_loan(pub, nullptr), ORB_ERR_INVALID);
-  EXPECT_EQ(orb_pub_publish_loaned(pub, nullptr), ORB_ERR_INVALID);
-
-  // 2) C API loan -> busy on second loan -> publish_loaned -> copy.
-  ASSERT_EQ(orb_pub_loan(pub, &raw), ORB_OK);
-  ASSERT_NE(raw, nullptr);
-
-  void *raw2 = nullptr;
-  EXPECT_EQ(orb_pub_loan(pub, &raw2), ORB_ERR_BUSY);
-  EXPECT_EQ(raw2, nullptr);
-
-  auto *large = static_cast<orb_test_large_s *>(raw);
-  EXPECT_EQ(large->val, 0);  // pre-zeroed
-  large->val = 777;
-  ASSERT_EQ(orb_pub_publish_loaned(pub, raw), ORB_OK);
-  // Publishing same pointer again without re-loaning must fail.
-  EXPECT_EQ(orb_pub_publish_loaned(pub, raw), ORB_ERR_INVALID);
-
-  orb_test_large_s received{};
-  ASSERT_EQ(orb_sub_copy(sub, &received), ORB_OK);
-  EXPECT_EQ(received.val, 777);
-
-  // 3) Discard releases without publishing.
-  ASSERT_EQ(orb_pub_loan(pub, &raw), ORB_OK);
-  static_cast<orb_test_large_s *>(raw)->val = 888;
-  orb_pub_discard_loan(pub, raw);
-  EXPECT_FALSE(orb_sub_check_update(sub));
-
-  orb_sub_destroy(&sub);
-  orb_pub_destroy(&pub);
-
-  // 4) C++ RAII LoanedMessage: move, auto-discard, and Publish().
-  uorb::Publication<uorb::msg::orb_test_large> cpp_pub;
-  uorb::Subscription<uorb::msg::orb_test_large> cpp_sub;
-  ASSERT_TRUE(cpp_sub.Subscribe());
-  // Drain any pre-existing sample.
-  if (cpp_sub.Updated()) {
-    orb_test_large_s drain{};
-    cpp_sub.Copy(drain);
-  }
-
-  {
-    auto loan = cpp_pub.Loan();
-    ASSERT_TRUE(loan);
-    // Second concurrent loan must fail (returns empty LoanedMessage).
-    EXPECT_FALSE(cpp_pub.Loan());
-    loan->val = 1234;
-    // Scope exit without Publish() must auto-discard.
-  }
-  EXPECT_FALSE(cpp_sub.Updated());
-
-  {
-    auto loan = cpp_pub.Loan();
-    ASSERT_TRUE(loan);
-    auto moved = std::move(loan);
-    EXPECT_FALSE(loan);
-    ASSERT_TRUE(moved);
-    moved->val = 4321;
-    ASSERT_EQ(moved.Publish(), ORB_OK);
-    EXPECT_FALSE(moved);
-  }
-  orb_test_large_s out{};
-  ASSERT_TRUE(cpp_sub.Update(out));
-  EXPECT_EQ(out.val, 4321);
 }
 
 TEST_F(UnitTest, publication_value_type_and_advertise) {
@@ -1756,8 +1654,6 @@ TEST_F(UnitTest, publication_value_type_and_advertise) {
                 "PublicationMulti::ValueType must be publicly accessible");
   static_assert(std::is_same<uorb::PublicationMultiData<uorb::msg::orb_test>::ValueType, orb_test_s>::value,
                 "PublicationMultiData::ValueType must be publicly accessible");
-  static_assert(std::is_same<uorb::LoanedMessage<uorb::msg::orb_test>::ValueType, orb_test_s>::value,
-                "LoanedMessage::ValueType must be publicly accessible");
 
   orb_status before{};
   orb_get_topic_status(ORB_ID(orb_test), 0, &before);
@@ -2177,136 +2073,6 @@ TEST_F(UnitTest, queue_lock_free_busy_and_multi_writer_stress) {
     orb_sub_destroy(&sub);
     orb_pub_destroy(&pub);
   }
-}
-
-TEST_F(UnitTest, concurrent_first_loan_lock_free_cas) {
-  struct OddLoanPayload {
-    uint64_t seq;
-    uint64_t check_xor;
-    uint8_t bytes[137];
-  };
-  static const struct orb_metadata topics[4] = {
-      {"orb_lf_loan_0", sizeof(OddLoanPayload), 0, "", 3, ORB_DURABILITY_DURABLE,
-       uorb::topic_hash("orb_lf_loan_0"), {}},
-      {"orb_lf_loan_1", sizeof(OddLoanPayload), 0, "", 3, ORB_DURABILITY_DURABLE,
-       uorb::topic_hash("orb_lf_loan_1"), {}},
-      {"orb_lf_loan_2", sizeof(OddLoanPayload), 0, "", 3, ORB_DURABILITY_DURABLE,
-       uorb::topic_hash("orb_lf_loan_2"), {}},
-      {"orb_lf_loan_3", sizeof(OddLoanPayload), 0, "", 3, ORB_DURABILITY_DURABLE,
-       uorb::topic_hash("orb_lf_loan_3"), {}},
-  };
-  static std::atomic<unsigned> run_idx{0};
-  const orb_metadata &meta = topics[run_idx.fetch_add(1u, std::memory_order_relaxed) % 4u];
-
-  orb_pub_t pub = ORB_PUB_INITIALIZER;
-  ASSERT_EQ(orb_pub_create(&pub, &meta), ORB_OK);
-
-  constexpr int kWriters = 4;
-  constexpr int kReaders = 2;
-  constexpr int kIters = 500;
-  std::atomic<int> ready{0};
-  std::atomic<bool> go{false};
-  std::atomic<bool> writers_done{false};
-  std::atomic<int> loan_ok{0};
-  std::atomic<int> publish_ok{0};
-  std::atomic<int> discard_ok{0};
-  std::atomic<int> total_reads{0};
-
-  std::vector<std::thread> readers;
-  readers.reserve(kReaders);
-  for (int r = 0; r < kReaders; ++r) {
-    readers.emplace_back([&]() {
-      orb_sub_t r_sub = ORB_SUB_INITIALIZER;
-      ASSERT_EQ(orb_sub_create(&r_sub, &meta), ORB_OK);
-      OddLoanPayload msg{};
-      int reads = 0;
-      while (!writers_done.load(std::memory_order_acquire) || reads < 1) {
-        const orb_err err = orb_sub_copy(r_sub, &msg);
-        ASSERT_TRUE(err == ORB_OK || err == ORB_ERR_NO_ENTRY);
-        if (err == ORB_OK) {
-          ASSERT_GT(msg.seq, 0u);
-          ASSERT_EQ(msg.seq ^ 0x5A5A5A5AA5A5A5A5ULL, msg.check_xor);
-          const uint8_t eb = static_cast<uint8_t>(msg.seq & 0xFFu);
-          for (size_t i = 0; i < sizeof(msg.bytes); ++i) {
-            ASSERT_EQ(msg.bytes[i], eb);
-          }
-          ++reads;
-        } else {
-          sched_yield();
-        }
-      }
-      total_reads.fetch_add(reads, std::memory_order_relaxed);
-      orb_sub_destroy(&r_sub);
-    });
-  }
-
-  std::vector<std::thread> writers;
-  writers.reserve(kWriters);
-  for (int w = 0; w < kWriters; ++w) {
-    writers.emplace_back([&, w]() {
-      ready.fetch_add(1, std::memory_order_acq_rel);
-      while (!go.load(std::memory_order_acquire)) {
-        sched_yield();
-      }
-      for (int i = 1; i <= kIters; ++i) {
-        void *raw = nullptr;
-        const orb_err err = orb_pub_loan(pub, &raw);
-        ASSERT_TRUE(err == ORB_OK || err == ORB_ERR_BUSY);
-        if (err == ORB_ERR_BUSY) {
-          ASSERT_EQ(raw, nullptr);
-          continue;
-        }
-        ASSERT_NE(raw, nullptr);
-        loan_ok.fetch_add(1, std::memory_order_relaxed);
-
-        auto *p = static_cast<OddLoanPayload *>(raw);
-        ASSERT_EQ(p->seq, 0u);
-        ASSERT_EQ(p->check_xor, 0u);
-
-        const uint64_t seq = static_cast<uint64_t>(w + 1) * 100000ULL + static_cast<uint64_t>(i);
-        p->seq = seq;
-        p->check_xor = seq ^ 0x5A5A5A5AA5A5A5A5ULL;
-        std::memset(p->bytes, static_cast<int>(seq & 0xFFu), sizeof(p->bytes));
-
-        if ((i & 3) == 0) {
-          orb_pub_discard_loan(pub, raw);
-          discard_ok.fetch_add(1, std::memory_order_relaxed);
-        } else {
-          const orb_err perr = orb_pub_publish_loaned(pub, raw);
-          ASSERT_TRUE(perr == ORB_OK || perr == ORB_ERR_BUSY);
-          if (perr == ORB_OK) {
-            publish_ok.fetch_add(1, std::memory_order_relaxed);
-          }
-        }
-      }
-    });
-  }
-
-  while (ready.load(std::memory_order_acquire) < kWriters) {
-    sched_yield();
-  }
-  go.store(true, std::memory_order_release);
-
-  for (auto &t : writers) t.join();
-  // Ensure at least one publish succeeded even in extreme scheduling edge cases.
-  if (publish_ok.load(std::memory_order_acquire) == 0) {
-    void *raw = nullptr;
-    ASSERT_EQ(orb_pub_loan(pub, &raw), ORB_OK);
-    auto *p = static_cast<OddLoanPayload *>(raw);
-    p->seq = 1u;
-    p->check_xor = 1u ^ 0x5A5A5A5AA5A5A5A5ULL;
-    std::memset(p->bytes, 1, sizeof(p->bytes));
-    ASSERT_EQ(orb_pub_publish_loaned(pub, raw), ORB_OK);
-    publish_ok.fetch_add(1, std::memory_order_relaxed);
-  }
-  writers_done.store(true, std::memory_order_release);
-  for (auto &t : readers) t.join();
-
-  ASSERT_GT(loan_ok.load(), 0);
-  ASSERT_GT(publish_ok.load(), 0);
-  ASSERT_GT(total_reads.load(), 0);
-
-  orb_pub_destroy(&pub);
 }
 
 }  // namespace uORBTest

@@ -198,8 +198,7 @@ extern "C" {
  *
  * - Metadata: ORB_ID(), ORB_DECLARE(), ORB_DEFINE(), orb_metadata.
  * - Publication: orb_pub_create(), orb_pub_create_multi(),
- *   orb_pub_destroy(), orb_pub_publish(), orb_pub_publish_once(),
- *   orb_pub_loan(), orb_pub_publish_loaned(), orb_pub_discard_loan().
+ *   orb_pub_destroy(), orb_pub_publish(), orb_pub_publish_once().
  * - Subscription: orb_sub_create(),
  *   orb_sub_create_multi(), orb_sub_destroy(), orb_sub_copy(),
  *   orb_sub_copy_once(), orb_sub_check_update(),
@@ -289,41 +288,6 @@ void orb_pub_destroy(orb_pub_t *pub);
  * @return ORB_OK on success, error code otherwise
  */
 orb_err orb_pub_publish(orb_pub_t pub, const void *data);
-
-/**
- * Borrow a pre-zeroed, topic-owned message buffer for in-place construction.
- *
- * Avoids stack allocation for large message structs on small RTOS stacks and
- * holds no DeviceNode mutex while the caller fills the buffer. At most one
- * loan per topic instance may be active at a time (returns ORB_ERR_BUSY if
- * another loan is already checked out).
- *
- * Every successful loan MUST be returned via orb_pub_publish_loaned() or
- * orb_pub_discard_loan().
- *
- * @param pub     The publication handle (passed by value).
- * @param out_msg Output pointer receiving the loaned message buffer.
- * @return ORB_OK on success, ORB_ERR_BUSY / ORB_ERR_NO_MEM / ORB_ERR_INVALID on error
- */
-orb_err orb_pub_loan(orb_pub_t pub, void **out_msg);
-
-/**
- * Publish a message buffer previously obtained from orb_pub_loan() and
- * release the loan.
- *
- * @param pub        The publication handle (passed by value).
- * @param loaned_msg The buffer pointer returned by orb_pub_loan().
- * @return ORB_OK on success, ORB_ERR_INVALID / ORB_ERR_NO_MEM on error
- */
-orb_err orb_pub_publish_loaned(orb_pub_t pub, void *loaned_msg);
-
-/**
- * Release a loaned message buffer without publishing (idempotent; NULL-safe).
- *
- * @param pub        The publication handle (passed by value).
- * @param loaned_msg The buffer pointer returned by orb_pub_loan().
- */
-void orb_pub_discard_loan(orb_pub_t pub, void *loaned_msg);
 
 /**
  * Publish data on topic instance 0 without creating a publication handle.

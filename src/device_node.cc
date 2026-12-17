@@ -6,7 +6,6 @@
 #include <new>
 #include <type_traits>
 
-#include "base/allocator.h"
 #include "base/mutex.h"
 
 static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t),
@@ -155,10 +154,6 @@ uorb::DeviceNode::DeviceNode(const struct orb_metadata &meta, uint8_t instance)
 #endif
 }
 
-uorb::DeviceNode::~DeviceNode() {
-  base::Allocator::Free(loan_buffer_.load(std::memory_order_relaxed));
-}
-
 void uorb::DeviceNode::StoreLastPublishTime(uint64_t ts) {
 #if UINTPTR_MAX > 0xFFFFFFFFu
   last_publish_time_us_.store(ts, std::memory_order_release);
@@ -262,55 +257,6 @@ unsigned uorb::DeviceNode::updates_available(unsigned generation) const {
     return (cur_gen != 0u && cur_gen != generation) ? 1u : 0u;
   }
   return GenDist(ctrl_.load(std::memory_order_seq_cst) >> kQueueGenShift, generation);
-}
-
-orb_err uorb::DeviceNode::Loan(void **out_msg) {
-  if (!out_msg) {
-    return ORB_ERR_INVALID;
-  }
-  *out_msg = nullptr;
-
-  bool expected = false;
-  if (!loan_in_use_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-    return ORB_ERR_BUSY;
-  }
-
-  uint8_t *lbuf = loan_buffer_.load(std::memory_order_acquire);
-  if (!lbuf) {
-    const size_t alloc_size =
-        (item_size_ == 0u) ? sizeof(uint32_t) : static_cast<size_t>(item_size_);
-    void *raw = base::Allocator::Alloc(alloc_size);
-    if (!raw) {
-      loan_in_use_.store(false, std::memory_order_release);
-      return ORB_ERR_NO_MEM;
-    }
-    lbuf = static_cast<uint8_t *>(raw);
-    loan_buffer_.store(lbuf, std::memory_order_release);
-  }
-
-  if (item_size_ > 0u) {
-    std::memset(lbuf, 0, item_size_);
-  }
-  *out_msg = lbuf;
-  return ORB_OK;
-}
-
-orb_err uorb::DeviceNode::PublishLoaned(void *loaned_msg) {
-  uint8_t *lbuf = loan_buffer_.load(std::memory_order_acquire);
-  if (!loaned_msg || loaned_msg != lbuf || !loan_in_use_.load(std::memory_order_acquire)) {
-    return ORB_ERR_INVALID;
-  }
-
-  const orb_err err = Publish(lbuf);
-  loan_in_use_.store(false, std::memory_order_release);
-  return err;
-}
-
-void uorb::DeviceNode::DiscardLoan(void *loaned_msg) {
-  uint8_t *lbuf = loan_buffer_.load(std::memory_order_acquire);
-  if (loaned_msg && loaned_msg == lbuf) {
-    loan_in_use_.store(false, std::memory_order_release);
-  }
 }
 
 orb_err uorb::DeviceNode::Publish(const void *data) {
