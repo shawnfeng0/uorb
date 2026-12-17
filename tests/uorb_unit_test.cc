@@ -2289,4 +2289,90 @@ TEST_F(UnitTest, single_instance_topic_and_packed_meta_bounds) {
   ASSERT_TRUE(st2.has_untracked_publisher);
 }
 
+namespace {
+
+orb_instance_slot_t g_pre_main_instances[1]{};
+const struct orb_metadata g_pre_main_topic = {
+    "orb_pre_main_siof_test",
+    "",
+    g_pre_main_instances,
+    uorb::topic_hash("orb_pre_main_siof_test"),
+    sizeof(orb_test_s),
+    0,
+    1,
+    ORB_DURABILITY_DURABLE,
+    1,
+};
+
+struct PreMainSiofProbe {
+  orb_err prealloc_err{ORB_ERR_INVALID};
+  orb_err pub_err{ORB_ERR_INVALID};
+  orb_err publish_err{ORB_ERR_INVALID};
+  orb_err sub_err{ORB_ERR_INVALID};
+  orb_err copy_err{ORB_ERR_INVALID};
+  int copied_val{0};
+  bool found_in_pre_main_enum{false};
+
+  PreMainSiofProbe() {
+    prealloc_err = orb_topic_preallocate(&g_pre_main_topic, 0u);
+    orb_pub_t pub = ORB_PUB_INITIALIZER;
+    pub_err = orb_pub_create(&pub, &g_pre_main_topic);
+    if (pub_err == ORB_OK) {
+      orb_test_s msg{};
+      msg.val = 4242;
+      publish_err = orb_pub_publish(pub, &msg);
+    }
+    orb_sub_t sub = ORB_SUB_INITIALIZER;
+    sub_err = orb_sub_create(&sub, &g_pre_main_topic);
+    if (sub_err == ORB_OK) {
+      orb_test_s out{};
+      copy_err = orb_sub_copy(sub, &out);
+      copied_val = out.val;
+    }
+    orb_for_each_topic(
+        [](const orb_metadata *m, unsigned int inst, const orb_status *, void *ctx) -> bool {
+          if (m == &g_pre_main_topic && inst == 0u) {
+            *static_cast<bool *>(ctx) = true;
+            return false;
+          }
+          return true;
+        },
+        &found_in_pre_main_enum);
+    orb_sub_destroy(&sub);
+    orb_pub_destroy(&pub);
+  }
+};
+
+const PreMainSiofProbe g_pre_main_probe;
+
+}  // namespace
+
+TEST_F(UnitTest, pre_main_static_init_order_safe) {
+  ASSERT_EQ(g_pre_main_probe.prealloc_err, ORB_OK);
+  ASSERT_EQ(g_pre_main_probe.pub_err, ORB_OK);
+  ASSERT_EQ(g_pre_main_probe.publish_err, ORB_OK);
+  ASSERT_EQ(g_pre_main_probe.sub_err, ORB_OK);
+  ASSERT_EQ(g_pre_main_probe.copy_err, ORB_OK);
+  ASSERT_EQ(g_pre_main_probe.copied_val, 4242);
+  ASSERT_TRUE(g_pre_main_probe.found_in_pre_main_enum);
+
+  // After all .init_array constructors have finished, the pre-main DeviceNode
+  // must still be registered in DeviceMaster::node_list_ and readable.
+  bool found_after_main = false;
+  orb_for_each_topic(
+      [](const orb_metadata *m, unsigned int inst, const orb_status *, void *ctx) -> bool {
+        if (m == &g_pre_main_topic && inst == 0u) {
+          *static_cast<bool *>(ctx) = true;
+          return false;
+        }
+        return true;
+      },
+      &found_after_main);
+  ASSERT_TRUE(found_after_main);
+
+  orb_test_s out{};
+  ASSERT_EQ(orb_sub_copy_once(&g_pre_main_topic, &out), ORB_OK);
+  ASSERT_EQ(out.val, 4242);
+}
+
 }  // namespace uORBTest

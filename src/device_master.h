@@ -1,7 +1,6 @@
 #pragma once
 
 #include "base/intrusive_list/forward_list.h"
-#include "base/mutex.h"
 #include "device_node.h"
 #include "uorb/uorb.h"
 
@@ -49,14 +48,13 @@ class uorb::DeviceMaster {
   DeviceNode *CreateNodeLocked(const orb_metadata &meta, uint8_t instance,
                                bool add_initial_publisher = false);
 
-  DeviceMaster() = default;
+  constexpr DeviceMaster() noexcept = default;
   ~DeviceMaster() = default;
 
   static DeviceMaster instance_;
 
+  // Protected by the internal pthread_once-initialized master mutex in device_master.cc
+  // (lock-free fast path reads meta.o_instances[] directly). Neither Copy() nor user
+  // callbacks acquire the master lock.
   intrusive_list::forward_list<DeviceNode, &DeviceNode::device_list_node_> node_list_;
-  // Protects DeviceNode creation and node_list_ insertion (lock-free fast path
-  // reads meta.instances[] directly). Neither Copy() nor user publish callbacks
-  // acquire DeviceMaster::lock_.
-  mutable base::Mutex lock_{};
 };

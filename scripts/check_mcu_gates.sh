@@ -194,13 +194,17 @@ arm-none-eabi-size -B "${TMPDIR}/libuevent.a" | awk 'NR>1 {t+=$1; d+=$2; b+=$3} 
 echo "--- combined ---"
 arm-none-eabi-size -B "${UORB_OBJS[@]}" "${UEVENT_OBJS[@]}" | awk 'NR>1 {t+=$1; d+=$2; b+=$3} END {printf "combined:    text=%d data=%d bss=%d text+data=%d\n", t, d, b, t+d}'
 
-echo "=== [MCU Gate 2] Undefined __atomic_*_8 & __cxa_guard_* Check ==="
+echo "=== [MCU Gate 2] Undefined __atomic_*_8, __cxa_guard_* & Zero .init_array Check ==="
 ALL_OBJS=("${UORB_OBJS[@]}" "${UEVENT_OBJS[@]}")
 if arm-none-eabi-nm -u "${ALL_OBJS[@]}" | grep -E '(__atomic_.*_8|__cxa_guard_)'; then
   echo "[FAIL] Forbidden symbol (__atomic_*_8 or __cxa_guard_*) detected in Cortex-M3 build!" >&2
   exit 1
 fi
-echo "[PASS] 0 __atomic_*_8 and 0 __cxa_guard_* symbols in Cortex-M3 uorb + uevent objects."
+if arm-none-eabi-objdump -h "${ALL_OBJS[@]}" | grep -E '\.(init_array|fini_array|ctors|dtors)'; then
+  echo "[FAIL] Unexpected static constructor/destructor section (.init_array/.fini_array/.ctors/.dtors) in Cortex-M3 library objects!" >&2
+  exit 1
+fi
+echo "[PASS] 0 __atomic_*_8, 0 __cxa_guard_*, and 0 .init_array/.fini_array sections in Cortex-M3 uorb + uevent objects."
 
 echo "=== [MCU Gate 3] Topic .rodata/.bss Placement & C11 Consumer Check ==="
 cat > "${TMPDIR}/topic_def.cc" <<'EOF'
@@ -261,4 +265,8 @@ if arm-none-eabi-nm -u "${UORB_TS_OBJS[@]}" | grep -E '(__atomic_.*_8|__cxa_guar
   echo "[FAIL] Forbidden symbol in Cortex-M3 TS=1 objects!" >&2
   exit 1
 fi
-echo "[PASS] 0 __atomic_*_8 and 0 __cxa_guard_* symbols in Cortex-M3 TS=1 objects."
+if arm-none-eabi-objdump -h "${UORB_TS_OBJS[@]}" | grep -E '\.(init_array|fini_array|ctors|dtors)'; then
+  echo "[FAIL] Unexpected static constructor/destructor section in Cortex-M3 TS=1 objects!" >&2
+  exit 1
+fi
+echo "[PASS] 0 __atomic_*_8, 0 __cxa_guard_*, and 0 .init_array/.fini_array sections in Cortex-M3 TS=1 objects."

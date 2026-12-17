@@ -1,17 +1,42 @@
 #include "device_master.h"
 
+#include <pthread.h>
+
 #include <atomic>
 #include <new>
+#include <type_traits>
 
 #include "base/allocator.h"
+#include "base/mutex.h"
 #include "device_node.h"
 
 static_assert(sizeof(std::atomic<void *>) == sizeof(void *),
               "std::atomic<void*> must match void* size for C/C++ ABI compatibility");
 static_assert(alignof(std::atomic<void *>) == alignof(void *),
               "std::atomic<void*> must match void* alignment for C/C++ ABI compatibility");
+static_assert(sizeof(uorb::DeviceMaster) == sizeof(void *),
+              "DeviceMaster should contain only node_list_ (lock is pthread_once-initialized)");
 
 namespace {
+
+pthread_once_t g_master_lock_once = PTHREAD_ONCE_INIT;
+pthread_mutex_t g_master_lock;
+
+void InitMasterLock() {
+  uorb::base::InitMutexPI(&g_master_lock);
+}
+
+class MasterLockGuard {
+ public:
+  MasterLockGuard() {
+    (void)pthread_once(&g_master_lock_once, InitMasterLock);
+    pthread_mutex_lock(&g_master_lock);
+  }
+  ~MasterLockGuard() { pthread_mutex_unlock(&g_master_lock); }
+
+  MasterLockGuard(const MasterLockGuard &) = delete;
+  MasterLockGuard &operator=(const MasterLockGuard &) = delete;
+};
 
 inline unsigned int TopicMaxInstances(const orb_metadata &meta) {
   if (!meta.o_instances || meta.o_max_instances == 0u) {
@@ -38,7 +63,7 @@ orb_err uorb::DeviceMaster::CreateAdvertiser(const orb_metadata &meta, unsigned 
   DeviceNode *device_node = nullptr;
   unsigned group_tries = 0;
 
-  base::LockGuard<base::Mutex> lg(lock_);
+  MasterLockGuard lg;
 
   // Find the following devices that can advertise:
   // - Unadvertised device
@@ -101,13 +126,13 @@ size_t uorb::DeviceMaster::ForEachTopic(orb_topic_visitor_fn visitor, void *ctx)
     return 0;
   }
 
-  // Snapshot the head of node_list_ under lock_. Because DeviceNodes are persistent
+  // Snapshot the head of node_list_ under g_master_lock. Because DeviceNodes are persistent
   // and only ever prepended via push_front(), existing nodes' `next` pointers are
-  // immutable once linked — so we can safely walk outside lock_ with zero allocations
+  // immutable once linked — so we can safely walk outside the lock with zero allocations
   // and zero risk of deadlocking if the visitor calls back into uORB APIs.
   intrusive_list::forward_list<DeviceNode, &DeviceNode::device_list_node_>::Iterator it(nullptr);
   {
-    base::LockGuard<base::Mutex> lg(lock_);
+    MasterLockGuard lg;
     it = node_list_.begin();
   }
 
@@ -127,6 +152,8 @@ size_t uorb::DeviceMaster::ForEachTopic(orb_topic_visitor_fn visitor, void *ctx)
 
 uorb::DeviceNode *uorb::DeviceMaster::CreateNodeLocked(const orb_metadata &meta, uint8_t instance,
                                                        bool add_initial_publisher) {
+  static_assert(std::is_trivially_destructible<decltype(node_list_)>::value,
+                "DeviceMaster::node_list_ must be trivially destructible");
   const size_t total_bytes = DeviceNode::AllocationSize(meta);
   if (total_bytes == 0u) {
     return nullptr;
@@ -156,7 +183,7 @@ orb_err uorb::DeviceMaster::OpenDeviceNode(const orb_metadata &meta, unsigned in
     return ORB_OK;
   }
 
-  base::LockGuard<base::Mutex> lg(lock_);
+  MasterLockGuard lg;
 
   device_node = static_cast<DeviceNode *>(meta.o_instances[instance].load(std::memory_order_relaxed));
   if (device_node) {

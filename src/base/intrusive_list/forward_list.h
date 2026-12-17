@@ -10,10 +10,10 @@ struct forward_list_node {
 
 template <typename T, forward_list_node T::*node_field>
 class forward_list {
-  forward_list_node head_;
+  forward_list_node head_{nullptr};
 
  public:
-  forward_list() : head_({nullptr}) {}
+  constexpr forward_list() noexcept = default;
 
   /**
    * insert item at the front of list.
