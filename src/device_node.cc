@@ -67,19 +67,6 @@ void WaitStripeUnlock(const uorb::DeviceNode *node) {
   pthread_mutex_unlock(&g_wait_stripes[WaitStripeIdx(node)]);
 }
 
-inline uint16_t NormalizeQueueSize(uint16_t q) {
-  return (q == 0u) ? 1u : q;
-}
-
-inline bool IsPowerOfTwo(uint32_t v) {
-  return (v != 0u) && ((v & (v - 1u)) == 0u);
-}
-
-inline uint32_t ComputeGenMod(uint16_t raw_q) {
-  const uint32_t q = NormalizeQueueSize(raw_q);
-  return (q == 1u || IsPowerOfTwo(q)) ? 0u : ((0x7FFFFFFFu / q) * q);
-}
-
 inline void WritePayload(uint8_t *dst, const void *src, size_t byte_size) {
 #if UORB_TSAN_ENABLED
   auto *dst_words = reinterpret_cast<std::atomic<uint32_t> *>(dst);
@@ -137,12 +124,9 @@ inline uint32_t SeqlockReadBarrier(const std::atomic<uint32_t> &a) {
 
 uorb::DeviceNode::DeviceNode(const struct orb_metadata &meta, uint8_t instance)
     : meta_(meta),
-      gen_mod_(ComputeGenMod(meta.o_queue_size)),
-      item_size_(meta.o_size),
-      queue_size_(NormalizeQueueSize(meta.o_queue_size)),
-      instance_(instance) {
+      packed_meta_(static_cast<uint32_t>(instance) << kInstanceShift) {
   uint8_t *buf = ring_buffer();
-  const size_t total_bytes = static_cast<size_t>(physical_slots()) * slot_stride();
+  const size_t total_bytes = static_cast<size_t>(physical_slots()) * SlotStride(item_size());
 #if UORB_TSAN_ENABLED
   auto *payload_init = reinterpret_cast<std::atomic<uint32_t> *>(buf);
   const size_t total_words = total_bytes / sizeof(uint32_t);
@@ -155,35 +139,47 @@ uorb::DeviceNode::DeviceNode(const struct orb_metadata &meta, uint8_t instance)
 }
 
 void uorb::DeviceNode::StoreLastPublishTime(uint64_t ts) {
+#if UORB_ENABLE_PUBLISH_TIMESTAMP
 #if UINTPTR_MAX > 0xFFFFFFFFu
   last_publish_time_us_.store(ts, std::memory_order_release);
 #else
-  const uint32_t seq = last_pub_time_seq_.load(std::memory_order_relaxed);
-  last_pub_time_seq_.store(seq + 1u, std::memory_order_relaxed);
-  std::atomic_thread_fence(std::memory_order_release);
-  last_pub_time_lo_.store(static_cast<uint32_t>(ts), std::memory_order_relaxed);
-  last_pub_time_hi_.store(static_cast<uint32_t>(ts >> 32u), std::memory_order_relaxed);
-  last_pub_time_seq_.store(seq + 2u, std::memory_order_release);
+  const uint32_t hi = static_cast<uint32_t>(ts >> 32u) & ~kTsUpdatingBit;
+  const uint32_t lo = static_cast<uint32_t>(ts);
+  const uint32_t old_hi = last_pub_time_hi_.load(std::memory_order_relaxed);
+  if (hi == old_hi) {
+    last_pub_time_lo_.store(lo, std::memory_order_release);
+  } else {
+    last_pub_time_hi_.store(old_hi | kTsUpdatingBit, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    last_pub_time_lo_.store(lo, std::memory_order_relaxed);
+    last_pub_time_hi_.store(hi, std::memory_order_release);
+  }
+#endif
+#else
+  (void)ts;
 #endif
 }
 
 uint64_t uorb::DeviceNode::LoadLastPublishTime() const {
+#if UORB_ENABLE_PUBLISH_TIMESTAMP
 #if UINTPTR_MAX > 0xFFFFFFFFu
   return last_publish_time_us_.load(std::memory_order_acquire);
 #else
   for (;;) {
-    const uint32_t s1 = last_pub_time_seq_.load(std::memory_order_acquire);
-    if ((s1 & 1u) != 0u) {
+    const uint32_t hi1 = last_pub_time_hi_.load(std::memory_order_acquire);
+    if ((hi1 & kTsUpdatingBit) != 0u) {
       continue;
     }
     const uint32_t lo = last_pub_time_lo_.load(std::memory_order_relaxed);
-    const uint32_t hi = last_pub_time_hi_.load(std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_acquire);
-    const uint32_t s2 = last_pub_time_seq_.load(std::memory_order_relaxed);
-    if (s1 == s2) {
-      return (static_cast<uint64_t>(hi) << 32u) | static_cast<uint64_t>(lo);
+    const uint32_t hi2 = last_pub_time_hi_.load(std::memory_order_relaxed);
+    if (hi1 == hi2) {
+      return (static_cast<uint64_t>(hi1) << 32u) | static_cast<uint64_t>(lo);
     }
   }
+#endif
+#else
+  return 0u;
 #endif
 }
 
@@ -193,9 +189,11 @@ bool uorb::DeviceNode::Copy(void *dst, unsigned *sub_generation_ptr) const {
   }
 
   const uint8_t *buf = ring_buffer();
-  const size_t stride = slot_stride();
+  const uint16_t item_sz = item_size();
+  const uint16_t q = queue_size();
+  const size_t stride = SlotStride(item_sz);
 
-  if (is_state_pp()) {
+  if (q == 1u) {
     for (;;) {
       const uint32_t c1 = ctrl_.load(std::memory_order_acquire);
       const uint32_t gen1 = c1 >> kStateGenShift;
@@ -203,7 +201,7 @@ bool uorb::DeviceNode::Copy(void *dst, unsigned *sub_generation_ptr) const {
         return false;
       }
       const uint32_t idx = c1 & kStateActiveMask;
-      ReadPayload(dst, buf + static_cast<size_t>(idx) * stride, item_size_);
+      ReadPayload(dst, buf + static_cast<size_t>(idx) * stride, item_sz);
       const uint32_t c2 = SeqlockReadBarrier(ctrl_);
       if ((c2 >> kStateGenShift) == gen1) {
         *sub_generation_ptr = gen1;
@@ -212,51 +210,55 @@ bool uorb::DeviceNode::Copy(void *dst, unsigned *sub_generation_ptr) const {
     }
   }
 
+  const uint32_t q32 = static_cast<uint32_t>(q);
+  const uint32_t mod = ComputeGenMod(q32);
   for (;;) {
     const uint32_t ctrl1 = ctrl_.load(std::memory_order_acquire);
     const uint32_t c1 = ctrl1 >> kQueueGenShift;
-    if (c1 == 0u && (state_flags_.load(std::memory_order_acquire) & kFlagPublished) == 0u) {
+    if (c1 == 0u && (packed_meta_.load(std::memory_order_acquire) & kFlagPublished) == 0u) {
       return false;
     }
-    const uint32_t w1 = ((ctrl1 & kQueueWritingBit) != 0u) ? GenInc(c1) : c1;
+    const uint32_t w1 = ((ctrl1 & kQueueWritingBit) != 0u) ? GenInc(c1, mod) : c1;
 
-    // For queue_size == N and commit_gen == c1, committed slots span [c1 - N, c1 - 1] mod gen_mod_.
+    // For queue_size == N and commit_gen == c1, committed slots span [c1 - N, c1 - 1] mod mod.
     uint32_t desired_gen = *sub_generation_ptr;
-    const uint32_t dist_c = GenDist(c1, desired_gen);
+    const uint32_t dist_c = GenDist(c1, desired_gen, mod);
     if (dist_c == 0u) {
-      desired_gen = GenSub(c1, 1u);
-    } else if (dist_c > queue_size_) {
-      desired_gen = GenSub(c1, queue_size_);
+      desired_gen = GenSub(c1, 1u, mod);
+    } else if (dist_c > q32) {
+      desired_gen = GenSub(c1, q32, mod);
     }
 
     // Single-core RTOS preemption skip: if the oldest slot is currently mid-write
-    // (w1 advanced past desired_gen + queue_size_), jump straight to the next clean slot.
-    if (GenDist(w1, desired_gen) > queue_size_) {
-      desired_gen = GenSub(w1, queue_size_);
+    // (w1 advanced past desired_gen + queue_size), jump straight to the next clean slot.
+    if (GenDist(w1, desired_gen, mod) > q32) {
+      desired_gen = GenSub(w1, q32, mod);
     }
 
-    const size_t slot = GenSlot(desired_gen);
-    ReadPayload(dst, buf + slot * stride, item_size_);
+    const size_t slot = GenSlot(desired_gen, q32, mod);
+    ReadPayload(dst, buf + slot * stride, item_sz);
 
     const uint32_t ctrl2 = SeqlockReadBarrier(ctrl_);
     const uint32_t c2 = ctrl2 >> kQueueGenShift;
-    const uint32_t w2 = ((ctrl2 & kQueueWritingBit) != 0u) ? GenInc(c2) : c2;
-    const uint32_t dist_w2 = GenDist(w2, desired_gen);
-    if (dist_w2 == 0u || dist_w2 > queue_size_) {
+    const uint32_t w2 = ((ctrl2 & kQueueWritingBit) != 0u) ? GenInc(c2, mod) : c2;
+    const uint32_t dist_w2 = GenDist(w2, desired_gen, mod);
+    if (dist_w2 == 0u || dist_w2 > q32) {
       continue;
     }
 
-    *sub_generation_ptr = GenInc(desired_gen);
+    *sub_generation_ptr = GenInc(desired_gen, mod);
     return true;
   }
 }
 
 unsigned uorb::DeviceNode::updates_available(unsigned generation) const {
-  if (is_state_pp()) {
+  const uint16_t q = queue_size();
+  if (q == 1u) {
     const uint32_t cur_gen = ctrl_.load(std::memory_order_seq_cst) >> kStateGenShift;
     return (cur_gen != 0u && cur_gen != generation) ? 1u : 0u;
   }
-  return GenDist(ctrl_.load(std::memory_order_seq_cst) >> kQueueGenShift, generation);
+  const uint32_t mod = ComputeGenMod(static_cast<uint32_t>(q));
+  return GenDist(ctrl_.load(std::memory_order_seq_cst) >> kQueueGenShift, generation, mod);
 }
 
 orb_err uorb::DeviceNode::Publish(const void *data) {
@@ -265,9 +267,11 @@ orb_err uorb::DeviceNode::Publish(const void *data) {
   }
 
   uint8_t *buf = ring_buffer();
-  const size_t stride = slot_stride();
+  const uint16_t item_sz = item_size();
+  const uint16_t q = queue_size();
+  const size_t stride = SlotStride(item_sz);
 
-  if (is_state_pp()) {
+  if (q == 1u) {
     uint32_t cur = ctrl_.load(std::memory_order_acquire);
     for (;;) {
       if ((cur & kStateWritingBit) != 0u) {
@@ -287,8 +291,10 @@ orb_err uorb::DeviceNode::Publish(const void *data) {
       next_gen = 1u;
     }
 
-    WritePayload(buf + static_cast<size_t>(dst_idx) * stride, data, item_size_);
+    WritePayload(buf + static_cast<size_t>(dst_idx) * stride, data, item_sz);
+#if UORB_ENABLE_PUBLISH_TIMESTAMP
     StoreLastPublishTime(orb_absolute_time_us());
+#endif
     ctrl_.store((next_gen << kStateGenShift) | dst_idx, std::memory_order_seq_cst);
   } else {
     uint32_t cur = ctrl_.load(std::memory_order_acquire);
@@ -303,17 +309,21 @@ orb_err uorb::DeviceNode::Publish(const void *data) {
       }
     }
 
+    const uint32_t q32 = static_cast<uint32_t>(q);
+    const uint32_t mod = ComputeGenMod(q32);
     const uint32_t cur_gen = cur >> kQueueGenShift;
-    const size_t slot = GenSlot(cur_gen);
+    const size_t slot = GenSlot(cur_gen, q32, mod);
 
-    WritePayload(buf + slot * stride, data, item_size_);
+    WritePayload(buf + slot * stride, data, item_sz);
+#if UORB_ENABLE_PUBLISH_TIMESTAMP
     StoreLastPublishTime(orb_absolute_time_us());
-    ctrl_.store(GenInc(cur_gen) << kQueueGenShift, std::memory_order_seq_cst);
+#endif
+    ctrl_.store(GenInc(cur_gen, mod) << kQueueGenShift, std::memory_order_seq_cst);
 
     // Set kFlagPublished strictly AFTER ctrl_ advances off 0 so a reader seeing
     // c1 == 0 during the very first publish never mistakes it for a wrap-around.
-    if ((state_flags_.load(std::memory_order_relaxed) & kFlagPublished) == 0u) {
-      state_flags_.fetch_or(kFlagPublished, std::memory_order_release);
+    if ((packed_meta_.load(std::memory_order_relaxed) & kFlagPublished) == 0u) {
+      packed_meta_.fetch_or(kFlagPublished, std::memory_order_release);
     }
   }
 
@@ -412,27 +422,28 @@ void uorb::DeviceNode::NotifyWaiters() {
 }
 
 void uorb::DeviceNode::add_subscriber() {
-  subscriber_count_.fetch_add(1, std::memory_order_relaxed);
+  packed_meta_.fetch_add(kSubCountUnit, std::memory_order_relaxed);
 }
 
 void uorb::DeviceNode::remove_subscriber() {
-  subscriber_count_.fetch_sub(1, std::memory_order_relaxed);
+  packed_meta_.fetch_sub(kSubCountUnit, std::memory_order_relaxed);
 }
 
 void uorb::DeviceNode::mark_untracked_subscriber() {
-  if ((state_flags_.load(std::memory_order_relaxed) & kFlagUntrackedSub) == 0u) {
-    state_flags_.fetch_or(kFlagUntrackedSub, std::memory_order_release);
+  if ((packed_meta_.load(std::memory_order_relaxed) & kFlagUntrackedSub) == 0u) {
+    packed_meta_.fetch_or(kFlagUntrackedSub, std::memory_order_release);
   }
 }
 
 unsigned uorb::DeviceNode::initial_generation() const {
-  if (is_state_pp()) {
+  const uint16_t q = queue_size();
+  if (q == 1u) {
     return (meta_.o_durability == ORB_DURABILITY_VOLATILE)
                ? (ctrl_.load(std::memory_order_acquire) >> kStateGenShift)
                : 0u;
   }
 
-  const bool published = (state_flags_.load(std::memory_order_acquire) & kFlagPublished) != 0u;
+  const bool published = (packed_meta_.load(std::memory_order_acquire) & kFlagPublished) != 0u;
   const unsigned gen = ctrl_.load(std::memory_order_acquire) >> kQueueGenShift;
 
   if (meta_.o_durability == ORB_DURABILITY_VOLATILE) {
@@ -440,31 +451,35 @@ unsigned uorb::DeviceNode::initial_generation() const {
   }
 
   // Durable topic: if there are any previous publications allow the subscriber to read the latest one
-  return (published || gen != 0u) ? GenSub(gen, 1u) : 0u;
+  const uint32_t mod = ComputeGenMod(static_cast<uint32_t>(q));
+  return (published || gen != 0u) ? GenSub(gen, 1u, mod) : 0u;
 }
 
 void uorb::DeviceNode::remove_publisher() {
-  publisher_count_.fetch_sub(1, std::memory_order_release);
+  packed_meta_.fetch_sub(kPubCountUnit, std::memory_order_release);
 }
 
 void uorb::DeviceNode::add_publisher() {
-  publisher_count_.fetch_add(1, std::memory_order_release);
+  packed_meta_.fetch_add(kPubCountUnit, std::memory_order_release);
 }
 
 void uorb::DeviceNode::mark_untracked_publisher() {
-  if ((state_flags_.load(std::memory_order_relaxed) & kFlagUntrackedPub) == 0u) {
-    state_flags_.fetch_or(kFlagUntrackedPub, std::memory_order_release);
+  if ((packed_meta_.load(std::memory_order_relaxed) & kFlagUntrackedPub) == 0u) {
+    packed_meta_.fetch_or(kFlagUntrackedPub, std::memory_order_release);
   }
 }
 
 void uorb::DeviceNode::FillStatus(orb_status *status) const {
-  const uint8_t flags = state_flags_.load(std::memory_order_acquire);
-  status->queue_size = queue_size_;
-  status->subscriber_count = subscriber_count();
-  status->has_untracked_subscriber = (flags & kFlagUntrackedSub) != 0u;
-  status->publisher_count = publisher_count();
-  status->has_untracked_publisher = (flags & kFlagUntrackedPub) != 0u;
-  status->latest_data_index = is_state_pp()
+  const uint32_t pm = packed_meta_.load(std::memory_order_acquire);
+  const uint32_t sub = (pm >> kSubCountShift) & kCountFieldMask;
+  const uint32_t pub = (pm >> kPubCountShift) & kCountFieldMask;
+  const uint16_t q = queue_size();
+  status->queue_size = q;
+  status->subscriber_count = static_cast<uint8_t>(sub > kMaxCounterValue ? kMaxCounterValue : sub);
+  status->has_untracked_subscriber = (pm & kFlagUntrackedSub) != 0u;
+  status->publisher_count = static_cast<uint8_t>(pub > kMaxCounterValue ? kMaxCounterValue : pub);
+  status->has_untracked_publisher = (pm & kFlagUntrackedPub) != 0u;
+  status->latest_data_index = (q == 1u)
                                   ? (ctrl_.load(std::memory_order_acquire) >> kStateGenShift)
                                   : (ctrl_.load(std::memory_order_acquire) >> kQueueGenShift);
   status->last_publish_time_us = LoadLastPublishTime();

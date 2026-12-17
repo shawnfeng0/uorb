@@ -251,13 +251,16 @@ bool orb_exists(const struct orb_metadata *meta, unsigned int instance) {
 }
 
 unsigned int orb_group_count(const struct orb_metadata *meta) {
-  if (!meta) {
+  if (!meta || !meta->o_instances || meta->o_max_instances == 0u) {
     return 0;
   }
 
+  const unsigned int max_instances = (meta->o_max_instances > ORB_MULTI_MAX_INSTANCES)
+                                         ? static_cast<unsigned int>(ORB_MULTI_MAX_INSTANCES)
+                                         : static_cast<unsigned int>(meta->o_max_instances);
   unsigned int instance = 0;
 
-  for (unsigned int i = 0; i < ORB_MULTI_MAX_INSTANCES; ++i) {
+  for (unsigned int i = 0; i < max_instances; ++i) {
     if (orb_exists(meta, i)) {
       ++instance;
     }

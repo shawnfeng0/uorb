@@ -76,9 +76,10 @@ The publish/subscribe library built directly on `uevent::EventSource`. Spawns **
 - `uevent` + POSIX `pthread`
 
 **Key features:**
-- Compact `DeviceNode` (`56 B` on x86_64 / `48 B` on 32-bit MCU, defaulted destructor, 0 secondary heap allocations) with its trailing ring buffer allocated in a **single contiguous allocation** (`offset == sizeof(DeviceNode)`)
+- Compact `DeviceNode` (`40 B` on x86_64 / `28 B` on 32-bit MCU by default, or `32 B` / `20 B` with `-DUORB_ENABLE_PUBLISH_TIMESTAMP=0`; 100% packed atomic `packed_meta_`, 32-bit `kTsUpdatingBit` timestamp protection, defaulted destructor, 0 secondary heap allocations) with its trailing ring buffer allocated in a **single contiguous allocation** (`offset == sizeof(DeviceNode)`)
+- Flash-friendly `orb_metadata` (`40 B` on x86_64 / `24 B` on 32-bit MCU in `.rodata`) paired with per-topic `.bss` instance tables (`o_instances`, configurable capacity `o_max_instances` via `ORB_MAX_INSTANCES` / 7-arg `ORB_DEFINE`)
 - Fully lock-free `Publish()`, `Copy()`, and `RearmWaiter()` via unified 32-bit `ctrl_` (`STATE_PP` 2-slot ping-pong for depth=1, exact non-pow2 `0 B/slot` ring for depth≥2, `memcpy` fast path in non-TSan builds, Try-CAS `WRITING_BIT` returning `ORB_ERR_BUSY` on concurrent write collision)
-- Pluggable RTOS allocator (`orb_set_allocator`, `orb_topic_preallocate`) for zero-heap hot paths
+- Pluggable RTOS allocator (`orb_set_allocator`, `orb_topic_preallocate`) for zero-heap hot paths and compile-time `UORB_ENABLE_PUBLISH_TIMESTAMP` toggle
 - Configurable priority-inheritance internal locks via `UORB_ENABLE_PI_MUTEX` (`1` on `__NuttX__`, opt-in `-DUORB_ENABLE_PI_MUTEX=1` on Linux `PREEMPT_RT`, fast `PTHREAD_MUTEX_INITIALIZER` by default on desktop POSIX) for global striped waiter locks and `uevent`
 - Zero-allocation `orb_sub_event_source(sub)` borrowed `uevent_source_t` view
 - `EventLoop` (caller-driven, zero threads) and `AsyncDispatcher` (explicit background worker thread)

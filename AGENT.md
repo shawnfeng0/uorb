@@ -68,11 +68,12 @@ DeviceNode::Publish:
 Publish() / Copy() / RearmWaiter() → 100% lock-free (0 allocation locks; 0 runtime allocations; never acquire g_wait_stripes[] except Publish edge wakeup)
 ```
 
-- `DeviceNode` (`56 B` on x86_64 / `48 B` on 32-bit MCU) and its trailing ring buffer (`offset == sizeof(DeviceNode)`) are allocated in a **single contiguous allocation** inside `DeviceMaster::CreateNodeLocked()`. `DeviceNode` owns zero secondary heap allocations (`~DeviceNode() = default;`) and there is no `g_alloc_lock`.
+- `DeviceNode` (`40 B` on x86_64 / `28 B` on 32-bit MCU by default; `32 B` / `20 B` with `-DUORB_ENABLE_PUBLISH_TIMESTAMP=0`) and its trailing ring buffer (`offset == sizeof(DeviceNode)`) are allocated in a **single contiguous allocation** inside `DeviceMaster::CreateNodeLocked()`. `DeviceNode` packs `instance`, `subscriber_count`, `publisher_count`, and `state_flags` into one 32-bit atomic `packed_meta_`, reads `o_size`/`o_queue_size` from `meta_`, owns zero secondary heap allocations (`~DeviceNode() = default;`), and uses no `g_alloc_lock`.
+- `orb_metadata` (`40 B` on x86_64 / `24 B` on 32-bit MCU) and `__orb_<name>` pointers live 100% in Flash `.rodata`, while mutable instance pointers (`o_instances`) live in `.bss` (sized per-topic via `ORB_MAX_INSTANCES` / 7th `ORB_DEFINE` arg, `1..ORB_MULTI_MAX_INSTANCES`).
 - `Publish()` is **100% lock-free** on the data path (Try-CAS `WRITING_BIT` on 32-bit `ctrl_`, returning `ORB_ERR_BUSY` if another writer is mid-publish; zero allocation branches). `Copy()` is **100% lock-free**:
   - `queue_size == 1` (`STATE_PP`): 2-slot ping-pong controlled by `ctrl_` (`[30b gen | WRITING | active_idx]`) using plain `memcpy` in non-TSan builds (4-byte word atomics under TSan).
-  - `queue_size >= 2` (`Queue`): exact non-power-of-two ring (`queue_size` slots, **0 B per-slot metadata**, `gen_mod_` modulo arithmetic when non-pow2) governed by `ctrl_` (`[31b commit_gen | WRITING]`) with global dual-watermark preemption skip and plain `memcpy` in non-TSan builds.
-  - 32-bit targets avoid 64-bit atomics (`last_publish_time_us_` uses a 32-bit SeqLock on 32-bit platforms); verified by `scripts/check_mcu_gates.sh`.
+  - `queue_size >= 2` (`Queue`): exact non-power-of-two ring (`queue_size` slots, **0 B per-slot metadata**, on-demand `gen_mod` modulo arithmetic when non-pow2) governed by `ctrl_` (`[31b commit_gen | WRITING]`) with global dual-watermark preemption skip and plain `memcpy` in non-TSan builds.
+  - 32-bit targets avoid 64-bit atomics (`last_publish_time_us_` uses `kTsUpdatingBit` in bit 31 of `last_pub_time_hi_`, or compiles out completely with `-DUORB_ENABLE_PUBLISH_TIMESTAMP=0`); verified by `scripts/check_mcu_gates.sh`.
 - `DeviceMaster::lock_` and global waiter stripe locks `g_wait_stripes[]` are **NEVER held simultaneously**.
 - `uorb` exposes **no raw synchronous user callback hook**: `DeviceNode::NotifyWaiters()`
   clears the bit-0 `ARMED` flag in `waiters_head_` under `g_wait_stripes[]` and calls

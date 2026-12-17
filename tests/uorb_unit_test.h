@@ -54,6 +54,15 @@
 #define ORB_INFO(fmt, ...) printf("[INFO] " fmt "\n", ##__VA_ARGS__)
 #define ORB_ERROR(fmt, ...) printf("[ERROR] " fmt "\n", ##__VA_ARGS__)
 
+#define UORB_TEST_TOPIC_EX(var, name, type, queue_size, durability, max_inst)         \
+  static orb_instance_slot_t var##_instances[max_inst]{};                             \
+  static const struct orb_metadata var = {                                            \
+      name, "", var##_instances, uorb::topic_hash(name),                              \
+      sizeof(type), 0, (queue_size), static_cast<uint8_t>(durability), (max_inst)}
+
+#define UORB_TEST_TOPIC(var, name, type, queue_size, durability) \
+  UORB_TEST_TOPIC_EX(var, name, type, queue_size, durability, ORB_MULTI_MAX_INSTANCES)
+
 namespace uORBTest {
 class UnitTest;
 }
@@ -71,7 +80,7 @@ class uORBTest::UnitTest : public testing::Test {
       return;
     }
     const uint32_t g = static_cast<uint32_t>(generation) & uorb::DeviceNode::kQueueGenMask;
-    node.state_flags_.fetch_or(uorb::DeviceNode::kFlagPublished, std::memory_order_relaxed);
+    node.packed_meta_.fetch_or(uorb::DeviceNode::kFlagPublished, std::memory_order_relaxed);
     node.ctrl_.store(g << uorb::DeviceNode::kQueueGenShift, std::memory_order_release);
   }
 
@@ -81,7 +90,7 @@ class uORBTest::UnitTest : public testing::Test {
   }
 
   static uint32_t gen_mod(const uorb::DeviceNode &node) {
-    return node.gen_mod_;
+    return node.gen_mod();
   }
 
   static void simulate_in_progress_write(uorb::DeviceNode &node) {

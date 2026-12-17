@@ -5,7 +5,7 @@ set -euo pipefail
 
 UORB_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-for tool in arm-none-eabi-g++ arm-none-eabi-ar arm-none-eabi-size arm-none-eabi-nm; do
+for tool in arm-none-eabi-g++ arm-none-eabi-gcc arm-none-eabi-ar arm-none-eabi-size arm-none-eabi-nm arm-none-eabi-objdump; do
   if ! command -v "${tool}" >/dev/null 2>&1; then
     echo "[FAIL] Required toolchain binary not found: ${tool}" >&2
     exit 1
@@ -147,6 +147,15 @@ CXX_FLAGS=(
   -I"${UORB_ROOT}/components/uevent/src"
 )
 
+C_FLAGS=(
+  -mcpu=cortex-m3 -mthumb -mabi=aapcs -Os -std=c11
+  -ffunction-sections -fdata-sections
+  -Wall -Wextra -Werror
+  -isystem "${STUB_DIR}"
+  -I"${UORB_ROOT}/include"
+  -I"${UORB_ROOT}/components/uevent/include"
+)
+
 UORB_SRCS=(
   "${UORB_ROOT}/src/device_master.cc"
   "${UORB_ROOT}/src/device_node.cc"
@@ -192,3 +201,60 @@ if arm-none-eabi-nm -u "${ALL_OBJS[@]}" | grep -E '(__atomic_.*_8|__cxa_guard_)'
   exit 1
 fi
 echo "[PASS] 0 __atomic_*_8 and 0 __cxa_guard_* symbols in Cortex-M3 uorb + uevent objects."
+
+echo "=== [MCU Gate 3] Topic .rodata/.bss Placement & C11 Consumer Check ==="
+cat > "${TMPDIR}/topic_def.cc" <<'EOF'
+#include <uorb/uorb.h>
+struct topic_default_s { uint64_t ts; int32_t val; };
+struct topic_single_s { uint64_t ts; int32_t val; };
+ORB_DECLARE(topic_default, topic_default_s);
+ORB_DECLARE(topic_single, topic_single_s);
+ORB_DEFINE(topic_default, struct topic_default_s, 1);
+ORB_DEFINE(topic_single, struct topic_single_s, 0, "", 1, ORB_DURABILITY_DURABLE, 1);
+EOF
+
+cat > "${TMPDIR}/topic_c_use.c" <<'EOF'
+#include <uorb/uorb.h>
+struct topic_default_s { uint64_t ts; int32_t val; };
+struct topic_single_s { uint64_t ts; int32_t val; };
+ORB_DECLARE(topic_default, struct topic_default_s);
+ORB_DECLARE(topic_single, struct topic_single_s);
+uint16_t read_c_meta(void) {
+  return ORB_ID(topic_default)->o_max_instances + ORB_ID(topic_single)->o_max_instances;
+}
+EOF
+
+arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${TMPDIR}/topic_def.cc" -o "${TMPDIR}/topic_def.o"
+arm-none-eabi-gcc "${C_FLAGS[@]}" -c "${TMPDIR}/topic_c_use.c" -o "${TMPDIR}/topic_c_use.o"
+arm-none-eabi-size -B "${TMPDIR}/topic_def.o" "${TMPDIR}/topic_c_use.o"
+
+TOPIC_DATA_BSS="$(arm-none-eabi-size -B "${TMPDIR}/topic_def.o" | awk 'NR==2 {print $2 ":" $3}')"
+if [ "${TOPIC_DATA_BSS}" != "0:20" ]; then
+  echo "[FAIL] Expected topic_def.o data:bss == 0:20, got ${TOPIC_DATA_BSS}" >&2
+  arm-none-eabi-objdump -h "${TMPDIR}/topic_def.o" >&2
+  exit 1
+fi
+if arm-none-eabi-objdump -h "${TMPDIR}/topic_def.o" | grep -q '\.init_array'; then
+  echo "[FAIL] Unexpected .init_array static constructor in topic_def.o" >&2
+  exit 1
+fi
+if arm-none-eabi-nm -u "${TMPDIR}/topic_def.o" "${TMPDIR}/topic_c_use.o" | grep -E '(__atomic_.*_8|__cxa_guard_)'; then
+  echo "[FAIL] Forbidden symbol in topic_def.o / topic_c_use.o!" >&2
+  exit 1
+fi
+echo "[PASS] topic_def.o places orb_metadata + __orb_* strictly in .rodata (data=0, bss=20, no .init_array)."
+
+echo "=== [MCU Gate 4] Secondary libuorb.a (-DUORB_ENABLE_PUBLISH_TIMESTAMP=0) ==="
+UORB_NOTS_OBJS=()
+for src in "${UORB_SRCS[@]}"; do
+  obj="${TMPDIR}/nots_$(basename "${src}" .cc).o"
+  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -DUORB_ENABLE_PUBLISH_TIMESTAMP=0 -c "${src}" -o "${obj}"
+  UORB_NOTS_OBJS+=("${obj}")
+done
+arm-none-eabi-ar rcs "${TMPDIR}/libuorb_nots.a" "${UORB_NOTS_OBJS[@]}"
+arm-none-eabi-size -B "${TMPDIR}/libuorb_nots.a" | awk 'NR>1 {t+=$1; d+=$2; b+=$3} END {printf "libuorb.a (TS=0): text=%d data=%d bss=%d text+data=%d\n", t, d, b, t+d}'
+if arm-none-eabi-nm -u "${UORB_NOTS_OBJS[@]}" | grep -E '(__atomic_.*_8|__cxa_guard_)'; then
+  echo "[FAIL] Forbidden symbol in Cortex-M3 TS=0 objects!" >&2
+  exit 1
+fi
+echo "[PASS] 0 __atomic_*_8 and 0 __cxa_guard_* symbols in Cortex-M3 TS=0 objects."

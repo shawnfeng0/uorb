@@ -9,6 +9,10 @@
 
 #include "base/intrusive_list/forward_list.h"
 
+#ifndef UORB_ENABLE_PUBLISH_TIMESTAMP
+#define UORB_ENABLE_PUBLISH_TIMESTAMP 1
+#endif
+
 namespace uORBTest {
 class UnitTest;
 }
@@ -52,7 +56,8 @@ class DeviceNode {
   void add_subscriber();
   void remove_subscriber();
   uint8_t subscriber_count() const {
-    const uint32_t c = subscriber_count_.load(std::memory_order_acquire);
+    const uint32_t c =
+        (packed_meta_.load(std::memory_order_acquire) >> kSubCountShift) & kCountFieldMask;
     return static_cast<uint8_t>(c > kMaxCounterValue ? kMaxCounterValue : c);
   }
   void mark_untracked_subscriber();
@@ -60,7 +65,8 @@ class DeviceNode {
   void add_publisher();
   void remove_publisher();
   uint8_t publisher_count() const {
-    const uint32_t c = publisher_count_.load(std::memory_order_acquire);
+    const uint32_t c =
+        (packed_meta_.load(std::memory_order_acquire) >> kPubCountShift) & kCountFieldMask;
     return static_cast<uint8_t>(c > kMaxCounterValue ? kMaxCounterValue : c);
   }
   void mark_untracked_publisher();
@@ -75,7 +81,9 @@ class DeviceNode {
   unsigned initial_generation() const;
 
   const orb_metadata &meta() const { return meta_; }
-  uint8_t instance() const { return instance_; }
+  uint8_t instance() const {
+    return static_cast<uint8_t>(packed_meta_.load(std::memory_order_relaxed) >> kInstanceShift);
+  }
 
   /**
    * Copies data and the corresponding generation
@@ -96,48 +104,74 @@ class DeviceNode {
   static constexpr uint8_t kMaxCounterValue = 0x7Fu;
   static constexpr uintptr_t kWaitArmedBit = 1u;
 
-  // STATE_PP (queue_size_ == 1) ctrl_ layout: [30b gen (1..0x3FFFFFFF, 0=unpub) | 1b WRITING | 1b active_idx]
+  // STATE_PP (queue_size == 1) ctrl_ layout: [30b gen (1..0x3FFFFFFF, 0=unpub) | 1b WRITING | 1b active_idx]
   static constexpr uint32_t kStateActiveMask = 0x00000001u;
   static constexpr uint32_t kStateWritingBit = 0x00000002u;
   static constexpr uint32_t kStateGenShift = 2u;
   static constexpr uint32_t kStateGenMask = 0x3FFFFFFFu;
 
-  // Queue (queue_size_ >= 2) ctrl_ layout: [31b commit_gen | 1b WRITING]
+  // Queue (queue_size >= 2) ctrl_ layout: [31b commit_gen | 1b WRITING]
   static constexpr uint32_t kQueueWritingBit = 0x00000001u;
   static constexpr uint32_t kQueueGenShift = 1u;
   static constexpr uint32_t kQueueGenMask = 0x7FFFFFFFu;
 
-  // Packed atomic state_flags_ bits
-  static constexpr uint8_t kFlagPublished = 1u << 0;
-  static constexpr uint8_t kFlagUntrackedSub = 1u << 1;
-  static constexpr uint8_t kFlagUntrackedPub = 1u << 2;
+  // Packed atomic packed_meta_ layout:
+  //   bits [3:0]   : state_flags (kFlagPublished, kFlagUntrackedSub, kFlagUntrackedPub)
+  //   bits [13:4]  : publisher_count (10 bits, 0..1023; clamped to kMaxCounterValue on read)
+  //   bits [23:14] : subscriber_count (10 bits, 0..1023; clamped to kMaxCounterValue on read)
+  //   bits [31:24] : instance (8 bits, immutable after construction)
+  static constexpr uint32_t kFlagPublished = 1u << 0;
+  static constexpr uint32_t kFlagUntrackedSub = 1u << 1;
+  static constexpr uint32_t kFlagUntrackedPub = 1u << 2;
+  static constexpr uint32_t kPubCountShift = 4u;
+  static constexpr uint32_t kSubCountShift = 14u;
+  static constexpr uint32_t kInstanceShift = 24u;
+  static constexpr uint32_t kCountFieldMask = 0x3FFu;
+  static constexpr uint32_t kPubCountUnit = 1u << kPubCountShift;
+  static constexpr uint32_t kSubCountUnit = 1u << kSubCountShift;
+
+#if UORB_ENABLE_PUBLISH_TIMESTAMP && (UINTPTR_MAX <= 0xFFFFFFFFu)
+  // High-bit SeqLock marker in last_pub_time_hi_ (eliminates dedicated seq word on 32-bit MCU).
+  static constexpr uint32_t kTsUpdatingBit = 0x80000000u;
+#endif
+
+  static bool IsPowerOfTwo(uint32_t v) { return (v != 0u) && ((v & (v - 1u)) == 0u); }
+
+  static uint32_t ComputeGenMod(uint32_t q) {
+    return (q <= 1u || IsPowerOfTwo(q)) ? 0u : ((kQueueGenMask / q) * q);
+  }
+
+  static size_t SlotStride(uint16_t item_sz) {
+    constexpr size_t kAlign = sizeof(uint32_t);
+    return (item_sz == 0u)
+               ? kAlign
+               : ((static_cast<size_t>(item_sz) + kAlign - 1u) & ~(kAlign - 1u));
+  }
 
   static size_t AllocationSize(const struct orb_metadata &meta) {
     const uint16_t q = (meta.o_queue_size == 0u) ? 1u : meta.o_queue_size;
     const size_t slots = (q == 1u) ? 2u : static_cast<size_t>(q);
-    constexpr size_t kAlign = sizeof(uint32_t);
-    const size_t stride =
-        (meta.o_size == 0u)
-            ? kAlign
-            : ((static_cast<size_t>(meta.o_size) + kAlign - 1u) & ~(kAlign - 1u));
+    const size_t stride = SlotStride(meta.o_size);
     if (stride > (SIZE_MAX - sizeof(DeviceNode)) / slots) {
       return 0u;
     }
     return sizeof(DeviceNode) + slots * stride;
   }
 
-  bool is_state_pp() const { return queue_size_ == 1u; }
+  uint16_t item_size() const { return meta_.o_size; }
+
+  uint16_t queue_size() const {
+    return (meta_.o_queue_size == 0u) ? 1u : meta_.o_queue_size;
+  }
+
+  bool is_state_pp() const { return queue_size() == 1u; }
 
   uint32_t physical_slots() const {
-    return is_state_pp() ? 2u : static_cast<uint32_t>(queue_size_);
+    const uint16_t q = queue_size();
+    return (q == 1u) ? 2u : static_cast<uint32_t>(q);
   }
 
-  size_t slot_stride() const {
-    constexpr size_t kAlign = sizeof(uint32_t);
-    return (item_size_ == 0u)
-               ? kAlign
-               : ((static_cast<size_t>(item_size_) + kAlign - 1u) & ~(kAlign - 1u));
-  }
+  uint32_t gen_mod() const { return ComputeGenMod(queue_size()); }
 
   uint8_t *ring_buffer() {
     return reinterpret_cast<uint8_t *>(this) + sizeof(DeviceNode);
@@ -147,31 +181,31 @@ class DeviceNode {
     return reinterpret_cast<const uint8_t *>(this) + sizeof(DeviceNode);
   }
 
-  size_t GenSlot(uint32_t g) const {
-    return (gen_mod_ == 0u) ? static_cast<size_t>(g & (static_cast<uint32_t>(queue_size_) - 1u))
-                            : static_cast<size_t>(g % static_cast<uint32_t>(queue_size_));
+  static size_t GenSlot(uint32_t g, uint32_t q, uint32_t mod) {
+    return (mod == 0u) ? static_cast<size_t>(g & (q - 1u))
+                       : static_cast<size_t>(g % q);
   }
 
-  uint32_t GenInc(uint32_t g) const {
-    if (gen_mod_ == 0u) {
+  static uint32_t GenInc(uint32_t g, uint32_t mod) {
+    if (mod == 0u) {
       return (g + 1u) & kQueueGenMask;
     }
     const uint32_t n = g + 1u;
-    return (n == gen_mod_) ? 0u : n;
+    return (n == mod) ? 0u : n;
   }
 
-  uint32_t GenSub(uint32_t g, uint32_t d) const {
-    if (gen_mod_ == 0u) {
+  static uint32_t GenSub(uint32_t g, uint32_t d, uint32_t mod) {
+    if (mod == 0u) {
       return (g - d) & kQueueGenMask;
     }
-    return (g >= d) ? (g - d) : (gen_mod_ - (d - g));
+    return (g >= d) ? (g - d) : (mod - (d - g));
   }
 
-  uint32_t GenDist(uint32_t cur, uint32_t sub) const {
-    if (gen_mod_ == 0u) {
+  static uint32_t GenDist(uint32_t cur, uint32_t sub, uint32_t mod) {
+    if (mod == 0u) {
       return (cur - sub) & kQueueGenMask;
     }
-    return (cur >= sub) ? (cur - sub) : ((gen_mod_ - sub) + cur);
+    return (cur >= sub) ? (cur - sub) : ((mod - sub) + cur);
   }
 
   void StoreLastPublishTime(uint64_t ts);
@@ -182,30 +216,22 @@ class DeviceNode {
   //   g_wait_stripes[] (PI) -> EventSource::notify_mu_ (PI) -> EventPoll::mu_ (strict DAG; no user code)
   //   Publish() / Copy() / RearmWaiter() -> 100% lock-free (0 B per-slot metadata; 0 runtime allocations)
   // Trailing ring buffer is allocated contiguously immediately after DeviceNode (offset == sizeof(DeviceNode)):
-  //   - queue_size_ == 1 (STATE_PP): 2 * slot_stride() ping-pong payload slots; ctrl_=[30b gen | WRITING | active_idx]
-  //   - queue_size_ >= 2 (Queue): queue_size_ * slot_stride() ring slots; ctrl_=[31b commit_gen | WRITING]
-  // Fields ordered tightly (8B -> 4B -> 2B -> 1B) -> 56 B (x86_64) / 48 B (32-bit).
+  //   - queue_size == 1 (STATE_PP): 2 * SlotStride(o_size) ping-pong slots; ctrl_=[30b gen | WRITING | active_idx]
+  //   - queue_size >= 2 (Queue): queue_size * SlotStride(o_size) ring slots; ctrl_=[31b commit_gen | WRITING]
+  // Size: 40 B (x86_64) / 28 B (32-bit) with timestamps, or 32 B / 20 B with UORB_ENABLE_PUBLISH_TIMESTAMP=0.
   const orb_metadata &meta_; /**< object metadata information */
-#if UINTPTR_MAX > 0xFFFFFFFFu
+#if UORB_ENABLE_PUBLISH_TIMESTAMP && (UINTPTR_MAX > 0xFFFFFFFFu)
   std::atomic<uint64_t> last_publish_time_us_{0}; /**< monotonic timestamp of last Publish() */
 #endif
   std::atomic<uintptr_t> waiters_head_{0}; /**< intrusive waiter stack + bit-0 ARMED edge flag */
   intrusive_list::forward_list_node device_list_node_{};
 
-#if UINTPTR_MAX <= 0xFFFFFFFFu
-  std::atomic<uint32_t> last_pub_time_seq_{0};
+#if UORB_ENABLE_PUBLISH_TIMESTAMP && (UINTPTR_MAX <= 0xFFFFFFFFu)
   std::atomic<uint32_t> last_pub_time_lo_{0};
-  std::atomic<uint32_t> last_pub_time_hi_{0};
+  std::atomic<uint32_t> last_pub_time_hi_{0}; /**< bits [30:0]=high ts, bit 31=kTsUpdatingBit */
 #endif
-  std::atomic<uint32_t> ctrl_{0};       /**< unified lock-free control word (STATE_PP or Queue) */
-  const uint32_t gen_mod_;              /**< 0 for STATE_PP or pow2 queues; else exact multiple <= 0x7FFFFFFF */
-  std::atomic<uint32_t> subscriber_count_{0};
-  std::atomic<uint32_t> publisher_count_{0};
-
-  const uint16_t item_size_;            /**< cached object size */
-  const uint16_t queue_size_;           /**< exact logical maximum elements in the queue */
-  const uint8_t instance_;              /**< orb multi instance identifier */
-  std::atomic<uint8_t> state_flags_{0}; /**< packed kFlag* atomic bits */
+  std::atomic<uint32_t> ctrl_{0};        /**< unified lock-free control word (STATE_PP or Queue) */
+  std::atomic<uint32_t> packed_meta_;    /**< [instance(8b) | sub(10b) | pub(10b) | flags(4b)] */
 
   DeviceNode(const struct orb_metadata &meta, uint8_t instance);
   ~DeviceNode() = default;

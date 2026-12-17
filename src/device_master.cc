@@ -11,11 +11,29 @@ static_assert(sizeof(std::atomic<void *>) == sizeof(void *),
 static_assert(alignof(std::atomic<void *>) == alignof(void *),
               "std::atomic<void*> must match void* alignment for C/C++ ABI compatibility");
 
+namespace {
+
+inline unsigned int TopicMaxInstances(const orb_metadata &meta) {
+  if (!meta.o_instances || meta.o_max_instances == 0u) {
+    return 0u;
+  }
+  return (meta.o_max_instances > ORB_MULTI_MAX_INSTANCES)
+             ? static_cast<unsigned int>(ORB_MULTI_MAX_INSTANCES)
+             : static_cast<unsigned int>(meta.o_max_instances);
+}
+
+}  // namespace
+
 uorb::DeviceMaster uorb::DeviceMaster::instance_;
 
 orb_err uorb::DeviceMaster::CreateAdvertiser(const orb_metadata &meta, unsigned int *instance, DeviceNode **out) {
+  const unsigned max_inst = TopicMaxInstances(meta);
+  if (max_inst == 0u) {
+    return ORB_ERR_INVALID;
+  }
+
   const bool is_single_instance = !instance;
-  const unsigned max_group_tries = is_single_instance ? 1 : ORB_MULTI_MAX_INSTANCES;
+  const unsigned max_group_tries = is_single_instance ? 1u : max_inst;
 
   DeviceNode *device_node = nullptr;
   unsigned group_tries = 0;
@@ -27,7 +45,7 @@ orb_err uorb::DeviceMaster::CreateAdvertiser(const orb_metadata &meta, unsigned 
   // - Single instance device
   // - Unregistered device
   do {
-    device_node = static_cast<DeviceNode *>(meta.instances[group_tries].load(std::memory_order_relaxed));
+    device_node = static_cast<DeviceNode *>(meta.o_instances[group_tries].load(std::memory_order_relaxed));
     if (device_node && (!device_node->publisher_count() || is_single_instance)) {
       device_node->add_publisher();
       break;  // Find a unadvertised device or single instance device
@@ -54,10 +72,10 @@ orb_err uorb::DeviceMaster::CreateAdvertiser(const orb_metadata &meta, unsigned 
 }
 
 uorb::DeviceNode *uorb::DeviceMaster::GetDeviceNode(const orb_metadata &meta, uint8_t instance) const {
-  if (instance >= ORB_MULTI_MAX_INSTANCES) {
+  if (instance >= TopicMaxInstances(meta)) {
     return nullptr;
   }
-  return static_cast<DeviceNode *>(meta.instances[instance].load(std::memory_order_acquire));
+  return static_cast<DeviceNode *>(meta.o_instances[instance].load(std::memory_order_acquire));
 }
 
 bool uorb::DeviceMaster::TopicExists(const orb_metadata &meta, uint8_t instance) const {
@@ -122,17 +140,17 @@ uorb::DeviceNode *uorb::DeviceMaster::CreateNodeLocked(const orb_metadata &meta,
     node->add_publisher();
   }
   node_list_.push_front(*node);
-  meta.instances[instance].store(node, std::memory_order_release);
+  meta.o_instances[instance].store(node, std::memory_order_release);
   return node;
 }
 
 orb_err uorb::DeviceMaster::OpenDeviceNode(const orb_metadata &meta, unsigned int instance, DeviceNode **out) {
-  if (instance >= ORB_MULTI_MAX_INSTANCES) {
+  if (instance >= TopicMaxInstances(meta)) {
     return ORB_ERR_INVALID;
   }
 
   // Lock-free O(1) fast path: DeviceNodes are persistent once created.
-  auto *device_node = static_cast<DeviceNode *>(meta.instances[instance].load(std::memory_order_acquire));
+  auto *device_node = static_cast<DeviceNode *>(meta.o_instances[instance].load(std::memory_order_acquire));
   if (device_node) {
     *out = device_node;
     return ORB_OK;
@@ -140,7 +158,7 @@ orb_err uorb::DeviceMaster::OpenDeviceNode(const orb_metadata &meta, unsigned in
 
   base::LockGuard<base::Mutex> lg(lock_);
 
-  device_node = static_cast<DeviceNode *>(meta.instances[instance].load(std::memory_order_relaxed));
+  device_node = static_cast<DeviceNode *>(meta.o_instances[instance].load(std::memory_order_relaxed));
   if (device_node) {
     *out = device_node;
     return ORB_OK;
