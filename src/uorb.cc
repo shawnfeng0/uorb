@@ -27,8 +27,8 @@ using namespace uorb;
 struct ReceiverLocal final : public uevent::EventSource {
   DeviceNode &dev;
   unsigned last_generation;
-  detail::WaiterEntry waiter_entry{};
   std::atomic<bool> waiter_registered{false};
+  detail::WaiterEntry waiter_entry{};
 
   explicit ReceiverLocal(DeviceNode &device_node)
       : dev(device_node),
@@ -135,7 +135,7 @@ orb_err orb_pub_publish(orb_pub_t pub, const void *data) {
   }
 
   auto &dev = *reinterpret_cast<uorb::DeviceNode *>(pub._handle);
-  return dev.Publish(data) ? ORB_OK : ORB_ERR_NO_MEM;
+  return dev.Publish(data);
 }
 
 orb_err orb_pub_loan(orb_pub_t pub, void **out_msg) {
@@ -178,7 +178,7 @@ orb_err orb_pub_publish_once(const struct orb_metadata *meta, const void *data) 
   }
 
   dev->mark_untracked_publisher();
-  return dev->Publish(data) ? ORB_OK : ORB_ERR_NO_MEM;
+  return dev->Publish(data);
 }
 
 orb_err orb_sub_create(orb_sub_t *sub, const struct orb_metadata *meta) {

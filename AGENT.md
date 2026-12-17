@@ -61,19 +61,18 @@ Each library keeps its own private synchronization helpers under distinct includ
 ### DeviceNode (uorb core)
 
 ```
-DeviceMaster::lock_  →  data_lock_ (PI)      (node lookup / allocation)
+DeviceMaster::lock_  →  g_alloc_lock (cold PI)  (node lookup / lazy buffer_ or loan_buffer_ allocation)
 DeviceNode::Publish:
-  1. data_lock_ (PI) →  (write slot, release)
+  1. Publish() (lock-free Try-CAS on 32-bit ctrl_; returns ORB_ERR_BUSY on concurrent write collision)
   2. g_wait_stripes[] (PI) → EventSource::notify_mu_ (PI) → EventPoll::mu_ (PI; O(1) wakeup only; NO user code)
-RearmWaiter() & Copy() → 100% lock-free (never acquire data_lock_ or g_wait_stripes[])
+RearmWaiter() & Copy() → 100% lock-free (never acquire g_alloc_lock or g_wait_stripes[])
 ```
 
-- `data_lock_` (PI) only serializes concurrent writers in `Publish()`. `Copy()` is
-  completely **lock-free**:
-  - `queue_size == 1` (`STATE_PP`): 2-slot ping-pong controlled by a single 32-bit `state_ctrl_` word (`[31b gen | 1b active_idx]`) using plain `memcpy` in non-TSan builds (32-bit/word atomics under TSan).
-  - `queue_size >= 2`: exact non-power-of-two `physical_slots_` (`gen_mod_` modulo arithmetic when non-pow2) with per-slot 4-byte `std::atomic<uint32_t>` SeqLock tags and plain `memcpy` in non-TSan builds.
+- `Publish()` is **lock-free** (Try-CAS `WRITING_BIT` on 32-bit `ctrl_`, returning `ORB_ERR_BUSY` if another writer is mid-publish; `g_alloc_lock` is cold-path only for one-time lazy `EnsureBuffer()` / `loan_buffer_` allocation). `Copy()` is **100% lock-free**:
+  - `queue_size == 1` (`STATE_PP`): 2-slot ping-pong controlled by `ctrl_` (`[30b gen | WRITING | active_idx]`) using plain `memcpy` in non-TSan builds (4-byte word atomics under TSan).
+  - `queue_size >= 2` (`Queue`): exact non-power-of-two ring (`queue_size` slots, **0 B per-slot metadata**, `gen_mod_` modulo arithmetic when non-pow2) governed by `ctrl_` (`[31b commit_gen | WRITING]`) with global dual-watermark preemption skip and plain `memcpy` in non-TSan builds.
   - 32-bit targets avoid 64-bit atomics (`last_publish_time_us_` uses a 32-bit SeqLock on 32-bit platforms); verified by `scripts/check_mcu_gates.sh`.
-- `data_lock_` and global waiter stripe locks `g_wait_stripes[]` are **NEVER held simultaneously**.
+- `g_alloc_lock` and global waiter stripe locks `g_wait_stripes[]` are **NEVER held simultaneously**.
 - `uorb` exposes **no raw synchronous user callback hook**: `DeviceNode::NotifyWaiters()`
   clears the bit-0 `ARMED` flag in `waiters_head_` under `g_wait_stripes[]` and calls
   `EventSource::notify_waiters()` on bound subscribers (which never invokes user code,
@@ -145,8 +144,7 @@ uevent_source_t orb_sub_event_source(orb_sub_t sub);
 
 ```
 Publish(data)
-  → write slot under PI data_lock_ (STATE_PP or exact-depth SeqLock ring)
-  → release data_lock_
+  → lock-free Try-CAS WRITING_BIT on ctrl_ (ORB_ERR_BUSY if colliding); write slot; commit ctrl_ (seq_cst)
   → if (waiters_head_.load(seq_cst) & ARMED) (Dekker fast-path):
       NotifyWaiters():
         lock g_wait_stripes[node] (PI)

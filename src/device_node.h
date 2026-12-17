@@ -4,10 +4,10 @@
 #include <uorb/uorb.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 #include "base/intrusive_list/forward_list.h"
-#include "base/mutex.h"
 
 namespace uORBTest {
 class UnitTest;
@@ -44,8 +44,8 @@ class DeviceNode {
   DeviceNode &operator=(const DeviceNode &) = delete;
   DeviceNode &operator=(DeviceNode &&) = delete;
 
-  // Publish data to this node.
-  bool Publish(const void *data);
+  // Publish data to this node (lock-free Try-CAS; returns ORB_ERR_BUSY on concurrent write collision).
+  orb_err Publish(const void *data);
 
   // Pre-allocate ring buffer storage so subsequent Publish() calls perform zero allocations.
   bool EnsureBuffer();
@@ -102,19 +102,45 @@ class DeviceNode {
   friend uORBTest::UnitTest;
 
   static constexpr uint8_t kMaxCounterValue = 0x7Fu;
-  static constexpr uint32_t kStateGenMask = 0x7FFFFFFFu;
   static constexpr uintptr_t kWaitArmedBit = 1u;
+
+  // STATE_PP (queue_size_ == 1) ctrl_ layout: [30b gen (1..0x3FFFFFFF, 0=unpub) | 1b WRITING | 1b active_idx]
+  static constexpr uint32_t kStateActiveMask = 0x00000001u;
+  static constexpr uint32_t kStateWritingBit = 0x00000002u;
+  static constexpr uint32_t kStateGenShift = 2u;
+  static constexpr uint32_t kStateGenMask = 0x3FFFFFFFu;
+
+  // Queue (queue_size_ >= 2) ctrl_ layout: [31b commit_gen | 1b WRITING]
+  static constexpr uint32_t kQueueWritingBit = 0x00000001u;
+  static constexpr uint32_t kQueueGenShift = 1u;
+  static constexpr uint32_t kQueueGenMask = 0x7FFFFFFFu;
+
+  // Packed atomic state_flags_ bits
+  static constexpr uint8_t kFlagPublished = 1u << 0;
+  static constexpr uint8_t kFlagUntrackedSub = 1u << 1;
+  static constexpr uint8_t kFlagUntrackedPub = 1u << 2;
 
   bool is_state_pp() const { return queue_size_ == 1u; }
 
+  uint32_t physical_slots() const {
+    return is_state_pp() ? 2u : static_cast<uint32_t>(queue_size_);
+  }
+
+  size_t slot_stride() const {
+    constexpr size_t kAlign = sizeof(uint32_t);
+    return (item_size_ == 0u)
+               ? kAlign
+               : ((static_cast<size_t>(item_size_) + kAlign - 1u) & ~(kAlign - 1u));
+  }
+
   size_t GenSlot(uint32_t g) const {
-    return (gen_mod_ == 0u) ? static_cast<size_t>(g & physical_mask_)
-                            : static_cast<size_t>(g % physical_slots_);
+    return (gen_mod_ == 0u) ? static_cast<size_t>(g & (static_cast<uint32_t>(queue_size_) - 1u))
+                            : static_cast<size_t>(g % static_cast<uint32_t>(queue_size_));
   }
 
   uint32_t GenInc(uint32_t g) const {
     if (gen_mod_ == 0u) {
-      return g + 1u;
+      return (g + 1u) & kQueueGenMask;
     }
     const uint32_t n = g + 1u;
     return (n == gen_mod_) ? 0u : n;
@@ -122,14 +148,14 @@ class DeviceNode {
 
   uint32_t GenSub(uint32_t g, uint32_t d) const {
     if (gen_mod_ == 0u) {
-      return g - d;
+      return (g - d) & kQueueGenMask;
     }
     return (g >= d) ? (g - d) : (gen_mod_ - (d - g));
   }
 
   uint32_t GenDist(uint32_t cur, uint32_t sub) const {
     if (gen_mod_ == 0u) {
-      return cur - sub;
+      return (cur - sub) & kQueueGenMask;
     }
     return (cur >= sub) ? (cur - sub) : ((gen_mod_ - sub) + cur);
   }
@@ -138,56 +164,38 @@ class DeviceNode {
   uint64_t LoadLastPublishTime() const;
   void NotifyWaiters();
 
-  // --- Group 1: Writer-only mutex (isolated from lock-free Copy() readers) ---
   // Lock ordering:
-  //   data_lock_ (PI)      → leaf lock (only serializes concurrent writers & lazy allocation)
-  //   g_wait_stripes[] (PI) → EventSource::notify_mu_ (PI) → EventPoll::mu_ (strict DAG; no user code)
-  //   RearmWaiter() & Copy() → 100% lock-free (never acquire data_lock_ or g_wait_stripes[])
-  // data_lock_ only serializes concurrent writers in Publish(). Keeping it at
-  // the front prevents writer lock-contention cache traffic from invalidating
-  // the reader-hot fields in Group 3 (buffer_, slot geometry, state_ctrl_ / generation_).
-  mutable base::Mutex data_lock_{};  // protects: buffer_ allocation & writes, state_ctrl_/generation_ writes
+  //   g_alloc_lock (cold PI) -> leaf lock (only one-time lazy buffer_/loan_buffer_ allocation)
+  //   g_wait_stripes[] (PI)  -> EventSource::notify_mu_ (PI) -> EventPoll::mu_ (strict DAG; no user code)
+  //   Publish() / Copy() / RearmWaiter() -> 100% lock-free hot path (0 B per-slot metadata)
+  // Fields ordered tightly (8B -> 4B -> 2B -> 1B) to minimize sizeof(DeviceNode).
+  const orb_metadata &meta_; /**< object metadata information */
+  // Lock-free slot storage (single allocation, 0 B per-slot metadata):
+  //   - queue_size_ == 1 (STATE_PP): 2 * slot_stride() ping-pong payload slots; ctrl_=[30b gen | WRITING | active_idx]
+  //   - queue_size_ >= 2 (Queue): queue_size_ * slot_stride() ring slots; ctrl_=[31b commit_gen | WRITING]
+  std::atomic<uint8_t *> buffer_{nullptr};
+  std::atomic<uint8_t *> loan_buffer_{nullptr}; /**< lazy single-slot loan staging buffer */
 #if UINTPTR_MAX > 0xFFFFFFFFu
   std::atomic<uint64_t> last_publish_time_us_{0}; /**< monotonic timestamp of last Publish() */
-#else
+#endif
+  std::atomic<uintptr_t> waiters_head_{0}; /**< intrusive waiter stack + bit-0 ARMED edge flag */
+  intrusive_list::forward_list_node device_list_node_{};
+
+#if UINTPTR_MAX <= 0xFFFFFFFFu
   std::atomic<uint32_t> last_pub_time_seq_{0};
   std::atomic<uint32_t> last_pub_time_lo_{0};
   std::atomic<uint32_t> last_pub_time_hi_{0};
 #endif
-  std::atomic<uint8_t *> loan_buffer_{nullptr};   /**< lazy single-slot loan staging buffer */
-  std::atomic<bool> loan_in_use_{false};          /**< true while a loan is checked out */
-
-  // --- Group 2: Cold / low-frequency waiter & lifecycle fields ---
-  // Waiter list synchronization uses global striped PI mutexes keyed by DeviceNode*,
-  // plus bit-0 ARMED edge tagging in waiters_head_ to keep uncontended Publish() lock-free.
-  std::atomic<uintptr_t> waiters_head_{0};
-  intrusive_list::forward_list_node device_list_node_{};
+  std::atomic<uint32_t> ctrl_{0};       /**< unified lock-free control word (STATE_PP or Queue) */
+  const uint32_t gen_mod_;              /**< 0 for STATE_PP or pow2 queues; else exact multiple <= 0x7FFFFFFF */
   std::atomic<uint32_t> subscriber_count_{0};
   std::atomic<uint32_t> publisher_count_{0};
-  std::atomic<bool> has_untracked_subscriber_{false};
-  std::atomic<bool> has_untracked_publisher_{false};
 
-  // --- Group 3: Reader-hot block (all fields touched by lock-free Copy()) ---
-  // Fits tightly on cache lines, isolated from data_lock_.
-  const orb_metadata &meta_; /**< object metadata information */
-
-  // Lock-free reader / PI-mutex-serialized writer slot storage (single allocation):
-  //   - queue_size_ == 1 (STATE_PP): 2 * slot_stride_ ping-pong payload slots; state_ctrl_ encodes [31b gen | 1b active_idx].
-  //   - queue_size_ >= 2 (Queue): physical_slots_ * slot_stride_ + physical_slots_ * atomic<uint32_t> seq tags (exact depth, no pow2 rounding).
-  std::atomic<uint8_t *> buffer_{nullptr};
-
-  const uint32_t physical_slots_; /**< (queue_size_ == 1) ? 2 : queue_size_ */
-  const uint32_t physical_mask_;  /**< physical_slots_ - 1 when pow2, else 0 */
-  const uint32_t gen_mod_;        /**< 0 for STATE_PP or pow2 queues; else exact multiple <= 0x7FFFFFFF */
-  const size_t payload_words_;    /**< max(1, ceil(item_size_ / sizeof(size_t))) */
-  const size_t slot_stride_;      /**< payload_words_ * sizeof(size_t) */
-  const size_t seq_offset_;       /**< byte offset of per-slot uint32_t seq array in buffer_ (unused in STATE_PP) */
-  std::atomic<uint32_t> state_ctrl_{0};  /**< STATE_PP control word: [gen(31b) | active_idx(1b)], 0 = unpublished */
-  std::atomic_uint32_t generation_{0};   /**< object generation count (queue_size_ >= 2) */
   const uint16_t item_size_;             /**< cached object size */
   const uint16_t queue_size_;            /**< exact logical maximum elements in the queue */
   const uint8_t instance_;               /**< orb multi instance identifier */
-  std::atomic<bool> has_published_{false}; /**< true once at least one publish completed (queue_size_ >= 2) */
+  std::atomic<bool> loan_in_use_{false}; /**< true while a loan is checked out */
+  std::atomic<uint8_t> state_flags_{0};  /**< packed kFlag* atomic bits */
 
   DeviceNode(const struct orb_metadata &meta, uint8_t instance);
   ~DeviceNode();

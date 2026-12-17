@@ -59,7 +59,7 @@ The publish/subscribe library built directly on `uevent::EventSource`. Spawns **
 
 **Source files:**
 - `src/device_master.cc` - Topic registry & lookup
-- `src/device_node.cc` - Lock-free `STATE_PP` (depth=1) / exact non-pow2 SeqLock ring, loan buffer, PI mutexes, and striped `ARMED` edge waiter list
+- `src/device_node.cc` - Lock-free Try-CAS `Publish()` / `Copy()` via 32-bit `ctrl_` (`STATE_PP` + exact non-pow2 0 B/slot ring), loan buffer, cold `g_alloc_lock`, and striped `ARMED` edge waiter list
 - `src/uorb.cc` - C API and `ReceiverLocal` (inherits `uevent::EventSource` directly)
 - `src/async_dispatcher.cc` - Non-template `uorb::AsyncDispatcher` implementation
 
@@ -76,9 +76,9 @@ The publish/subscribe library built directly on `uevent::EventSource`. Spawns **
 - `uevent` + POSIX `pthread`
 
 **Key features:**
-- Lock-free `Copy()` (`STATE_PP` single-word ping-pong for depth=1, exact non-pow2 SeqLock ring for depth≥2, `memcpy` fast path in non-TSan builds) and mutex-serialized `Publish()`
+- Fully lock-free `Publish()` & `Copy()` via unified 32-bit `ctrl_` (`STATE_PP` 2-slot ping-pong for depth=1, exact non-pow2 `0 B/slot` ring for depth≥2, `memcpy` fast path in non-TSan builds, Try-CAS `WRITING_BIT` returning `ORB_ERR_BUSY` on concurrent write collision)
 - Stack-free `Loan` API and pluggable RTOS allocator (`orb_set_allocator`, `orb_topic_preallocate`)
-- Configurable priority-inheritance internal locks via `UORB_ENABLE_PI_MUTEX` (`1` on `__NuttX__`, opt-in `-DUORB_ENABLE_PI_MUTEX=1` on Linux `PREEMPT_RT`, fast `PTHREAD_MUTEX_INITIALIZER` by default on desktop POSIX) and global striped waiter locks with lock-free `ARMED` edge re-arming
+- Configurable priority-inheritance internal locks via `UORB_ENABLE_PI_MUTEX` (`1` on `__NuttX__`, opt-in `-DUORB_ENABLE_PI_MUTEX=1` on Linux `PREEMPT_RT`, fast `PTHREAD_MUTEX_INITIALIZER` by default on desktop POSIX) for global striped waiter locks, cold allocation lock, and `uevent`
 - Zero-allocation `orb_sub_event_source(sub)` borrowed `uevent_source_t` view
 - `EventLoop` (caller-driven, zero threads) and `AsyncDispatcher` (explicit background worker thread)
 
@@ -144,8 +144,8 @@ Instead, `Publish()` performs only an O(1) wakeup signal on bound `uevent::Event
 ```
 Publisher Thread (Publish)
   │
-  ├─ 1. data_lock_ (PI) → write slot (STATE_PP or exact-depth SeqLock) → unlock
-  │     (Copy() is 100% lock-free, never blocks on data_lock_ or g_wait_stripes[])
+  ├─ 1. Lock-free Try-CAS WRITING_BIT on 32-bit ctrl_ → write slot (STATE_PP or 0 B/slot ring) → commit ctrl_ (seq_cst)
+  │     (Both Publish() and Copy() are 100% lock-free hot paths; concurrent Publish() collides cleanly with ORB_ERR_BUSY)
   │
   └─ 2. if (waiters_head_ & ARMED) (Dekker seq_cst edge fast-path):
         DeviceNode::NotifyWaiters()

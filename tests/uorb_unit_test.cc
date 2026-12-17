@@ -829,6 +829,7 @@ TEST_F(UnitTest, concurrent_publish_copy_with_multiple_handles) {
   }
 
   std::atomic<int> total_published{0};
+  std::atomic<int> total_busy{0};
   std::atomic<int> total_copied{0};
   std::atomic_bool publishers_done{false};
   std::vector<std::thread> publishers;
@@ -842,8 +843,13 @@ TEST_F(UnitTest, concurrent_publish_copy_with_multiple_handles) {
            ++message_index) {
         msg.timestamp = orb_absolute_time_us();
         msg.val = publisher_index * kMessagesPerPublisher + message_index;
-        EXPECT_EQ(orb_pub_publish(publications[publisher_index], &msg), ORB_OK);
-        total_published.fetch_add(1, std::memory_order_relaxed);
+        const orb_err err = orb_pub_publish(publications[publisher_index], &msg);
+        ASSERT_TRUE(err == ORB_OK || err == ORB_ERR_BUSY);
+        if (err == ORB_OK) {
+          total_published.fetch_add(1, std::memory_order_relaxed);
+        } else {
+          total_busy.fetch_add(1, std::memory_order_relaxed);
+        }
         std::this_thread::yield();
       }
     });
@@ -855,7 +861,7 @@ TEST_F(UnitTest, concurrent_publish_copy_with_multiple_handles) {
       while (!publishers_done.load(std::memory_order_acquire) ||
              orb_sub_check_update(*subscription_ptr)) {
         if (orb_sub_check_update(*subscription_ptr)) {
-          EXPECT_EQ(orb_sub_copy(*subscription_ptr, &msg), ORB_OK);
+          ASSERT_EQ(orb_sub_copy(*subscription_ptr, &msg), ORB_OK);
           total_copied.fetch_add(1, std::memory_order_relaxed);
         } else {
           std::this_thread::yield();
@@ -873,8 +879,9 @@ TEST_F(UnitTest, concurrent_publish_copy_with_multiple_handles) {
     subscriber.join();
   }
 
-  EXPECT_EQ(total_published.load(), kPublisherCount * kMessagesPerPublisher);
-  EXPECT_GT(total_copied.load(), 0);
+  ASSERT_EQ(total_published.load() + total_busy.load(), kPublisherCount * kMessagesPerPublisher);
+  ASSERT_GT(total_published.load(), 0);
+  ASSERT_GT(total_copied.load(), 0);
 
   for (auto &subscription : subscriptions) {
     orb_sub_destroy(&subscription);
@@ -1385,6 +1392,7 @@ TEST_F(UnitTest, lock_free_copy_never_observes_torn_large_payload) {
 
   std::vector<std::thread> writers;
   writers.reserve(kWriters);
+  std::atomic<int> published_ok{0};
   for (int w = 0; w < kWriters; ++w) {
     writers.emplace_back([&, w]() {
       OddSizePayload msg{};
@@ -1393,7 +1401,11 @@ TEST_F(UnitTest, lock_free_copy_never_observes_torn_large_payload) {
         msg.seq = seq;
         msg.check_xor = seq ^ 0xA5A5A5A55A5A5A5AULL;
         std::memset(msg.bytes, static_cast<int>(seq & 0xFFu), sizeof(msg.bytes));
-        EXPECT_EQ(orb_pub_publish(pub, &msg), ORB_OK);
+        const orb_err err = orb_pub_publish(pub, &msg);
+        ASSERT_TRUE(err == ORB_OK || err == ORB_ERR_BUSY);
+        if (err == ORB_OK) {
+          published_ok.fetch_add(1, std::memory_order_relaxed);
+        }
       }
     });
   }
@@ -1402,8 +1414,9 @@ TEST_F(UnitTest, lock_free_copy_never_observes_torn_large_payload) {
   writers_done.store(true, std::memory_order_release);
   for (auto &t : readers) t.join();
 
-  EXPECT_EQ(torn_count.load(), 0);
-  EXPECT_GT(total_reads.load(), 0);
+  ASSERT_EQ(torn_count.load(), 0);
+  ASSERT_GT(published_ok.load(), 0);
+  ASSERT_GT(total_reads.load(), 0);
   orb_pub_destroy(&pub);
 }
 
@@ -1418,8 +1431,8 @@ TEST_F(UnitTest, lock_free_copy_queued_zero_extra_slots_and_preemption_skip) {
 
   auto *node = uorb::DeviceMaster::get_instance().GetDeviceNode(queued_topic, 0);
   ASSERT_NE(node, nullptr);
-  // Option B: queue_size >= 2 uses zero extra physical slots.
-  EXPECT_EQ(physical_slots(*node), 4u);
+  // queue_size >= 2 uses zero extra physical slots and 0 B per-slot metadata.
+  ASSERT_EQ(physical_slots(*node), 4u);
 
   // Fill all 4 logical slots; verify full depth when writer is idle.
   for (int i = 10; i < 14; ++i) {
@@ -1430,7 +1443,7 @@ TEST_F(UnitTest, lock_free_copy_queued_zero_extra_slots_and_preemption_skip) {
   for (int i = 10; i < 14; ++i) {
     orb_test_s got{};
     ASSERT_EQ(orb_sub_copy(sub, &got), ORB_OK);
-    EXPECT_EQ(got.val, i);
+    ASSERT_EQ(got.val, i);
   }
 
   // Publish 4 more items (20..23), then simulate a low-priority writer preempted
@@ -1442,22 +1455,28 @@ TEST_F(UnitTest, lock_free_copy_queued_zero_extra_slots_and_preemption_skip) {
   }
   simulate_in_progress_write(*node);
 
+  // Concurrent writer colliding with the simulated in-progress writer fails fast with ORB_ERR_BUSY.
+  orb_test_s busy_msg{};
+  busy_msg.val = 77;
+  ASSERT_EQ(orb_pub_publish(pub, &busy_msg), ORB_ERR_BUSY);
+
   // A high-priority reader preempting the writer must NOT livelock: it skips
   // the in-progress oldest slot (20) and cleanly reads 21, 22, 23.
   orb_test_s got{};
   ASSERT_EQ(orb_sub_copy(sub, &got), ORB_OK);
-  EXPECT_EQ(got.val, 21);
+  ASSERT_EQ(got.val, 21);
   ASSERT_EQ(orb_sub_copy(sub, &got), ORB_OK);
-  EXPECT_EQ(got.val, 22);
+  ASSERT_EQ(got.val, 22);
   ASSERT_EQ(orb_sub_copy(sub, &got), ORB_OK);
-  EXPECT_EQ(got.val, 23);
+  ASSERT_EQ(got.val, 23);
 
-  // Restore slot by completing a real publish and verify normal operation resumes.
+  // Clear simulated writer and verify normal publish/copy resumes cleanly.
+  clear_in_progress_write(*node);
   orb_test_s final_msg{};
   final_msg.val = 99;
   ASSERT_EQ(orb_pub_publish(pub, &final_msg), ORB_OK);
   ASSERT_EQ(orb_sub_copy(sub, &got), ORB_OK);
-  EXPECT_EQ(got.val, 99);
+  ASSERT_EQ(got.val, 99);
 
   orb_sub_destroy(&sub);
   orb_pub_destroy(&pub);
@@ -1892,8 +1911,8 @@ TEST_F(UnitTest, state_pp_wrap_around_and_multi_writer_stress) {
   ASSERT_NE(node, nullptr);
   ASSERT_EQ(physical_slots(*node), 2u);
 
-  // Set STATE_PP gen to 0x7FFFFFFEu (1 step before 31-bit wrap, where gen must skip 0 -> 1).
-  set_generation(*node, 0x7FFFFFFEu);
+  // Set STATE_PP gen to 0x3FFFFFFEu (1 step before 30-bit wrap, where gen must skip 0 -> 1).
+  set_generation(*node, 0x3FFFFFFEu);
   orb_test_s got{};
   ASSERT_TRUE(orb_sub_check_update(sub));
   ASSERT_EQ(orb_sub_copy(sub, &got), ORB_OK);
@@ -1906,7 +1925,7 @@ TEST_F(UnitTest, state_pp_wrap_around_and_multi_writer_stress) {
   ASSERT_EQ(orb_sub_copy(sub, &got), ORB_OK);
   ASSERT_EQ(got.val, 100);
 
-  // Wrap past 0x7FFFFFFFu -> 1u (never 0u).
+  // Wrap past 0x3FFFFFFFu -> 1u (never 0u).
   m.val = 101;
   ASSERT_EQ(orb_pub_publish(pub, &m), ORB_OK);
   ASSERT_TRUE(orb_sub_check_update(sub));
@@ -1917,6 +1936,24 @@ TEST_F(UnitTest, state_pp_wrap_around_and_multi_writer_stress) {
   orb_test_s once{};
   ASSERT_EQ(orb_sub_copy_once(&state_wrap_topic, &once), ORB_OK);
   ASSERT_EQ(once.val, 101);
+
+  // Deterministic Try-CAS collision check on STATE_PP: in-progress write returns
+  // ORB_ERR_BUSY immediately while caught-up readers still read the active slot (101).
+  simulate_in_progress_write(*node);
+  orb_test_s busy_msg{};
+  busy_msg.val = 200;
+  ASSERT_EQ(orb_pub_publish(pub, &busy_msg), ORB_ERR_BUSY);
+  ASSERT_EQ(orb_sub_copy(sub, &got), ORB_OK);
+  ASSERT_EQ(got.val, 101);
+  ASSERT_FALSE(orb_sub_check_update(sub));
+
+  clear_in_progress_write(*node);
+  orb_test_s ok_msg{};
+  ok_msg.val = 201;
+  ASSERT_EQ(orb_pub_publish(pub, &ok_msg), ORB_OK);
+  ASSERT_TRUE(orb_sub_check_update(sub));
+  ASSERT_EQ(orb_sub_copy(sub, &got), ORB_OK);
+  ASSERT_EQ(got.val, 201);
 
   orb_sub_destroy(&sub);
   orb_pub_destroy(&pub);
@@ -1943,6 +1980,7 @@ TEST_F(UnitTest, state_pp_wrap_around_and_multi_writer_stress) {
   constexpr int kReaders = 4;
   constexpr int kWrites = 2000;
   std::atomic<bool> writers_done{false};
+  std::atomic<int> published_ok{0};
   std::atomic<int> total_reads{0};
 
   std::vector<std::thread> readers;
@@ -1977,7 +2015,11 @@ TEST_F(UnitTest, state_pp_wrap_around_and_multi_writer_stress) {
         msg.seq = seq;
         msg.check_xor = seq ^ 0x5A5A5A5AA5A5A5A5ULL;
         std::memset(msg.bytes, static_cast<int>(seq & 0xFFu), sizeof(msg.bytes));
-        ASSERT_EQ(orb_pub_publish(s_pub, &msg), ORB_OK);
+        const orb_err err = orb_pub_publish(s_pub, &msg);
+        ASSERT_TRUE(err == ORB_OK || err == ORB_ERR_BUSY);
+        if (err == ORB_OK) {
+          published_ok.fetch_add(1, std::memory_order_relaxed);
+        }
       }
     });
   }
@@ -1986,8 +2028,132 @@ TEST_F(UnitTest, state_pp_wrap_around_and_multi_writer_stress) {
   writers_done.store(true, std::memory_order_release);
   for (auto &t : readers) t.join();
 
+  ASSERT_GT(published_ok.load(), 0);
   ASSERT_GT(total_reads.load(), 0);
   orb_pub_destroy(&s_pub);
+}
+
+TEST_F(UnitTest, queue_lock_free_busy_and_multi_writer_stress) {
+  struct OddQueuePayload {
+    uint64_t seq;
+    uint64_t check_xor;
+    uint8_t bytes[137];
+  };
+  static const struct orb_metadata q_topics[] = {
+      {"orb_q_lf_pow2_4", sizeof(OddQueuePayload), 0, "", 4, ORB_DURABILITY_DURABLE,
+       uorb::topic_hash("orb_q_lf_pow2_4"), {}},
+      {"orb_q_lf_nonpow2_5", sizeof(OddQueuePayload), 0, "", 5, ORB_DURABILITY_DURABLE,
+       uorb::topic_hash("orb_q_lf_nonpow2_5"), {}},
+  };
+
+  for (const auto &meta : q_topics) {
+    orb_pub_t pub = ORB_PUB_INITIALIZER;
+    orb_sub_t sub = ORB_SUB_INITIALIZER;
+    ASSERT_EQ(orb_pub_create(&pub, &meta), ORB_OK);
+    ASSERT_EQ(orb_sub_create(&sub, &meta), ORB_OK);
+
+    OddQueuePayload drain{};
+    while (orb_sub_check_update(sub)) {
+      ASSERT_EQ(orb_sub_copy(sub, &drain), ORB_OK);
+    }
+
+    OddQueuePayload init_msg{};
+    init_msg.seq = 1u;
+    init_msg.check_xor = 1u ^ 0x5A5A5A5AA5A5A5A5ULL;
+    std::memset(init_msg.bytes, 1, sizeof(init_msg.bytes));
+    ASSERT_EQ(orb_pub_publish(pub, &init_msg), ORB_OK);
+
+    auto *node = uorb::DeviceMaster::get_instance().GetDeviceNode(meta, 0);
+    ASSERT_NE(node, nullptr);
+    ASSERT_EQ(physical_slots(*node), static_cast<uint32_t>(meta.o_queue_size));
+
+    // Deterministic BUSY + clean read verification while write is in progress.
+    struct WriteFlagGuard {
+      uorb::DeviceNode *n;
+      ~WriteFlagGuard() {
+        if (n != nullptr) {
+          clear_in_progress_write(*n);
+        }
+      }
+    } write_guard{node};
+    simulate_in_progress_write(*node);
+    OddQueuePayload busy_msg{};
+    busy_msg.seq = 2u;
+    busy_msg.check_xor = 2u ^ 0x5A5A5A5AA5A5A5A5ULL;
+    std::memset(busy_msg.bytes, 2, sizeof(busy_msg.bytes));
+    ASSERT_EQ(orb_pub_publish(pub, &busy_msg), ORB_ERR_BUSY);
+
+    OddQueuePayload got{};
+    ASSERT_TRUE(orb_sub_check_update(sub));
+    ASSERT_EQ(orb_sub_copy(sub, &got), ORB_OK);
+    ASSERT_EQ(got.seq, 1u);
+    ASSERT_FALSE(orb_sub_check_update(sub));
+
+    clear_in_progress_write(*node);
+    write_guard.n = nullptr;
+    ASSERT_EQ(orb_pub_publish(pub, &busy_msg), ORB_OK);
+    ASSERT_TRUE(orb_sub_check_update(sub));
+    ASSERT_EQ(orb_sub_copy(sub, &got), ORB_OK);
+    ASSERT_EQ(got.seq, 2u);
+
+    constexpr int kWriters = 2;
+    constexpr int kReaders = 4;
+    constexpr int kWrites = 2000;
+    std::atomic<bool> writers_done{false};
+    std::atomic<int> published_ok{0};
+    std::atomic<int> total_reads{0};
+
+    std::vector<std::thread> readers;
+    readers.reserve(kReaders);
+    for (int r = 0; r < kReaders; ++r) {
+      readers.emplace_back([&]() {
+        orb_sub_t r_sub = ORB_SUB_INITIALIZER;
+        ASSERT_EQ(orb_sub_create(&r_sub, &meta), ORB_OK);
+        OddQueuePayload msg{};
+        int reads = 0;
+        while (!writers_done.load(std::memory_order_acquire) || reads < 10) {
+          ASSERT_EQ(orb_sub_copy(r_sub, &msg), ORB_OK);
+          ASSERT_EQ(msg.seq ^ 0x5A5A5A5AA5A5A5A5ULL, msg.check_xor);
+          const uint8_t eb = static_cast<uint8_t>(msg.seq & 0xFFu);
+          for (size_t i = 0; i < sizeof(msg.bytes); ++i) {
+            ASSERT_EQ(msg.bytes[i], eb);
+          }
+          ++reads;
+        }
+        total_reads.fetch_add(reads, std::memory_order_relaxed);
+        orb_sub_destroy(&r_sub);
+      });
+    }
+
+    std::vector<std::thread> writers;
+    writers.reserve(kWriters);
+    for (int w = 0; w < kWriters; ++w) {
+      writers.emplace_back([&, w]() {
+        OddQueuePayload msg{};
+        for (int i = 1; i <= kWrites; ++i) {
+          const uint64_t seq = static_cast<uint64_t>(w) * 100000ULL + static_cast<uint64_t>(i);
+          msg.seq = seq;
+          msg.check_xor = seq ^ 0x5A5A5A5AA5A5A5A5ULL;
+          std::memset(msg.bytes, static_cast<int>(seq & 0xFFu), sizeof(msg.bytes));
+          const orb_err err = orb_pub_publish(pub, &msg);
+          ASSERT_TRUE(err == ORB_OK || err == ORB_ERR_BUSY);
+          if (err == ORB_OK) {
+            published_ok.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      });
+    }
+
+    for (auto &t : writers) t.join();
+    writers_done.store(true, std::memory_order_release);
+    for (auto &t : readers) t.join();
+
+    ASSERT_GT(published_ok.load(), 0);
+    ASSERT_GT(total_reads.load(), 0);
+
+    orb_sub_destroy(&sub);
+    orb_pub_destroy(&pub);
+  }
 }
 
 }  // namespace uORBTest
