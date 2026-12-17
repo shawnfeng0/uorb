@@ -20,6 +20,31 @@
 
 namespace uorb {
 
+namespace detail {
+template <typename T, typename... Args>
+inline T *New(Args &&...args) {
+  void *mem = Alloc(sizeof(T));
+  if (!mem) return nullptr;
+#if defined(__cpp_exceptions)
+  try {
+    return new (mem) T(std::forward<Args>(args)...);
+  } catch (...) {
+    Free(mem);
+    throw;
+  }
+#else
+  return new (mem) T(std::forward<Args>(args)...);
+#endif
+}
+
+template <typename T>
+inline void Delete(T *ptr) {
+  if (!ptr) return;
+  ptr->~T();
+  Free(ptr);
+}
+}  // namespace detail
+
 /// Per-subscription queue consumption policy shared by EventLoop and AsyncDispatcher.
 enum class ConsumePolicy : uint8_t {
   kSingle,      ///< Default: copy at most 1 sample per wakeup (fair across topics)
@@ -78,8 +103,8 @@ class EventLoop {
 
     using MsgType = typename msg::TypeMap<meta>::type;
     using Callable = typename std::decay<Callback>::type;
-    auto *entry = new (std::nothrow)
-        TypedEntry<MsgType, Callable>(sub, source, policy, std::forward<Callback>(cb));
+    auto *entry = detail::New<TypedEntry<MsgType, Callable>>(
+        sub, source, policy, std::forward<Callback>(cb));
     if (!entry) {
       orb_sub_destroy(&sub);
       return kInvalidToken;
@@ -110,7 +135,7 @@ class EventLoop {
     }
 
     using Callable = typename std::decay<Callback>::type;
-    auto *entry = new (std::nothrow) TimerEntry<Callable>(source, std::forward<Callback>(cb));
+    auto *entry = detail::New<TimerEntry<Callable>>(source, std::forward<Callback>(cb));
     if (!entry) {
       uevent_source_destroy(&source);
       return kInvalidToken;
@@ -280,7 +305,7 @@ class EventLoop {
       } else {
         uevent_source_destroy(&entry->source);
       }
-      delete entry;
+      detail::Delete(entry);
       return kInvalidToken;
     }
     entry->next = entries_head_;
@@ -318,7 +343,7 @@ class EventLoop {
     } else {
       uevent_source_destroy(&entry->source);
     }
-    delete entry;
+    detail::Delete(entry);
   }
 
   uevent_t base_ = UEVENT_INITIALIZER;

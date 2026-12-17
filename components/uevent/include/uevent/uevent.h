@@ -7,6 +7,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -32,6 +33,26 @@ typedef enum {
  * Convert a uevent_err code to a human-readable string (never NULL).
  */
 const char *uevent_strerror(uevent_err err);
+
+/**
+ * Custom allocator function signatures for deterministic / RTOS memory pools.
+ */
+typedef void *(*uevent_alloc_fn)(size_t size);
+typedef void (*uevent_free_fn)(void *ptr);
+
+/**
+ * Install custom allocator hooks for all internal uevent allocations
+ * (event bases and event sources).
+ *
+ * Must be called before creating uevent handles (or after destroying all active
+ * handles before restoring). Pass NULL for both to restore the default
+ * allocator. Passing only one NULL returns UEVENT_ERR_INVALID.
+ *
+ * @param alloc_fn Allocation function (must return at least max_align_t alignment)
+ * @param free_fn  Deallocation function
+ * @return UEVENT_OK on success, UEVENT_ERR_INVALID otherwise
+ */
+uevent_err uevent_set_allocator(uevent_alloc_fn alloc_fn, uevent_free_fn free_fn);
 
 /**
  * Event base handle (the event loop itself).

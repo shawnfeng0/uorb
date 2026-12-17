@@ -135,3 +135,89 @@ TEST(ConditionVariableTest, wait_for_predicate_total_timeout_not_extended) {
   EXPECT_LT(elapsed_ms, 120UL);
 }
 
+TEST(ConditionVariableTest, wait_until_ns_wakeup_timeout_and_spurious) {
+  using namespace uevent::base;
+
+  // 1) Already-expired deadline returns false immediately when predicate is false,
+  //    and returns true immediately when predicate is already true.
+  {
+    ConditionVariable cv;
+    Mutex mutex;
+    bool flag = false;
+    const uint64_t past = ConditionVariable::now_ns();
+    Timer timer;
+    {
+      LockGuard<> lock(mutex);
+      ASSERT_FALSE(cv.wait_until_ns(mutex, past, [&]() { return flag; }));
+    }
+    ASSERT_LT(timer.elapsed_ms(), 20ULL);
+
+    flag = true;
+    {
+      LockGuard<> lock(mutex);
+      ASSERT_TRUE(cv.wait_until_ns(mutex, past, [&]() { return flag; }));
+    }
+  }
+
+  // 2) Early wakeup before deadline returns true well ahead of timeout.
+  {
+    ConditionVariable cv;
+    Mutex mutex;
+    ThreadBarrier barrier(2);
+    bool flag = false;
+
+    std::thread waker([&]() {
+      barrier.wait();
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      {
+        LockGuard<> lock(mutex);
+        flag = true;
+      }
+      cv.notify_one();
+    });
+
+    barrier.wait();
+    const uint64_t deadline = ConditionVariable::add_ms_ns(ConditionVariable::now_ns(), 500u);
+    Timer timer;
+    bool ret = false;
+    {
+      LockGuard<> lock(mutex);
+      ret = cv.wait_until_ns(mutex, deadline, [&]() { return flag; });
+    }
+    const uint64_t elapsed = timer.elapsed_ms();
+    waker.join();
+    ASSERT_TRUE(ret);
+    ASSERT_LT(elapsed, 250ULL);
+  }
+
+  // 3) Unsatisfied predicate times out at deadline and spurious notify_one does not extend it.
+  {
+    ConditionVariable cv;
+    Mutex mutex;
+    ThreadBarrier barrier(2);
+    bool flag = false;
+
+    std::thread spurious_notifier([&]() {
+      barrier.wait();
+      for (int i = 0; i < 4; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        cv.notify_one();
+      }
+    });
+
+    barrier.wait();
+    const uint64_t deadline = ConditionVariable::add_ms_ns(ConditionVariable::now_ns(), 55u);
+    Timer timer;
+    bool ret = true;
+    {
+      LockGuard<> lock(mutex);
+      ret = cv.wait_until_ns(mutex, deadline, [&]() { return flag; });
+    }
+    const uint64_t elapsed = timer.elapsed_ms();
+    spurious_notifier.join();
+    ASSERT_FALSE(ret);
+    ASSERT_GE(elapsed, 40ULL);
+    ASSERT_LT(elapsed, 150ULL);
+  }
+}
+

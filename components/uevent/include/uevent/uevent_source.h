@@ -3,16 +3,7 @@
 #include <uevent/uevent.h>
 
 #include <atomic>
-#include <pthread.h>
-#include <time.h>
-
-#ifndef UORB_ENABLE_PI_MUTEX
-#if defined(__NuttX__)
-#define UORB_ENABLE_PI_MUTEX 1
-#else
-#define UORB_ENABLE_PI_MUTEX 0
-#endif
-#endif
+#include <cstdint>
 
 namespace uevent {
 
@@ -28,13 +19,8 @@ class EventPoll;
  */
 class EventSource {
  public:
-#if !UORB_ENABLE_PI_MUTEX && defined(PTHREAD_MUTEX_INITIALIZER)
   EventSource() = default;
   virtual ~EventSource() = default;
-#else
-  EventSource();
-  virtual ~EventSource();
-#endif
   EventSource(const EventSource &) = delete;
   EventSource(EventSource &&) = delete;
   EventSource &operator=(const EventSource &) = delete;
@@ -58,7 +44,7 @@ class EventSource {
     return true;
   }
 
-  // Clear wakeup_ under notify_mu_. Blocks until any in-flight
+  // Clear wakeup_ under global striped notify lock. Blocks until any in-flight
   // notify_waiters() call completes, then sets wakeup_ to nullptr.
   // Must be called OUTSIDE EventPoll::mu_ — notify_waiters() calls
   // NotifyReady which acquires mu_, causing AB-BA deadlock if
@@ -84,10 +70,13 @@ class EventSource {
   }
 
   bool in_ready_queue() const {
-    return in_ready_queue_.load(std::memory_order_relaxed);
+    return in_ready_queue_.load(std::memory_order_relaxed) != 0u;
   }
   void set_in_ready_queue(bool v) {
-    in_ready_queue_.store(v, std::memory_order_release);
+    in_ready_queue_.store(v ? 1u : 0u, std::memory_order_release);
+  }
+  void clear_in_ready_queue_seq_cst() {
+    in_ready_queue_.store(0u, std::memory_order_seq_cst);
   }
 
   uevent_data_t user_data() const { return user_data_; }
@@ -117,28 +106,29 @@ class EventSource {
  private:
   friend class EventPoll;
 
-  pthread_mutex_t notify_mu_
-#if !UORB_ENABLE_PI_MUTEX && defined(PTHREAD_MUTEX_INITIALIZER)
-      = PTHREAD_MUTEX_INITIALIZER
-#endif
-  ;  // serializes notify_waiters() vs ClearWakeup()
+  static constexpr uint8_t kFlagInPollList = 1u << 0;
+  static constexpr uint8_t kFlagInDeadlineList = 1u << 1;
+  static constexpr uint8_t kFlagHasDeadline = 1u << 2;
+  static constexpr uint8_t kFlagTimeoutFired = 1u << 3;
+
   std::atomic<EventPoll *> wakeup_{nullptr};
-  std::atomic<bool> in_ready_queue_{false};
   uevent_data_t user_data_{nullptr};
 
   // Intrusive doubly-linked list links owned by EventPoll (guarded by EventPoll::mu_).
+  // Partitioned between EventPoll::sources_head_ (plain) and
+  // EventPoll::deadline_head_ (sources with active deadline or fired timeout).
   EventSource *poll_prev_{nullptr};
   EventSource *poll_next_{nullptr};
-  bool in_poll_list_{false};
 
   // Intrusive FIFO ready-queue links owned by EventPoll (guarded by EventPoll::mu_).
   EventSource *ready_prev_{nullptr};
   EventSource *ready_next_{nullptr};
 
-  // Per-event timeout state owned by EventPoll (guarded by EventPoll::mu_).
-  struct timespec deadline_{};
-  bool has_deadline_{false};
-  bool timeout_fired_{false};
+  // Per-event monotonic deadline [ns] owned by EventPoll (guarded by EventPoll::mu_).
+  uint64_t deadline_ns_{0};
+
+  std::atomic<uint8_t> in_ready_queue_{0};
+  uint8_t poll_flags_{0};
 };
 
 }  // namespace uevent

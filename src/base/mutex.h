@@ -23,18 +23,28 @@ namespace base {
 #endif
 
 /// Initialize a pthread mutex with Priority Inheritance (PTHREAD_PRIO_INHERIT)
-/// when UORB_ENABLE_PI_MUTEX is enabled and supported by the target OS/RTOS.
-inline void InitMutexPI(pthread_mutex_t *mtx) noexcept {
+/// when UORB_ENABLE_PI_MUTEX is enabled and supported. On Apple platforms PI
+/// mutexes paired with condvars have quirks, so condvar_safe skips PI on __APPLE__.
+inline void InitMutexPI(pthread_mutex_t *mtx, bool condvar_safe = false) noexcept {
 #if UORB_ENABLE_PI_MUTEX && (defined(_POSIX_THREAD_PRIO_INHERIT) || defined(PTHREAD_PRIO_INHERIT)) && !defined(__ZEPHYR__)
-  pthread_mutexattr_t attr;
-  if (pthread_mutexattr_init(&attr) == 0) {
-    const int rc = pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
-    if (rc == 0 && pthread_mutex_init(mtx, &attr) == 0) {
+#if defined(__APPLE__)
+  if (!condvar_safe) {
+#else
+  (void)condvar_safe;
+  {
+#endif
+    pthread_mutexattr_t attr;
+    if (pthread_mutexattr_init(&attr) == 0) {
+      const int rc = pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
+      if (rc == 0 && pthread_mutex_init(mtx, &attr) == 0) {
+        pthread_mutexattr_destroy(&attr);
+        return;
+      }
       pthread_mutexattr_destroy(&attr);
-      return;
     }
-    pthread_mutexattr_destroy(&attr);
   }
+#else
+  (void)condvar_safe;
 #endif
   (void)pthread_mutex_init(mtx, nullptr);
 }

@@ -7,9 +7,22 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 
 #include "uevent_base/mutex.h"
 #include "uevent_base/condition_variable.h"
+
+#if defined(__SANITIZE_THREAD__)
+#define UEVENT_TSAN_ENABLED 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define UEVENT_TSAN_ENABLED 1
+#else
+#define UEVENT_TSAN_ENABLED 0
+#endif
+#else
+#define UEVENT_TSAN_ENABLED 0
+#endif
 
 namespace uevent {
 
@@ -22,15 +35,17 @@ class EventPoll {
       EventSource *s = nullptr;
       {
         base::LockGuard<base::Mutex> lk(mu_);
-        if (!sources_head_) {
+        s = sources_head_ ? sources_head_ : deadline_head_;
+        if (!s) {
           ready_head_ = nullptr;
           ready_tail_ = nullptr;
+          deadline_head_ = nullptr;
+          deadline_tail_ = nullptr;
           ready_count_ = 0;
           deadline_count_ = 0;
           timeout_fired_count_ = 0;
           break;
         }
-        s = sources_head_;
         UnlinkSource(s);
         RemoveReadyLocked(s);
         ClearTimeoutStateLocked(s);
@@ -68,23 +83,25 @@ class EventPoll {
     {
       base::LockGuard<base::Mutex> lk(mu_);
       source.set_user_data(data);
-      LinkSource(&source);
-      if (source.is_ready() && !source.in_ready_queue()) {
-        EnqueueReadyLocked(&source);
+      const uint32_t effective_timeout_ms =
+          (timeout_ms > 0) ? static_cast<uint32_t>(timeout_ms) : source.timer_period_ms();
+      if (effective_timeout_ms > 0) {
+        source.deadline_ns_ = cv_.add_ms_ns(cv_.now_ns(), effective_timeout_ms);
+        if ((source.poll_flags_ & EventSource::kFlagHasDeadline) == 0u) {
+          source.poll_flags_ |= EventSource::kFlagHasDeadline;
+          ++deadline_count_;
+        }
+        LinkSource(&source, true);
+        deadlines_changed_ = true;
         if (waiters_ > 0 && (!signaled_ || waiters_ > 1)) {
           signaled_ = true;
           needs_notify = true;
         }
+      } else {
+        LinkSource(&source, false);
       }
-      const uint32_t effective_timeout_ms =
-          (timeout_ms > 0) ? static_cast<uint32_t>(timeout_ms) : source.timer_period_ms();
-      if (effective_timeout_ms > 0) {
-        source.deadline_ = cv_.timespec_add_ms(cv_.get_now(), effective_timeout_ms);
-        if (!source.has_deadline_) {
-          source.has_deadline_ = true;
-          ++deadline_count_;
-        }
-        deadlines_changed_ = true;
+      if (source.is_ready() && !source.in_ready_queue()) {
+        EnqueueReadyLocked(&source);
         if (waiters_ > 0 && (!signaled_ || waiters_ > 1)) {
           signaled_ = true;
           needs_notify = true;
@@ -180,29 +197,33 @@ class EventPoll {
     }
 
     bool has_loop_deadline = false;
-    struct timespec loop_deadline{};
+    uint64_t loop_deadline_ns = 0u;
 
     for (;;) {
-      // Expire per-event deadlines (avoid clock_gettime when none exist).
+      uint64_t now = 0u;
+      bool have_now = false;
+
+      // Expire per-event deadlines (avoid clock_gettime when none exist; scan only deadline_head_).
       if (deadline_count_ > 0) {
-        struct timespec now = cv_.get_now();
-        for (EventSource *s = sources_head_; s != nullptr && deadline_count_ > 0; s = s->poll_next_) {
-          if (s->has_deadline_ && cv_.timespec_ge(now, s->deadline_)) {
-            s->has_deadline_ = false;
+        now = cv_.now_ns();
+        have_now = true;
+        for (EventSource *s = deadline_head_; s != nullptr; s = s->poll_next_) {
+          if ((s->poll_flags_ & EventSource::kFlagHasDeadline) != 0u && now >= s->deadline_ns_) {
+            s->poll_flags_ &= static_cast<uint8_t>(~EventSource::kFlagHasDeadline);
             --deadline_count_;
-            if (!s->timeout_fired_) {
-              s->timeout_fired_ = true;
+            if ((s->poll_flags_ & EventSource::kFlagTimeoutFired) == 0u) {
+              s->poll_flags_ |= EventSource::kFlagTimeoutFired;
               ++timeout_fired_count_;
             }
             // Automatically re-arm periodic timer sources (catch up if stalled to avoid storms).
             const uint32_t period_ms = s->timer_period_ms();
             if (s->timer_periodic() && period_ms > 0) {
-              struct timespec next_dl = cv_.timespec_add_ms(s->deadline_, period_ms);
-              if (cv_.timespec_ge(now, next_dl)) {
-                next_dl = cv_.timespec_add_ms(now, period_ms);
+              uint64_t next_dl = cv_.add_ms_ns(s->deadline_ns_, period_ms);
+              if (now >= next_dl) {
+                next_dl = cv_.add_ms_ns(now, period_ms);
               }
-              s->deadline_ = next_dl;
-              s->has_deadline_ = true;
+              s->deadline_ns_ = next_dl;
+              s->poll_flags_ |= EventSource::kFlagHasDeadline;
               ++deadline_count_;
             }
           }
@@ -212,22 +233,29 @@ class EventPoll {
       // Collect ready sources.
       int count = 0;
       if (timeout_fired_count_ > 0) {
-        for (EventSource *s = sources_head_;
-             s != nullptr && count < max_ready && timeout_fired_count_ > 0;
-             s = s->poll_next_) {
-          if (s->timeout_fired_) {
-            s->timeout_fired_ = false;
+        for (EventSource *s = deadline_head_;
+             s != nullptr && count < max_ready && timeout_fired_count_ > 0;) {
+          EventSource *next = s->poll_next_;
+          if ((s->poll_flags_ & EventSource::kFlagTimeoutFired) != 0u) {
+            s->poll_flags_ &= static_cast<uint8_t>(~EventSource::kFlagTimeoutFired);
             --timeout_fired_count_;
             emit(count++, s);
             RemoveReadyLocked(s);
+            if ((s->poll_flags_ & EventSource::kFlagHasDeadline) == 0u) {
+              MoveToPlainListLocked(s);
+            }
           }
+          s = next;
         }
       }
 
       while (ready_head_ != nullptr && count < max_ready) {
         auto *s = DequeueReadyLocked();
+#if !UEVENT_TSAN_ENABLED
         // Dekker fence: pairs with notify_waiters() fence before in_ready_queue_ load.
+        // Under UEVENT_TSAN_ENABLED, DequeueReadyLocked() performs a seq_cst store.
         std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
         if (s->is_ready()) {
           emit(count++, s);
         } else {
@@ -244,16 +272,20 @@ class EventPoll {
       // Level-triggered fallback scan when nothing collected and ready queue is empty.
       // Collect directly via emit() to avoid double is_ready() calls and queue churn.
       if (count == 0 && ready_head_ == nullptr) {
-        for (EventSource *s = sources_head_; s != nullptr; s = s->poll_next_) {
-          s->Rearm();
-          if (s->is_ready()) {
-            if (count < max_ready) {
-              emit(count++, s);
-            } else {
-              EnqueueReadyLocked(s);
+        auto scan_list = [&](EventSource *head) {
+          for (EventSource *s = head; s != nullptr; s = s->poll_next_) {
+            s->Rearm();
+            if (s->is_ready()) {
+              if (count < max_ready) {
+                emit(count++, s);
+              } else {
+                EnqueueReadyLocked(s);
+              }
             }
           }
-        }
+        };
+        scan_list(sources_head_);
+        scan_list(deadline_head_);
       }
 
       if (count > 0) {
@@ -267,28 +299,28 @@ class EventPoll {
         return 0;
       }
 
-      // Lazily compute loop_deadline only when we actually need to wait.
-      struct timespec now{};
-      bool have_now = false;
+      // Lazily compute loop_deadline_ns only when we actually need to wait.
       if (timeout_ms > 0) {
-        now = cv_.get_now();
-        have_now = true;
+        if (!have_now) {
+          now = cv_.now_ns();
+          have_now = true;
+        }
         if (!has_loop_deadline) {
-          loop_deadline = cv_.timespec_add_ms(now, timeout_ms);
+          loop_deadline_ns = cv_.add_ms_ns(now, static_cast<uint32_t>(timeout_ms));
           has_loop_deadline = true;
-        } else if (cv_.timespec_ge(now, loop_deadline)) {
+        } else if (now >= loop_deadline_ns) {
           return 0;
         }
       }
 
       // Compute earliest wake time: min(loop deadline, earliest per-event deadline).
       bool has_wake_time = has_loop_deadline;
-      struct timespec wake_time = has_loop_deadline ? loop_deadline : timespec{};
+      uint64_t wake_ns = has_loop_deadline ? loop_deadline_ns : 0u;
       if (deadline_count_ > 0) {
-        for (EventSource *s = sources_head_; s != nullptr; s = s->poll_next_) {
-          if (s->has_deadline_ &&
-              (!has_wake_time || cv_.timespec_ge(wake_time, s->deadline_))) {
-            wake_time = s->deadline_;
+        for (EventSource *s = deadline_head_; s != nullptr; s = s->poll_next_) {
+          if ((s->poll_flags_ & EventSource::kFlagHasDeadline) != 0u &&
+              (!has_wake_time || s->deadline_ns_ < wake_ns)) {
+            wake_ns = s->deadline_ns_;
             has_wake_time = true;
           }
         }
@@ -307,15 +339,12 @@ class EventPoll {
         --waiters_;
       } else {
         // Wait until the earliest deadline.
-        if (!have_now) {
-          now = cv_.get_now();
+        if (have_now && now >= wake_ns) {
+          continue;
         }
-        if (cv_.timespec_ge(now, wake_time)) continue;
-        uint32_t remaining_ms = cv_.timespec_diff_ms(now, wake_time);
-        if (remaining_ms == 0) remaining_ms = 1;
         ++waiters_;
         signaled_ = false;
-        cv_.wait_for(mu_, remaining_ms, wake_pred);
+        cv_.wait_until_ns(mu_, wake_ns, wake_pred);
         --waiters_;
       }
 
@@ -326,8 +355,59 @@ class EventPoll {
     }
   }
 
-  void LinkSource(EventSource *s) {
-    if (s->in_poll_list_) return;
+  void LinkSource(EventSource *s, bool in_deadline_list) {
+    if ((s->poll_flags_ & EventSource::kFlagInPollList) != 0u) return;
+    EventSource *&head = in_deadline_list ? deadline_head_ : sources_head_;
+    EventSource *&tail = in_deadline_list ? deadline_tail_ : sources_tail_;
+    s->poll_prev_ = tail;
+    s->poll_next_ = nullptr;
+    if (tail) {
+      tail->poll_next_ = s;
+    } else {
+      head = s;
+    }
+    tail = s;
+    s->poll_flags_ |= EventSource::kFlagInPollList;
+    if (in_deadline_list) {
+      s->poll_flags_ |= EventSource::kFlagInDeadlineList;
+    }
+    ++source_count_;
+  }
+
+  void UnlinkSource(EventSource *s) {
+    if ((s->poll_flags_ & EventSource::kFlagInPollList) == 0u) return;
+    const bool in_deadline_list = (s->poll_flags_ & EventSource::kFlagInDeadlineList) != 0u;
+    EventSource *&head = in_deadline_list ? deadline_head_ : sources_head_;
+    EventSource *&tail = in_deadline_list ? deadline_tail_ : sources_tail_;
+    if (s->poll_prev_) {
+      s->poll_prev_->poll_next_ = s->poll_next_;
+    } else {
+      head = s->poll_next_;
+    }
+    if (s->poll_next_) {
+      s->poll_next_->poll_prev_ = s->poll_prev_;
+    } else {
+      tail = s->poll_prev_;
+    }
+    s->poll_prev_ = nullptr;
+    s->poll_next_ = nullptr;
+    s->poll_flags_ &= static_cast<uint8_t>(
+        ~(EventSource::kFlagInPollList | EventSource::kFlagInDeadlineList));
+    --source_count_;
+  }
+
+  void MoveToPlainListLocked(EventSource *s) {
+    if ((s->poll_flags_ & EventSource::kFlagInDeadlineList) == 0u) return;
+    if (s->poll_prev_) {
+      s->poll_prev_->poll_next_ = s->poll_next_;
+    } else {
+      deadline_head_ = s->poll_next_;
+    }
+    if (s->poll_next_) {
+      s->poll_next_->poll_prev_ = s->poll_prev_;
+    } else {
+      deadline_tail_ = s->poll_prev_;
+    }
     s->poll_prev_ = sources_tail_;
     s->poll_next_ = nullptr;
     if (sources_tail_) {
@@ -336,26 +416,7 @@ class EventPoll {
       sources_head_ = s;
     }
     sources_tail_ = s;
-    s->in_poll_list_ = true;
-    ++source_count_;
-  }
-
-  void UnlinkSource(EventSource *s) {
-    if (!s->in_poll_list_) return;
-    if (s->poll_prev_) {
-      s->poll_prev_->poll_next_ = s->poll_next_;
-    } else {
-      sources_head_ = s->poll_next_;
-    }
-    if (s->poll_next_) {
-      s->poll_next_->poll_prev_ = s->poll_prev_;
-    } else {
-      sources_tail_ = s->poll_prev_;
-    }
-    s->poll_prev_ = nullptr;
-    s->poll_next_ = nullptr;
-    s->in_poll_list_ = false;
-    --source_count_;
+    s->poll_flags_ &= static_cast<uint8_t>(~EventSource::kFlagInDeadlineList);
   }
 
   void EnqueueReadyLocked(EventSource *s) {
@@ -383,7 +444,11 @@ class EventPoll {
     }
     s->ready_prev_ = nullptr;
     s->ready_next_ = nullptr;
+#if UEVENT_TSAN_ENABLED
+    s->clear_in_ready_queue_seq_cst();
+#else
     s->set_in_ready_queue(false);
+#endif
     if (ready_count_ > 0) --ready_count_;
     return s;
   }
@@ -407,12 +472,12 @@ class EventPoll {
   }
 
   void ClearTimeoutStateLocked(EventSource *s) {
-    if (s->has_deadline_) {
-      s->has_deadline_ = false;
+    if ((s->poll_flags_ & EventSource::kFlagHasDeadline) != 0u) {
+      s->poll_flags_ &= static_cast<uint8_t>(~EventSource::kFlagHasDeadline);
       if (deadline_count_ > 0) --deadline_count_;
     }
-    if (s->timeout_fired_) {
-      s->timeout_fired_ = false;
+    if ((s->poll_flags_ & EventSource::kFlagTimeoutFired) != 0u) {
+      s->poll_flags_ &= static_cast<uint8_t>(~EventSource::kFlagTimeoutFired);
       if (timeout_fired_count_ > 0) --timeout_fired_count_;
     }
   }
@@ -421,6 +486,8 @@ class EventPoll {
   base::ConditionVariable cv_;
   EventSource *sources_head_{nullptr};
   EventSource *sources_tail_{nullptr};
+  EventSource *deadline_head_{nullptr};
+  EventSource *deadline_tail_{nullptr};
   size_t source_count_{0};
   EventSource *ready_head_{nullptr};
   EventSource *ready_tail_{nullptr};

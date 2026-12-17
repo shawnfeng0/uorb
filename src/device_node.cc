@@ -20,6 +20,13 @@ static_assert(sizeof(uorb::DeviceNode) % alignof(std::atomic<uint32_t>) == 0u,
               "trailing ring buffer must be 4-byte aligned for atomic word access");
 static_assert(alignof(uorb::DeviceNode) >= alignof(std::atomic<uint32_t>),
               "DeviceNode alignment must preserve 4-byte alignment for trailing ring buffer");
+#if UORB_ENABLE_PUBLISH_TIMESTAMP
+static_assert(sizeof(uorb::DeviceNode) <= (UINTPTR_MAX > 0xFFFFFFFFu ? 40u : 28u),
+              "DeviceNode size regression with timestamps enabled");
+#else
+static_assert(sizeof(uorb::DeviceNode) <= (UINTPTR_MAX > 0xFFFFFFFFu ? 32u : 20u),
+              "DeviceNode size regression with timestamps disabled");
+#endif
 
 #if defined(__SANITIZE_THREAD__)
 #define UORB_TSAN_ENABLED 1
@@ -337,7 +344,7 @@ orb_err uorb::DeviceNode::Publish(const void *data) {
 }
 
 bool uorb::DeviceNode::RegisterWaiter(detail::WaiterEntry *entry) {
-  if (!entry || !entry->source) {
+  if (!entry) {
     return false;
   }
 
@@ -414,7 +421,7 @@ void uorb::DeviceNode::NotifyWaiters() {
     auto *head = reinterpret_cast<detail::WaiterEntry *>(old & ~kWaitArmedBit);
     for (auto *c = head; c != nullptr; c = c->next) {
       if (c->signaled.exchange(1u, std::memory_order_seq_cst) == 0u) {
-        c->source->notify_waiters();
+        c->notify_waiters();
       }
     }
   }

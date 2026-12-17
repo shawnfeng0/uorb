@@ -166,8 +166,8 @@ class AsyncDispatcher {
 
     using MsgType = typename msg::TypeMap<meta>::type;
     using Callable = typename std::decay<Callback>::type;
-    auto *entry = new (std::nothrow)
-        TypedEntry<MsgType, Callable>(sub, source, policy, std::forward<Callback>(cb));
+    auto *entry = detail::New<TypedEntry<MsgType, Callable>>(
+        sub, source, policy, std::forward<Callback>(cb));
     if (!entry) {
       orb_sub_destroy(&sub);
       return kInvalidToken;
@@ -217,7 +217,7 @@ class AsyncDispatcher {
     }
 
     using Callable = typename std::decay<Callback>::type;
-    auto *entry = new (std::nothrow) TimerEntry<Callable>(source, std::forward<Callback>(cb));
+    auto *entry = detail::New<TimerEntry<Callable>>(source, std::forward<Callback>(cb));
     if (!entry) {
       uevent_source_destroy(&source);
       return kInvalidToken;

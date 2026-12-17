@@ -5,9 +5,18 @@
 
 #include <uevent/uevent.h>
 
+#include <atomic>
 #include <new>
 
 #include "event_poll.h"
+#include "uevent_base/allocator.h"
+
+namespace uevent {
+namespace base {
+std::atomic<uevent_alloc_fn> Allocator::alloc_fn_{nullptr};
+std::atomic<uevent_free_fn> Allocator::free_fn_{nullptr};
+}  // namespace base
+}  // namespace uevent
 
 namespace {
 
@@ -61,17 +70,17 @@ class CEventSource final : public uevent::EventSource {
 class ManualEventSource final : public uevent::EventSource {
  public:
   bool is_ready() const override {
-    return ready_.load(std::memory_order_acquire);
+    return ready_.load(std::memory_order_seq_cst);
   }
 
   bool Trigger() override {
-    ready_.store(true, std::memory_order_release);
+    ready_.store(true, std::memory_order_seq_cst);
     notify_waiters();
     return true;
   }
 
   bool Reset() override {
-    ready_.store(false, std::memory_order_release);
+    ready_.store(false, std::memory_order_seq_cst);
     return true;
   }
 
@@ -115,13 +124,17 @@ const char *uevent_strerror(uevent_err err) {
   }
 }
 
+uevent_err uevent_set_allocator(uevent_alloc_fn alloc_fn, uevent_free_fn free_fn) {
+  return uevent::base::Allocator::Set(alloc_fn, free_fn);
+}
+
 uevent_err uevent_create(uevent_t *ev) {
   static_assert(sizeof(uevent_t) == sizeof(void *),
                 "uevent_t must have same layout as void* for handle wrapper safety");
   if (!ev) {
     return UEVENT_ERR_INVALID;
   }
-  auto *poll = new (std::nothrow) uevent::EventPoll();
+  auto *poll = uevent::base::Allocator::New<uevent::EventPoll>();
   if (!poll) {
     return UEVENT_ERR_NO_MEM;
   }
@@ -132,7 +145,7 @@ uevent_err uevent_create(uevent_t *ev) {
 void uevent_destroy(uevent_t *ev) {
   if (!ev || !ev->_handle) return;
   auto *poll = reinterpret_cast<uevent::EventPoll *>(ev->_handle);
-  delete poll;
+  uevent::base::Allocator::Delete(poll);
   ev->_handle = nullptr;
 }
 
@@ -162,7 +175,8 @@ uevent_err uevent_source_create(uevent_source_t *src,
   if (!src || !ready_fn) {
     return UEVENT_ERR_INVALID;
   }
-  auto *source = new (std::nothrow) CEventSource(ready_fn, register_fn, unregister_fn, ctx_destroy_fn, ctx);
+  auto *source = uevent::base::Allocator::New<CEventSource>(
+      ready_fn, register_fn, unregister_fn, ctx_destroy_fn, ctx);
   if (!source) {
     return UEVENT_ERR_NO_MEM;
   }
@@ -175,7 +189,7 @@ void uevent_source_destroy(uevent_source_t *src) {
   if (!src || !src->_handle) return;
   auto *es = reinterpret_cast<uevent::EventSource *>(src->_handle);
   if (es->is_owned_by_uevent()) {
-    delete es;
+    uevent::base::Allocator::Delete(es);
   }
   src->_handle = nullptr;
   src->data.u64 = 0;
@@ -213,7 +227,7 @@ uevent_err uevent_manual_source_create(uevent_source_t *src) {
   if (!src) {
     return UEVENT_ERR_INVALID;
   }
-  auto *source = new (std::nothrow) ManualEventSource();
+  auto *source = uevent::base::Allocator::New<ManualEventSource>();
   if (!source) {
     return UEVENT_ERR_NO_MEM;
   }
@@ -246,7 +260,7 @@ uevent_err uevent_timer_source_create(uevent_source_t *src, uint32_t period_ms, 
   if (!src || period_ms == 0) {
     return UEVENT_ERR_INVALID;
   }
-  auto *source = new (std::nothrow) TimerEventSource(period_ms, periodic);
+  auto *source = uevent::base::Allocator::New<TimerEventSource>(period_ms, periodic);
   if (!source) {
     return UEVENT_ERR_NO_MEM;
   }

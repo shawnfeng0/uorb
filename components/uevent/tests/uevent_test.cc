@@ -9,7 +9,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <thread>
+#include <vector>
 
 // ---- uevent_create / uevent_destroy ----
 
@@ -1153,4 +1155,262 @@ TEST(UeventTest, TimerSourceOneShotAndPeriodic) {
   ASSERT_EQ(uevent_remove(&base, &periodic), 0);
   uevent_source_destroy(&periodic);
   uevent_destroy(&base);
+}
+
+// ---- Striped notify_waiters() vs ClearWakeup() concurrency stress ----
+
+TEST(UeventTest, StripedNotifyConcurrentClearWakeupStress) {
+  constexpr int kBases = 4;
+  constexpr int kSourcesPerBase = 4;
+  constexpr int kRounds = 150;
+
+  uevent_t bases[kBases];
+  for (int b = 0; b < kBases; ++b) {
+    bases[b] = UEVENT_INITIALIZER;
+    ASSERT_EQ(uevent_create(&bases[b]), UEVENT_OK);
+  }
+
+  uevent_source_t srcs[kBases][kSourcesPerBase];
+  for (int b = 0; b < kBases; ++b) {
+    for (int s = 0; s < kSourcesPerBase; ++s) {
+      srcs[b][s] = UEVENT_SOURCE_INITIALIZER;
+      ASSERT_EQ(uevent_manual_source_create(&srcs[b][s]), UEVENT_OK);
+    }
+  }
+
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> notifiers;
+  notifiers.reserve(kBases);
+  for (int b = 0; b < kBases; ++b) {
+    notifiers.emplace_back([&, b]() {
+      while (!stop.load(std::memory_order_acquire)) {
+        for (int s = 0; s < kSourcesPerBase; ++s) {
+          ASSERT_EQ(uevent_manual_source_trigger(&srcs[b][s]), UEVENT_OK);
+          uevent_source_notify(&srcs[b][s]);
+          ASSERT_EQ(uevent_manual_source_reset(&srcs[b][s]), UEVENT_OK);
+        }
+      }
+    });
+  }
+
+  std::vector<std::thread> managers;
+  managers.reserve(kBases);
+  for (int b = 0; b < kBases; ++b) {
+    managers.emplace_back([&, b]() {
+      uevent_source_t ready[kSourcesPerBase] = {};
+      for (int r = 0; r < kRounds; ++r) {
+        for (int s = 0; s < kSourcesPerBase; ++s) {
+          ASSERT_EQ(uevent_add(&bases[b], &srcs[b][s], 0), UEVENT_OK);
+        }
+        const int n = uevent_loop(&bases[b], ready, kSourcesPerBase, 1);
+        ASSERT_GE(n, 0);
+        for (int s = 0; s < kSourcesPerBase; ++s) {
+          ASSERT_EQ(uevent_remove(&bases[b], &srcs[b][s]), UEVENT_OK);
+        }
+      }
+    });
+  }
+
+  for (auto &t : managers) {
+    t.join();
+  }
+  stop.store(true, std::memory_order_release);
+  for (auto &t : notifiers) {
+    t.join();
+  }
+
+  for (int b = 0; b < kBases; ++b) {
+    for (int s = 0; s < kSourcesPerBase; ++s) {
+      uevent_source_destroy(&srcs[b][s]);
+    }
+    uevent_destroy(&bases[b]);
+  }
+}
+
+// ---- Deadline list partition with many plain sources ----
+
+TEST(UeventTest, DeadlineListPartitionWithManyPlainSources) {
+  constexpr int kPlainCount = 64;
+
+  uevent_t base = UEVENT_INITIALIZER;
+  ASSERT_EQ(uevent_create(&base), UEVENT_OK);
+
+  uevent_source_t plain[kPlainCount];
+  for (int i = 0; i < kPlainCount; ++i) {
+    plain[i] = UEVENT_SOURCE_INITIALIZER;
+    ASSERT_EQ(uevent_manual_source_create(&plain[i]), UEVENT_OK);
+    plain[i].data.u32 = static_cast<uint32_t>(100 + i);
+    ASSERT_EQ(uevent_add(&base, &plain[i], 0), UEVENT_OK);
+  }
+
+  uevent_source_t oneshot1 = UEVENT_SOURCE_INITIALIZER;
+  uevent_source_t oneshot2 = UEVENT_SOURCE_INITIALIZER;
+  uevent_source_t periodic = UEVENT_SOURCE_INITIALIZER;
+  ASSERT_EQ(uevent_timer_source_create(&oneshot1, 15, false), UEVENT_OK);
+  ASSERT_EQ(uevent_timer_source_create(&oneshot2, 20, false), UEVENT_OK);
+  ASSERT_EQ(uevent_timer_source_create(&periodic, 35, true), UEVENT_OK);
+  oneshot1.data.u32 = 1001U;
+  oneshot2.data.u32 = 1002U;
+  periodic.data.u32 = 1003U;
+
+  struct CustomCtx {
+    std::atomic<bool> ready{false};
+  } custom_ctx;
+  auto custom_ready = [](void *p) -> bool {
+    return static_cast<CustomCtx *>(p)->ready.load(std::memory_order_acquire);
+  };
+  uevent_source_t custom = UEVENT_SOURCE_INITIALIZER;
+  ASSERT_EQ(uevent_source_create(&custom, custom_ready, nullptr, nullptr, nullptr, &custom_ctx),
+            UEVENT_OK);
+  custom.data.u32 = 1004U;
+
+  ASSERT_EQ(uevent_add(&base, &oneshot1, 0), UEVENT_OK);
+  ASSERT_EQ(uevent_add(&base, &oneshot2, 0), UEVENT_OK);
+  ASSERT_EQ(uevent_add(&base, &periodic, 0), UEVENT_OK);
+  ASSERT_EQ(uevent_add(&base, &custom, 25), UEVENT_OK);
+
+  // Trigger 2 plain sources as well while deadline sources are active.
+  ASSERT_EQ(uevent_manual_source_trigger(&plain[0]), UEVENT_OK);
+  ASSERT_EQ(uevent_manual_source_trigger(&plain[63]), UEVENT_OK);
+
+  // Wait long enough that all three non-periodic timeouts expire together,
+  // then drain with max_ready = 1 so partial timeout_fired_ drain runs cleanly.
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+  int oneshot1_hits = 0;
+  int oneshot2_hits = 0;
+  int custom_hits = 0;
+  int periodic_hits = 0;
+  int plain0_hits = 0;
+  int plain63_hits = 0;
+
+  for (int iter = 0;
+       iter < 32 &&
+       (oneshot1_hits == 0 || oneshot2_hits == 0 || custom_hits == 0 ||
+        periodic_hits < 2 || plain0_hits == 0 || plain63_hits == 0);
+       ++iter) {
+    uevent_source_t ready[1] = {UEVENT_SOURCE_INITIALIZER};
+    const int n = uevent_loop(&base, ready, 1, 200);
+    ASSERT_EQ(n, 1);
+    if (ready[0]._handle == oneshot1._handle) {
+      ASSERT_EQ(ready[0].data.u32, 1001U);
+      ++oneshot1_hits;
+    } else if (ready[0]._handle == oneshot2._handle) {
+      ASSERT_EQ(ready[0].data.u32, 1002U);
+      ++oneshot2_hits;
+    } else if (ready[0]._handle == periodic._handle) {
+      ASSERT_EQ(ready[0].data.u32, 1003U);
+      ++periodic_hits;
+    } else if (ready[0]._handle == custom._handle) {
+      ASSERT_EQ(ready[0].data.u32, 1004U);
+      ++custom_hits;
+    } else if (ready[0]._handle == plain[0]._handle) {
+      ASSERT_EQ(ready[0].data.u32, 100U);
+      ++plain0_hits;
+      ASSERT_EQ(uevent_manual_source_reset(&plain[0]), UEVENT_OK);
+    } else if (ready[0]._handle == plain[63]._handle) {
+      ASSERT_EQ(ready[0].data.u32, 163U);
+      ++plain63_hits;
+      ASSERT_EQ(uevent_manual_source_reset(&plain[63]), UEVENT_OK);
+    }
+  }
+
+  ASSERT_EQ(oneshot1_hits, 1);
+  ASSERT_EQ(oneshot2_hits, 1);
+  ASSERT_GE(custom_hits, 1);
+  ASSERT_GE(periodic_hits, 2);
+  ASSERT_EQ(plain0_hits, 1);
+  ASSERT_EQ(plain63_hits, 1);
+
+  // Stop periodic timer, verify one-shot timers do not re-fire, and verify
+  // the expired custom source (now in sources_head_) still delivers notifications.
+  ASSERT_EQ(uevent_remove(&base, &periodic), UEVENT_OK);
+  uevent_source_destroy(&periodic);
+
+  uevent_source_t drain_ready[4] = {};
+  while (uevent_loop(&base, drain_ready, 4, 0) > 0) {
+  }
+
+  uevent_source_t idle_ready[2] = {};
+  ASSERT_EQ(uevent_loop(&base, idle_ready, 2, 35), 0);
+
+  custom_ctx.ready.store(true, std::memory_order_release);
+  uevent_source_notify(&custom);
+  uevent_source_t custom_ready_out[1] = {UEVENT_SOURCE_INITIALIZER};
+  ASSERT_EQ(uevent_loop(&base, custom_ready_out, 1, 100), 1);
+  ASSERT_EQ(custom_ready_out[0]._handle, custom._handle);
+  ASSERT_EQ(custom_ready_out[0].data.u32, 1004U);
+
+  ASSERT_EQ(uevent_remove(&base, &oneshot1), UEVENT_OK);
+  ASSERT_EQ(uevent_remove(&base, &oneshot2), UEVENT_OK);
+  ASSERT_EQ(uevent_remove(&base, &custom), UEVENT_OK);
+  uevent_source_destroy(&oneshot1);
+  uevent_source_destroy(&oneshot2);
+  uevent_source_destroy(&custom);
+
+  for (int i = 0; i < kPlainCount; ++i) {
+    ASSERT_EQ(uevent_remove(&base, &plain[i]), UEVENT_OK);
+    uevent_source_destroy(&plain[i]);
+  }
+  uevent_destroy(&base);
+}
+
+// ---- Custom allocator hooks for uevent objects ----
+
+TEST(UeventTest, CustomAllocatorCoversAllUeventObjects) {
+  struct RestoreGuard {
+    ~RestoreGuard() { (void)uevent_set_allocator(nullptr, nullptr); }
+  } restore_guard;
+
+  auto dummy_alloc = [](size_t n) -> void * { return std::malloc(n); };
+  auto dummy_free = [](void *p) { std::free(p); };
+  ASSERT_EQ(uevent_set_allocator(dummy_alloc, nullptr), UEVENT_ERR_INVALID);
+  ASSERT_EQ(uevent_set_allocator(nullptr, dummy_free), UEVENT_ERR_INVALID);
+
+  static std::atomic<int> alloc_calls{0};
+  static std::atomic<int> free_calls{0};
+  alloc_calls.store(0);
+  free_calls.store(0);
+
+  ASSERT_EQ(uevent_set_allocator(
+                [](size_t n) -> void * {
+                  alloc_calls.fetch_add(1, std::memory_order_relaxed);
+                  return std::malloc(n);
+                },
+                [](void *p) {
+                  free_calls.fetch_add(1, std::memory_order_relaxed);
+                  std::free(p);
+                }),
+            UEVENT_OK);
+
+  uevent_t base = UEVENT_INITIALIZER;
+  uevent_source_t custom = UEVENT_SOURCE_INITIALIZER;
+  uevent_source_t manual = UEVENT_SOURCE_INITIALIZER;
+  uevent_source_t timer = UEVENT_SOURCE_INITIALIZER;
+
+  auto ready_fn = [](void *) -> bool { return false; };
+  ASSERT_EQ(uevent_create(&base), UEVENT_OK);
+  ASSERT_EQ(uevent_source_create(&custom, ready_fn, nullptr, nullptr, nullptr, nullptr),
+            UEVENT_OK);
+  ASSERT_EQ(uevent_manual_source_create(&manual), UEVENT_OK);
+  ASSERT_EQ(uevent_timer_source_create(&timer, 50, false), UEVENT_OK);
+
+  ASSERT_EQ(alloc_calls.load(), 4);
+  ASSERT_EQ(free_calls.load(), 0);
+
+  ASSERT_EQ(uevent_add(&base, &custom, 0), UEVENT_OK);
+  ASSERT_EQ(uevent_add(&base, &manual, 0), UEVENT_OK);
+  ASSERT_EQ(uevent_add(&base, &timer, 0), UEVENT_OK);
+
+  ASSERT_EQ(uevent_remove(&base, &custom), UEVENT_OK);
+  ASSERT_EQ(uevent_remove(&base, &manual), UEVENT_OK);
+  ASSERT_EQ(uevent_remove(&base, &timer), UEVENT_OK);
+
+  uevent_source_destroy(&custom);
+  uevent_source_destroy(&manual);
+  uevent_source_destroy(&timer);
+  uevent_destroy(&base);
+
+  ASSERT_EQ(alloc_calls.load(), 4);
+  ASSERT_EQ(free_calls.load(), 4);
 }

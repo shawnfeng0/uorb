@@ -9,12 +9,14 @@
 
 #include <cstring>
 
+#include "base/mutex.h"
+
 namespace uorb {
 constexpr EventLoop::Token EventLoop::kInvalidToken;
 constexpr AsyncDispatcher::Token AsyncDispatcher::kInvalidToken;
 
 AsyncDispatcher::AsyncDispatcher() {
-  pthread_mutex_init(&mu_, nullptr);
+  base::InitMutexPI(&mu_, true);
   pthread_cond_init(&done_cv_, nullptr);
   uevent_create(&base_);
 }
@@ -213,7 +215,7 @@ AsyncDispatcher::Token AsyncDispatcher::RegisterEntry(EntryBase *entry) {
     } else {
       uevent_source_destroy(&entry->source);
     }
-    delete entry;
+    detail::Delete(entry);
     return kInvalidToken;
   }
   pthread_mutex_unlock(&mu_);
@@ -334,7 +336,7 @@ void AsyncDispatcher::DestroyEntry(EntryBase *entry) {
   } else {
     uevent_source_destroy(&entry->source);
   }
-  delete entry;
+  detail::Delete(entry);
 }
 
 }  // namespace uorb

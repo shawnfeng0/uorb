@@ -10,7 +10,7 @@
 #include "base/intrusive_list/forward_list.h"
 
 #ifndef UORB_ENABLE_PUBLISH_TIMESTAMP
-#define UORB_ENABLE_PUBLISH_TIMESTAMP 1
+#define UORB_ENABLE_PUBLISH_TIMESTAMP 0
 #endif
 
 namespace uORBTest {
@@ -20,14 +20,15 @@ class UnitTest;
 namespace uorb {
 namespace detail {
 
-// Intrusive waiter entry linking a uORB subscriber's uevent::EventSource into
-// DeviceNode's striped publish notification list (zero heap allocation, O(1) add/remove).
-struct WaiterEntry {
-  uevent::EventSource *source{nullptr};
-  WaiterEntry *prev{nullptr};
-  WaiterEntry *next{nullptr};
+// Intrusive waiter entry inheriting uevent::EventSource so a subscriber embeds
+// both its EventSource and DeviceNode waiter node with zero extra pointers or
+// heap allocations.
+struct WaiterEntry : public uevent::EventSource {
   std::atomic<uint8_t> signaled{0};
   uint8_t attached{0};
+  WaiterEntry *prev{nullptr};
+  WaiterEntry *next{nullptr};
+  ~WaiterEntry() override = default;
 };
 static_assert(alignof(WaiterEntry) >= 2u,
               "WaiterEntry must be at least 2-byte aligned for ARMED bit tagging");
@@ -213,12 +214,13 @@ class DeviceNode {
   void NotifyWaiters();
 
   // Lock ordering:
-  //   g_wait_stripes[] (PI) -> EventSource::notify_mu_ (PI) -> EventPoll::mu_ (strict DAG; no user code)
+  //   g_wait_stripes[] (PI) -> g_notify_stripes[] (PI) -> EventPoll::mu_ (strict DAG; no user code)
   //   Publish() / Copy() / RearmWaiter() -> 100% lock-free (0 B per-slot metadata; 0 runtime allocations)
   // Trailing ring buffer is allocated contiguously immediately after DeviceNode (offset == sizeof(DeviceNode)):
   //   - queue_size == 1 (STATE_PP): 2 * SlotStride(o_size) ping-pong slots; ctrl_=[30b gen | WRITING | active_idx]
   //   - queue_size >= 2 (Queue): queue_size * SlotStride(o_size) ring slots; ctrl_=[31b commit_gen | WRITING]
-  // Size: 40 B (x86_64) / 28 B (32-bit) with timestamps, or 32 B / 20 B with UORB_ENABLE_PUBLISH_TIMESTAMP=0.
+  // Size: 32 B (x86_64) / 20 B (32-bit) with UORB_ENABLE_PUBLISH_TIMESTAMP=0 (default),
+  //       or 40 B / 28 B with -DUORB_ENABLE_PUBLISH_TIMESTAMP=1.
   const orb_metadata &meta_; /**< object metadata information */
 #if UORB_ENABLE_PUBLISH_TIMESTAMP && (UINTPTR_MAX > 0xFFFFFFFFu)
   std::atomic<uint64_t> last_publish_time_us_{0}; /**< monotonic timestamp of last Publish() */

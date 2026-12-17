@@ -3,9 +3,12 @@
 //
 #pragma once
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <time.h>
+
+#include <limits>
 
 #include "uevent_base/mutex.h"
 
@@ -16,6 +19,9 @@ class ConditionVariableTest;
 
 class ConditionVariable {
  public:
+  static constexpr uint64_t kNSecPerSec = 1000000000ULL;
+  static constexpr uint64_t kNSecPerMs = 1000000ULL;
+
   ConditionVariable(const ConditionVariable &) = delete;
   ConditionVariable(ConditionVariable &&) = delete;
   ConditionVariable &operator=(const ConditionVariable &) = delete;
@@ -63,36 +69,84 @@ class ConditionVariable {
     while (!p()) wait(lock);
   }
 
-  bool wait_for(Mutex &lock, uint32_t time_ms) {  // NOLINT
+  bool wait_until_ns(Mutex &lock, uint64_t deadline_ns) {  // NOLINT
 #ifdef __APPLE__
-    struct timespec rel_ts = {.tv_sec = time_ms / 1000,
-                              .tv_nsec = (time_ms % 1000) * 1000000};
-    return pthread_cond_timedwait_relative_np(&cond_, lock.native_handle(),
-                                               &rel_ts) == 0;
+    const uint64_t now = now_ns();
+    if (now >= deadline_ns) {
+      return false;
+    }
+    const struct timespec rel_ts = ns_to_timespec(deadline_ns - now);
+    return pthread_cond_timedwait_relative_np(&cond_, lock.native_handle(), &rel_ts) == 0;
 #else
-    struct timespec until_time = timespec_add_ms(get_now(), time_ms);
-    return pthread_cond_timedwait(&cond_, lock.native_handle(), &until_time) == 0;
+    const struct timespec abs_ts = ns_to_timespec(deadline_ns);
+    return pthread_cond_timedwait(&cond_, lock.native_handle(), &abs_ts) == 0;
 #endif
   }
 
   template <typename Predicate>
-  bool wait_for(Mutex &lock, uint32_t time_ms, Predicate p) {  // NOLINT
-    struct timespec deadline = timespec_add_ms(get_now(), time_ms);
+  bool wait_until_ns(Mutex &lock, uint64_t deadline_ns, Predicate p) {  // NOLINT
+#ifdef __APPLE__
     while (!p()) {
-      struct timespec now = get_now();
-      if (timespec_ge(now, deadline)) {
-        return p();
-      }
-      uint32_t remaining_ms = timespec_diff_ms(now, deadline);
-      if (remaining_ms == 0) remaining_ms = 1;
-      if (!wait_for(lock, remaining_ms)) {
+      if (!wait_until_ns(lock, deadline_ns)) {
         return p();
       }
     }
     return true;
+#else
+    const struct timespec abs_ts = ns_to_timespec(deadline_ns);
+    while (!p()) {
+      const int rc = pthread_cond_timedwait(&cond_, lock.native_handle(), &abs_ts);
+      if (rc != 0 && rc != EINTR) {
+        return p();
+      }
+    }
+    return true;
+#endif
+  }
+
+  bool wait_for(Mutex &lock, uint32_t time_ms) {  // NOLINT
+    return wait_until_ns(lock, add_ms_ns(now_ns(), time_ms));
+  }
+
+  template <typename Predicate>
+  bool wait_for(Mutex &lock, uint32_t time_ms, Predicate p) {  // NOLINT
+    return wait_until_ns(lock, add_ms_ns(now_ns(), time_ms), p);
   }
 
   pthread_cond_t *native_handle() { return &cond_; }
+
+  // Utility: get current monotonic time in nanoseconds
+  static uint64_t now_ns() {
+    struct timespec ts{};
+    clock_gettime(kWhichClock, &ts);
+    if (ts.tv_sec < 0) {
+      return 0u;
+    }
+    return static_cast<uint64_t>(ts.tv_sec) * kNSecPerSec +
+           static_cast<uint64_t>(ts.tv_nsec);
+  }
+
+  // Utility: saturating addition of milliseconds to a nanosecond timestamp
+  static uint64_t add_ms_ns(uint64_t base_ns, uint32_t ms) {
+    const uint64_t delta = static_cast<uint64_t>(ms) * kNSecPerMs;
+    return (UINT64_MAX - base_ns < delta) ? UINT64_MAX : (base_ns + delta);
+  }
+
+  // Utility: split nanoseconds into clamped struct timespec
+  static struct timespec ns_to_timespec(uint64_t ns) {
+    struct timespec ts{};
+    const uint64_t sec = ns / kNSecPerSec;
+    const uint64_t nsec = ns % kNSecPerSec;
+    const uint64_t max_sec = static_cast<uint64_t>(std::numeric_limits<time_t>::max());
+    if (sec > max_sec) {
+      ts.tv_sec = std::numeric_limits<time_t>::max();
+      ts.tv_nsec = static_cast<long>(kNSecPerSec - 1ULL);
+    } else {
+      ts.tv_sec = static_cast<time_t>(sec);
+      ts.tv_nsec = static_cast<long>(nsec);
+    }
+    return ts;
+  }
 
   // Utility: get current monotonic time
   static struct timespec get_now() {
@@ -112,20 +166,6 @@ class ConditionVariable {
       result.tv_nsec %= kNSecPerS;
     }
     return result;
-  }
-
-  // Utility: compare two timespecs (a >= b)
-  static bool timespec_ge(const struct timespec &a, const struct timespec &b) {
-    if (a.tv_sec != b.tv_sec) return a.tv_sec > b.tv_sec;
-    return a.tv_nsec >= b.tv_nsec;
-  }
-
-  // Utility: difference in ms (b - a), clamped to uint32_t
-  static uint32_t timespec_diff_ms(const struct timespec &a, const struct timespec &b) {
-    int64_t diff_ns = (int64_t)(b.tv_sec - a.tv_sec) * 1000000000LL +
-                       (b.tv_nsec - a.tv_nsec);
-    if (diff_ns <= 0) return 0;
-    return (uint32_t)((diff_ns + 999999) / 1000000);
   }
 
  private:

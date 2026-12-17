@@ -214,12 +214,16 @@ ORB_DEFINE(topic_single, struct topic_single_s, 0, "", 1, ORB_DURABILITY_DURABLE
 EOF
 
 cat > "${TMPDIR}/topic_c_use.c" <<'EOF'
+#include <uevent/uevent.h>
 #include <uorb/uorb.h>
 struct topic_default_s { uint64_t ts; int32_t val; };
 struct topic_single_s { uint64_t ts; int32_t val; };
 ORB_DECLARE(topic_default, struct topic_default_s);
 ORB_DECLARE(topic_single, struct topic_single_s);
 uint16_t read_c_meta(void) {
+  uevent_alloc_fn a = NULL;
+  uevent_free_fn f = NULL;
+  (void)uevent_set_allocator(a, f);
   return ORB_ID(topic_default)->o_max_instances + ORB_ID(topic_single)->o_max_instances;
 }
 EOF
@@ -244,17 +248,17 @@ if arm-none-eabi-nm -u "${TMPDIR}/topic_def.o" "${TMPDIR}/topic_c_use.o" | grep 
 fi
 echo "[PASS] topic_def.o places orb_metadata + __orb_* strictly in .rodata (data=0, bss=20, no .init_array)."
 
-echo "=== [MCU Gate 4] Secondary libuorb.a (-DUORB_ENABLE_PUBLISH_TIMESTAMP=0) ==="
-UORB_NOTS_OBJS=()
+echo "=== [MCU Gate 4] Secondary libuorb.a (-DUORB_ENABLE_PUBLISH_TIMESTAMP=1) ==="
+UORB_TS_OBJS=()
 for src in "${UORB_SRCS[@]}"; do
-  obj="${TMPDIR}/nots_$(basename "${src}" .cc).o"
-  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -DUORB_ENABLE_PUBLISH_TIMESTAMP=0 -c "${src}" -o "${obj}"
-  UORB_NOTS_OBJS+=("${obj}")
+  obj="${TMPDIR}/ts1_$(basename "${src}" .cc).o"
+  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -DUORB_ENABLE_PUBLISH_TIMESTAMP=1 -c "${src}" -o "${obj}"
+  UORB_TS_OBJS+=("${obj}")
 done
-arm-none-eabi-ar rcs "${TMPDIR}/libuorb_nots.a" "${UORB_NOTS_OBJS[@]}"
-arm-none-eabi-size -B "${TMPDIR}/libuorb_nots.a" | awk 'NR>1 {t+=$1; d+=$2; b+=$3} END {printf "libuorb.a (TS=0): text=%d data=%d bss=%d text+data=%d\n", t, d, b, t+d}'
-if arm-none-eabi-nm -u "${UORB_NOTS_OBJS[@]}" | grep -E '(__atomic_.*_8|__cxa_guard_)'; then
-  echo "[FAIL] Forbidden symbol in Cortex-M3 TS=0 objects!" >&2
+arm-none-eabi-ar rcs "${TMPDIR}/libuorb_ts1.a" "${UORB_TS_OBJS[@]}"
+arm-none-eabi-size -B "${TMPDIR}/libuorb_ts1.a" | awk 'NR>1 {t+=$1; d+=$2; b+=$3} END {printf "libuorb.a (TS=1): text=%d data=%d bss=%d text+data=%d\n", t, d, b, t+d}'
+if arm-none-eabi-nm -u "${UORB_TS_OBJS[@]}" | grep -E '(__atomic_.*_8|__cxa_guard_)'; then
+  echo "[FAIL] Forbidden symbol in Cortex-M3 TS=1 objects!" >&2
   exit 1
 fi
-echo "[PASS] 0 __atomic_*_8 and 0 __cxa_guard_* symbols in Cortex-M3 TS=0 objects."
+echo "[PASS] 0 __atomic_*_8 and 0 __cxa_guard_* symbols in Cortex-M3 TS=1 objects."

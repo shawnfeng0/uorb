@@ -21,25 +21,23 @@ std::atomic<orb_free_fn> Allocator::free_fn_{nullptr};
 using namespace uorb;
 
 // ReceiverLocal: internal struct representing a uORB subscription.
-// Inherits uevent::EventSource directly so any subscriber handle can be added
-// to a uevent loop via orb_sub_event_source() with zero extra allocation
-// and zero synchronous user-callback hooks.
-struct ReceiverLocal final : public uevent::EventSource {
+// Inherits detail::WaiterEntry (which inherits uevent::EventSource) directly so
+// any subscriber handle embeds both its wait node and EventSource with zero extra
+// allocation, zero redundant back-pointers, and zero synchronous callback hooks.
+struct ReceiverLocal final : public detail::WaiterEntry {
   DeviceNode &dev;
   unsigned last_generation;
   std::atomic<bool> waiter_registered{false};
-  detail::WaiterEntry waiter_entry{};
 
   explicit ReceiverLocal(DeviceNode &device_node)
       : dev(device_node),
         last_generation(device_node.initial_generation()) {
-    waiter_entry.source = this;
     device_node.add_subscriber();
   }
 
   ~ReceiverLocal() override {
     if (waiter_registered.exchange(false, std::memory_order_acq_rel)) {
-      dev.UnregisterWaiter(&waiter_entry);
+      dev.UnregisterWaiter(this);
     }
     dev.remove_subscriber();
   }
@@ -50,7 +48,7 @@ struct ReceiverLocal final : public uevent::EventSource {
 
   void Rearm() override {
     if (waiter_registered.load(std::memory_order_acquire)) {
-      dev.RearmWaiter(&waiter_entry);
+      dev.RearmWaiter(this);
     }
   }
 
@@ -60,7 +58,7 @@ struct ReceiverLocal final : public uevent::EventSource {
       return err;
     }
     if (!waiter_registered.exchange(true, std::memory_order_acq_rel)) {
-      if (!dev.RegisterWaiter(&waiter_entry)) {
+      if (!dev.RegisterWaiter(this)) {
         waiter_registered.store(false, std::memory_order_release);
         ClearWakeup();
         return UEVENT_ERR_INVALID;
@@ -71,15 +69,15 @@ struct ReceiverLocal final : public uevent::EventSource {
 
   void OnRemoved() override {
     if (waiter_registered.exchange(false, std::memory_order_acq_rel)) {
-      dev.UnregisterWaiter(&waiter_entry);
+      dev.UnregisterWaiter(this);
     }
   }
 
   bool Copy(void *buffer) {
     const bool ok = dev.Copy(buffer, &last_generation);
     if (ok && waiter_registered.load(std::memory_order_acquire) &&
-        waiter_entry.signaled.load(std::memory_order_acquire) != 0u) {
-      dev.RearmWaiter(&waiter_entry);
+        signaled.load(std::memory_order_acquire) != 0u) {
+      dev.RearmWaiter(this);
       if (updates_available() > 0u) {
         notify_waiters();
       }
@@ -89,6 +87,9 @@ struct ReceiverLocal final : public uevent::EventSource {
 
   unsigned updates_available() const { return dev.updates_available(last_generation); }
 };
+
+static_assert(sizeof(ReceiverLocal) <= (UINTPTR_MAX > 0xFFFFFFFFu ? 104u : 64u),
+              "ReceiverLocal size regression");
 
 #ifndef UORB_GIT_TAG
 #define UORB_GIT_TAG "v0.0.0-0-unknown"
@@ -283,8 +284,19 @@ size_t orb_for_each_topic(orb_topic_visitor_fn visitor, void *ctx) {
 }
 
 orb_err orb_set_allocator(orb_alloc_fn alloc_fn, orb_free_fn free_fn) {
-  return base::Allocator::Set(alloc_fn, free_fn);
+  const orb_err err = base::Allocator::Set(alloc_fn, free_fn);
+  if (err == ORB_OK) {
+    (void)uevent_set_allocator(alloc_fn, free_fn);
+  }
+  return err;
 }
+
+namespace uorb {
+namespace detail {
+void *Alloc(size_t size) { return base::Allocator::Alloc(size); }
+void Free(void *ptr) { base::Allocator::Free(ptr); }
+}  // namespace detail
+}  // namespace uorb
 
 orb_err orb_topic_preallocate(const struct orb_metadata *meta, unsigned int instance) {
   if (!meta || instance >= ORB_MULTI_MAX_INSTANCES) {

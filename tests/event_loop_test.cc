@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -1121,6 +1122,86 @@ TEST(EventLoopTest, ConsumePoliciesSingleLatestOnlyAndDrainAll) {
 
   // Self-unsubscribing inside kDrainAll stops draining immediately after 1 call.
   EXPECT_EQ(self_unsub_calls, 1);
+}
+
+TEST(EventLoopTest, CustomAllocatorCoversEventLoopAndAsyncDispatcher) {
+  struct RestoreGuard {
+    ~RestoreGuard() { (void)orb_set_allocator(nullptr, nullptr); }
+  } restore_guard;
+
+  // Ensure the DeviceNode + ring buffer exist before counting begins so
+  // allocation/deallocation counts reflect EventLoop, AsyncDispatcher, and uevent.
+  ASSERT_EQ(orb_topic_preallocate(ORB_ID(orb_test), 0), ORB_OK);
+
+  static std::atomic<int> alloc_calls{0};
+  static std::atomic<int> free_calls{0};
+  alloc_calls.store(0);
+  free_calls.store(0);
+
+  ASSERT_EQ(orb_set_allocator(
+                [](size_t n) -> void * {
+                  alloc_calls.fetch_add(1, std::memory_order_relaxed);
+                  return std::malloc(n);
+                },
+                [](void *p) {
+                  free_calls.fetch_add(1, std::memory_order_relaxed);
+                  std::free(p);
+                }),
+            ORB_OK);
+
+  {
+    uorb::EventLoop loop;
+    ASSERT_TRUE(loop);
+    std::atomic<int> sub_hits{0};
+    std::atomic<int> timer_hits{0};
+    const auto sub_tok = loop.Subscribe<uorb::msg::orb_test>(
+        [&](const orb_test_s &) { sub_hits.fetch_add(1, std::memory_order_relaxed); });
+    const auto timer_tok = loop.AddTimer(
+        10, [&]() { timer_hits.fetch_add(1, std::memory_order_relaxed); }, false);
+    ASSERT_NE(sub_tok, uorb::EventLoop::kInvalidToken);
+    ASSERT_NE(timer_tok, uorb::EventLoop::kInvalidToken);
+
+    orb_test_s msg{};
+    msg.val = 77;
+    ASSERT_EQ(orb_pub_publish_once(ORB_ID(orb_test), &msg), ORB_OK);
+
+    for (int i = 0; i < 10 && (sub_hits.load() == 0 || timer_hits.load() == 0); ++i) {
+      ASSERT_GE(loop.RunOnce(50), 0);
+    }
+    ASSERT_GE(sub_hits.load(), 1);
+    ASSERT_EQ(timer_hits.load(), 1);
+  }
+
+  ASSERT_EQ(alloc_calls.load(), 5);
+  ASSERT_EQ(free_calls.load(), 5);
+
+  {
+    uorb::AsyncDispatcher dispatcher;
+    ASSERT_TRUE(dispatcher);
+    std::atomic<int> sub_hits{0};
+    std::atomic<int> timer_hits{0};
+    const auto sub_tok = dispatcher.Subscribe<uorb::msg::orb_test>(
+        [&](const orb_test_s &) { sub_hits.fetch_add(1, std::memory_order_relaxed); });
+    const auto timer_tok = dispatcher.AddTimer(
+        10, [&]() { timer_hits.fetch_add(1, std::memory_order_relaxed); }, false);
+    ASSERT_NE(sub_tok, uorb::AsyncDispatcher::kInvalidToken);
+    ASSERT_NE(timer_tok, uorb::AsyncDispatcher::kInvalidToken);
+    ASSERT_TRUE(dispatcher.Start());
+
+    orb_test_s msg{};
+    msg.val = 88;
+    ASSERT_EQ(orb_pub_publish_once(ORB_ID(orb_test), &msg), ORB_OK);
+
+    for (int i = 0; i < 50 && (sub_hits.load() == 0 || timer_hits.load() == 0); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    dispatcher.Stop();
+    ASSERT_GE(sub_hits.load(), 1);
+    ASSERT_EQ(timer_hits.load(), 1);
+  }
+
+  ASSERT_EQ(alloc_calls.load(), 10);
+  ASSERT_EQ(free_calls.load(), 10);
 }
 
 }  // namespace uORBTest

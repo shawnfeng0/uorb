@@ -46,7 +46,16 @@ class Allocator {
   static T *New(Args &&...args) {
     void *mem = Alloc(sizeof(T));
     if (!mem) return nullptr;
+#if defined(__cpp_exceptions)
+    try {
+      return new (mem) T(std::forward<Args>(args)...);
+    } catch (...) {
+      Free(mem);
+      throw;
+    }
+#else
     return new (mem) T(std::forward<Args>(args)...);
+#endif
   }
 
   template <typename T>

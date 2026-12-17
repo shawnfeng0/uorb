@@ -90,7 +90,7 @@ struct orb_status {
   bool has_untracked_publisher;   // Whether orb_pub_publish_once() has been used
 
   uint32_t latest_data_index;     // The latest data index
-  uint64_t last_publish_time_us;  // Monotonic timestamp [us] of the last Publish() (0 if never published)
+  uint64_t last_publish_time_us;  // Monotonic timestamp [us] of the last Publish() (0 if disabled or never published)
 };
 
 #ifdef __cplusplus
@@ -492,11 +492,13 @@ typedef void (*orb_free_fn)(void *ptr);
 
 /**
  * Install custom allocator hooks for all internal uORB allocations
- * (DeviceNode, ring buffers, and subscriber handles).
+ * (DeviceNode, ring buffers, subscriber handles, and EventLoop / AsyncDispatcher
+ * entries), and forward the same hooks to uevent_set_allocator().
  *
  * Must be called before creating handles (or after destroying all active
  * subscriber handles before restoring). Pass NULL for both to restore the
- * default allocator. Passing only one NULL returns ORB_ERR_INVALID.
+ * default allocator. Passing only one NULL returns ORB_ERR_INVALID. Callers that
+ * need a separate allocator for uevent may call uevent_set_allocator() afterwards.
  *
  * @param alloc_fn Allocation function (must return at least max_align_t alignment)
  * @param free_fn  Deallocation function
@@ -557,6 +559,11 @@ static inline orb_abstime_us orb_elapsed_time_us(const orb_abstime_us then) {
 }
 
 namespace uorb {
+
+namespace detail {
+void *Alloc(size_t size);
+void Free(void *ptr);
+}  // namespace detail
 
 /**
  * Type-safe C++ convenience wrapper around orb_pub_publish_once().
