@@ -58,8 +58,8 @@ A standalone generic event-multiplexing library with zero dependency on uORB and
 The publish/subscribe library built directly on `uevent::EventSource`. Spawns **zero implicit threads** and exposes **no raw synchronous publish callback hooks**.
 
 **Source files:**
-- `src/device_master.cc` - Topic registry & lookup
-- `src/device_node.cc` - Lock-free Try-CAS `Publish()` / `Copy()` via 32-bit `ctrl_` (`STATE_PP` + exact non-pow2 0 B/slot ring), loan buffer, cold `g_alloc_lock`, and striped `ARMED` edge waiter list
+- `src/device_master.cc` - Topic registry, lookup, and single contiguous `DeviceNode` + trailing ring buffer allocation (`CreateNodeLocked`)
+- `src/device_node.cc` - Lock-free Try-CAS `Publish()` / `Copy()` via 32-bit `ctrl_` (`STATE_PP` + exact non-pow2 0 B/slot inline trailing ring), lock-free CAS `Loan()` staging buffer, and striped `ARMED` edge waiter list (0 allocation locks)
 - `src/uorb.cc` - C API and `ReceiverLocal` (inherits `uevent::EventSource` directly)
 - `src/async_dispatcher.cc` - Non-template `uorb::AsyncDispatcher` implementation
 
@@ -76,9 +76,10 @@ The publish/subscribe library built directly on `uevent::EventSource`. Spawns **
 - `uevent` + POSIX `pthread`
 
 **Key features:**
-- Fully lock-free `Publish()` & `Copy()` via unified 32-bit `ctrl_` (`STATE_PP` 2-slot ping-pong for depth=1, exact non-pow2 `0 B/slot` ring for depth≥2, `memcpy` fast path in non-TSan builds, Try-CAS `WRITING_BIT` returning `ORB_ERR_BUSY` on concurrent write collision)
-- Stack-free `Loan` API and pluggable RTOS allocator (`orb_set_allocator`, `orb_topic_preallocate`)
-- Configurable priority-inheritance internal locks via `UORB_ENABLE_PI_MUTEX` (`1` on `__NuttX__`, opt-in `-DUORB_ENABLE_PI_MUTEX=1` on Linux `PREEMPT_RT`, fast `PTHREAD_MUTEX_INITIALIZER` by default on desktop POSIX) for global striped waiter locks, cold allocation lock, and `uevent`
+- Compact `DeviceNode` (`64 B` on x86_64 = 1 cache line / `52 B` on 32-bit MCU) with its trailing ring buffer allocated in a **single contiguous allocation** (`offset == sizeof(DeviceNode)`)
+- Fully lock-free `Publish()`, `Copy()`, `Loan()`, and `RearmWaiter()` via unified 32-bit `ctrl_` (`STATE_PP` 2-slot ping-pong for depth=1, exact non-pow2 `0 B/slot` ring for depth≥2, `memcpy` fast path in non-TSan builds, Try-CAS `WRITING_BIT` returning `ORB_ERR_BUSY` on concurrent write collision)
+- Stack-free `Loan` API (lock-free `loan_in_use_` CAS guarding lazy single-slot `loan_buffer_`) and pluggable RTOS allocator (`orb_set_allocator`, `orb_topic_preallocate`)
+- Configurable priority-inheritance internal locks via `UORB_ENABLE_PI_MUTEX` (`1` on `__NuttX__`, opt-in `-DUORB_ENABLE_PI_MUTEX=1` on Linux `PREEMPT_RT`, fast `PTHREAD_MUTEX_INITIALIZER` by default on desktop POSIX) for global striped waiter locks and `uevent`
 - Zero-allocation `orb_sub_event_source(sub)` borrowed `uevent_source_t` view
 - `EventLoop` (caller-driven, zero threads) and `AsyncDispatcher` (explicit background worker thread)
 

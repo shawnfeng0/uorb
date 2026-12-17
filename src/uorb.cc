@@ -316,11 +316,7 @@ orb_err orb_topic_preallocate(const struct orb_metadata *meta, unsigned int inst
   }
   auto &master = DeviceMaster::get_instance();
   DeviceNode *dev = nullptr;
-  const orb_err err = master.OpenDeviceNode(*meta, instance, &dev);
-  if (err != ORB_OK) {
-    return err;
-  }
-  return dev->EnsureBuffer() ? ORB_OK : ORB_ERR_NO_MEM;
+  return master.OpenDeviceNode(*meta, instance, &dev);
 }
 
 const char *orb_version(void) { return UORB_GIT_TAG; }

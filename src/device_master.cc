@@ -109,7 +109,11 @@ size_t uorb::DeviceMaster::ForEachTopic(orb_topic_visitor_fn visitor, void *ctx)
 
 uorb::DeviceNode *uorb::DeviceMaster::CreateNodeLocked(const orb_metadata &meta, uint8_t instance,
                                                        bool add_initial_publisher) {
-  void *raw = base::Allocator::Alloc(sizeof(DeviceNode));
+  const size_t total_bytes = DeviceNode::AllocationSize(meta);
+  if (total_bytes == 0u) {
+    return nullptr;
+  }
+  void *raw = base::Allocator::Alloc(total_bytes);
   if (!raw) {
     return nullptr;
   }

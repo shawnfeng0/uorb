@@ -47,9 +47,6 @@ class DeviceNode {
   // Publish data to this node (lock-free Try-CAS; returns ORB_ERR_BUSY on concurrent write collision).
   orb_err Publish(const void *data);
 
-  // Pre-allocate ring buffer storage so subsequent Publish() calls perform zero allocations.
-  bool EnsureBuffer();
-
   // Borrow / publish / discard a topic-owned message buffer for stack-free writes.
   orb_err Loan(void **out_msg);
   orb_err PublishLoaned(void *loaned_msg);
@@ -120,6 +117,20 @@ class DeviceNode {
   static constexpr uint8_t kFlagUntrackedSub = 1u << 1;
   static constexpr uint8_t kFlagUntrackedPub = 1u << 2;
 
+  static size_t AllocationSize(const struct orb_metadata &meta) {
+    const uint16_t q = (meta.o_queue_size == 0u) ? 1u : meta.o_queue_size;
+    const size_t slots = (q == 1u) ? 2u : static_cast<size_t>(q);
+    constexpr size_t kAlign = sizeof(uint32_t);
+    const size_t stride =
+        (meta.o_size == 0u)
+            ? kAlign
+            : ((static_cast<size_t>(meta.o_size) + kAlign - 1u) & ~(kAlign - 1u));
+    if (stride > (SIZE_MAX - sizeof(DeviceNode)) / slots) {
+      return 0u;
+    }
+    return sizeof(DeviceNode) + slots * stride;
+  }
+
   bool is_state_pp() const { return queue_size_ == 1u; }
 
   uint32_t physical_slots() const {
@@ -131,6 +142,14 @@ class DeviceNode {
     return (item_size_ == 0u)
                ? kAlign
                : ((static_cast<size_t>(item_size_) + kAlign - 1u) & ~(kAlign - 1u));
+  }
+
+  uint8_t *ring_buffer() {
+    return reinterpret_cast<uint8_t *>(this) + sizeof(DeviceNode);
+  }
+
+  const uint8_t *ring_buffer() const {
+    return reinterpret_cast<const uint8_t *>(this) + sizeof(DeviceNode);
   }
 
   size_t GenSlot(uint32_t g) const {
@@ -165,16 +184,14 @@ class DeviceNode {
   void NotifyWaiters();
 
   // Lock ordering:
-  //   g_alloc_lock (cold PI) -> leaf lock (only one-time lazy buffer_/loan_buffer_ allocation)
-  //   g_wait_stripes[] (PI)  -> EventSource::notify_mu_ (PI) -> EventPoll::mu_ (strict DAG; no user code)
-  //   Publish() / Copy() / RearmWaiter() -> 100% lock-free hot path (0 B per-slot metadata)
-  // Fields ordered tightly (8B -> 4B -> 2B -> 1B) to minimize sizeof(DeviceNode).
-  const orb_metadata &meta_; /**< object metadata information */
-  // Lock-free slot storage (single allocation, 0 B per-slot metadata):
+  //   g_wait_stripes[] (PI) -> EventSource::notify_mu_ (PI) -> EventPoll::mu_ (strict DAG; no user code)
+  //   Publish() / Copy() / Loan() / RearmWaiter() -> 100% lock-free (0 B per-slot metadata)
+  // Trailing ring buffer is allocated contiguously immediately after DeviceNode (offset == sizeof(DeviceNode)):
   //   - queue_size_ == 1 (STATE_PP): 2 * slot_stride() ping-pong payload slots; ctrl_=[30b gen | WRITING | active_idx]
   //   - queue_size_ >= 2 (Queue): queue_size_ * slot_stride() ring slots; ctrl_=[31b commit_gen | WRITING]
-  std::atomic<uint8_t *> buffer_{nullptr};
-  std::atomic<uint8_t *> loan_buffer_{nullptr}; /**< lazy single-slot loan staging buffer */
+  // Fields ordered tightly (8B -> 4B -> 2B -> 1B) -> 64 B (x86_64) / 52 B (32-bit).
+  const orb_metadata &meta_;                    /**< object metadata information */
+  std::atomic<uint8_t *> loan_buffer_{nullptr}; /**< lazy single-slot loan staging buffer (guarded by loan_in_use_ CAS) */
 #if UINTPTR_MAX > 0xFFFFFFFFu
   std::atomic<uint64_t> last_publish_time_us_{0}; /**< monotonic timestamp of last Publish() */
 #endif

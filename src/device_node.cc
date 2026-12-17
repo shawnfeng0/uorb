@@ -17,6 +17,10 @@ static_assert(std::is_trivially_destructible<std::atomic<uint32_t>>::value,
               "atomic<uint32_t> must be trivially destructible");
 static_assert(sizeof(unsigned) == sizeof(uint32_t),
               "unsigned generation parameter must be 32-bit");
+static_assert(sizeof(uorb::DeviceNode) % alignof(std::atomic<uint32_t>) == 0u,
+              "trailing ring buffer must be 4-byte aligned for atomic word access");
+static_assert(alignof(uorb::DeviceNode) >= alignof(std::atomic<uint32_t>),
+              "DeviceNode alignment must preserve 4-byte alignment for trailing ring buffer");
 
 #if defined(__SANITIZE_THREAD__)
 #define UORB_TSAN_ENABLED 1
@@ -40,15 +44,13 @@ static_assert(sizeof(unsigned) == sizeof(uint32_t),
 
 namespace {
 
-pthread_once_t g_global_locks_once = PTHREAD_ONCE_INIT;
+pthread_once_t g_wait_stripes_once = PTHREAD_ONCE_INIT;
 pthread_mutex_t g_wait_stripes[UORB_WAIT_STRIPES];
-pthread_mutex_t g_alloc_lock;
 
-void InitGlobalLocks() {
+void InitWaitStripes() {
   for (size_t i = 0u; i < UORB_WAIT_STRIPES; ++i) {
     uorb::base::InitMutexPI(&g_wait_stripes[i]);
   }
-  uorb::base::InitMutexPI(&g_alloc_lock);
 }
 
 size_t WaitStripeIdx(const uorb::DeviceNode *node) {
@@ -58,21 +60,12 @@ size_t WaitStripeIdx(const uorb::DeviceNode *node) {
 }
 
 void WaitStripeLock(const uorb::DeviceNode *node) {
-  (void)pthread_once(&g_global_locks_once, InitGlobalLocks);
+  (void)pthread_once(&g_wait_stripes_once, InitWaitStripes);
   pthread_mutex_lock(&g_wait_stripes[WaitStripeIdx(node)]);
 }
 
 void WaitStripeUnlock(const uorb::DeviceNode *node) {
   pthread_mutex_unlock(&g_wait_stripes[WaitStripeIdx(node)]);
-}
-
-void AllocLock() {
-  (void)pthread_once(&g_global_locks_once, InitGlobalLocks);
-  pthread_mutex_lock(&g_alloc_lock);
-}
-
-void AllocUnlock() {
-  pthread_mutex_unlock(&g_alloc_lock);
 }
 
 inline uint16_t NormalizeQueueSize(uint16_t q) {
@@ -148,10 +141,21 @@ uorb::DeviceNode::DeviceNode(const struct orb_metadata &meta, uint8_t instance)
       gen_mod_(ComputeGenMod(meta.o_queue_size)),
       item_size_(meta.o_size),
       queue_size_(NormalizeQueueSize(meta.o_queue_size)),
-      instance_(instance) {}
+      instance_(instance) {
+  uint8_t *buf = ring_buffer();
+  const size_t total_bytes = static_cast<size_t>(physical_slots()) * slot_stride();
+#if UORB_TSAN_ENABLED
+  auto *payload_init = reinterpret_cast<std::atomic<uint32_t> *>(buf);
+  const size_t total_words = total_bytes / sizeof(uint32_t);
+  for (size_t i = 0; i < total_words; ++i) {
+    new (payload_init + i) std::atomic<uint32_t>(0);
+  }
+#else
+  std::memset(buf, 0, total_bytes);
+#endif
+}
 
 uorb::DeviceNode::~DeviceNode() {
-  base::Allocator::Free(buffer_.load(std::memory_order_relaxed));
   base::Allocator::Free(loan_buffer_.load(std::memory_order_relaxed));
 }
 
@@ -193,11 +197,7 @@ bool uorb::DeviceNode::Copy(void *dst, unsigned *sub_generation_ptr) const {
     return false;
   }
 
-  const uint8_t *buf = buffer_.load(std::memory_order_acquire);
-  if (!buf) {
-    return false;
-  }
-
+  const uint8_t *buf = ring_buffer();
   const size_t stride = slot_stride();
 
   if (is_state_pp()) {
@@ -264,73 +264,33 @@ unsigned uorb::DeviceNode::updates_available(unsigned generation) const {
   return GenDist(ctrl_.load(std::memory_order_seq_cst) >> kQueueGenShift, generation);
 }
 
-bool uorb::DeviceNode::EnsureBuffer() {
-  if (buffer_.load(std::memory_order_acquire) != nullptr) {
-    return true;
-  }
-
-  AllocLock();
-  uint8_t *buf = buffer_.load(std::memory_order_relaxed);
-  if (buf != nullptr) {
-    AllocUnlock();
-    return true;
-  }
-
-  const size_t total_bytes = static_cast<size_t>(physical_slots()) * slot_stride();
-  void *raw = base::Allocator::Alloc(total_bytes);
-  if (nullptr == raw) {
-    AllocUnlock();
-    return false;
-  }
-
-  buf = static_cast<uint8_t *>(raw);
-#if UORB_TSAN_ENABLED
-  auto *payload_init = reinterpret_cast<std::atomic<uint32_t> *>(buf);
-  const size_t total_words = total_bytes / sizeof(uint32_t);
-  for (size_t i = 0; i < total_words; ++i) {
-    new (payload_init + i) std::atomic<uint32_t>(0);
-  }
-#else
-  std::memset(buf, 0, total_bytes);
-#endif
-
-  buffer_.store(buf, std::memory_order_release);
-  AllocUnlock();
-  return true;
-}
-
 orb_err uorb::DeviceNode::Loan(void **out_msg) {
   if (!out_msg) {
     return ORB_ERR_INVALID;
   }
   *out_msg = nullptr;
 
-  if (!EnsureBuffer()) {
-    return ORB_ERR_NO_MEM;
-  }
-
-  uint8_t *lbuf = loan_buffer_.load(std::memory_order_acquire);
-  if (!lbuf) {
-    AllocLock();
-    lbuf = loan_buffer_.load(std::memory_order_relaxed);
-    if (!lbuf) {
-      void *raw = base::Allocator::Alloc(item_size_);
-      if (!raw) {
-        AllocUnlock();
-        return ORB_ERR_NO_MEM;
-      }
-      lbuf = static_cast<uint8_t *>(raw);
-      loan_buffer_.store(lbuf, std::memory_order_release);
-    }
-    AllocUnlock();
-  }
-
   bool expected = false;
   if (!loan_in_use_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
     return ORB_ERR_BUSY;
   }
 
-  std::memset(lbuf, 0, item_size_);
+  uint8_t *lbuf = loan_buffer_.load(std::memory_order_acquire);
+  if (!lbuf) {
+    const size_t alloc_size =
+        (item_size_ == 0u) ? sizeof(uint32_t) : static_cast<size_t>(item_size_);
+    void *raw = base::Allocator::Alloc(alloc_size);
+    if (!raw) {
+      loan_in_use_.store(false, std::memory_order_release);
+      return ORB_ERR_NO_MEM;
+    }
+    lbuf = static_cast<uint8_t *>(raw);
+    loan_buffer_.store(lbuf, std::memory_order_release);
+  }
+
+  if (item_size_ > 0u) {
+    std::memset(lbuf, 0, item_size_);
+  }
   *out_msg = lbuf;
   return ORB_OK;
 }
@@ -358,14 +318,7 @@ orb_err uorb::DeviceNode::Publish(const void *data) {
     return ORB_ERR_INVALID;
   }
 
-  uint8_t *buf = buffer_.load(std::memory_order_acquire);
-  if (buf == nullptr) {
-    if (!EnsureBuffer()) {
-      return ORB_ERR_NO_MEM;
-    }
-    buf = buffer_.load(std::memory_order_acquire);
-  }
-
+  uint8_t *buf = ring_buffer();
   const size_t stride = slot_stride();
 
   if (is_state_pp()) {
