@@ -69,39 +69,71 @@ class ConditionVariable {
     while (!p()) wait(lock);
   }
 
+  static constexpr uint64_t kMaxWaitChunkNs = 24ULL * 3600ULL * kNSecPerSec;
+
   bool wait_until_ns(Mutex &lock, uint64_t deadline_ns) {  // NOLINT
+    for (;;) {
+      const uint64_t now = now_ns();
+      if (now >= deadline_ns) {
+        return false;
+      }
+      const uint64_t rem = deadline_ns - now;
+      const uint64_t chunk = (rem > kMaxWaitChunkNs) ? kMaxWaitChunkNs : rem;
 #ifdef __APPLE__
-    const uint64_t now = now_ns();
-    if (now >= deadline_ns) {
+      const struct timespec rel_ts = ns_to_timespec(chunk);
+      const int rc = pthread_cond_timedwait_relative_np(&cond_, lock.native_handle(), &rel_ts);
+#else
+      const uint64_t target_ns =
+          (UINT64_MAX - now < chunk) ? UINT64_MAX : (now + chunk);
+      const struct timespec abs_ts = ns_to_timespec(target_ns);
+      const int rc = pthread_cond_timedwait(&cond_, lock.native_handle(), &abs_ts);
+#endif
+      if (rc == 0) {
+        return true;
+      }
+      if (rc == EINTR) {
+        continue;
+      }
+      if (rc == ETIMEDOUT) {
+        if (rem > kMaxWaitChunkNs) {
+          continue;
+        }
+        return false;
+      }
       return false;
     }
-    const struct timespec rel_ts = ns_to_timespec(deadline_ns - now);
-    return pthread_cond_timedwait_relative_np(&cond_, lock.native_handle(), &rel_ts) == 0;
-#else
-    const struct timespec abs_ts = ns_to_timespec(deadline_ns);
-    return pthread_cond_timedwait(&cond_, lock.native_handle(), &abs_ts) == 0;
-#endif
   }
 
   template <typename Predicate>
   bool wait_until_ns(Mutex &lock, uint64_t deadline_ns, Predicate p) {  // NOLINT
+    while (!p()) {
+      const uint64_t now = now_ns();
+      if (now >= deadline_ns) {
+        return p();
+      }
+      const uint64_t rem = deadline_ns - now;
+      const uint64_t chunk = (rem > kMaxWaitChunkNs) ? kMaxWaitChunkNs : rem;
 #ifdef __APPLE__
-    while (!p()) {
-      if (!wait_until_ns(lock, deadline_ns)) {
-        return p();
-      }
-    }
-    return true;
+      const struct timespec rel_ts = ns_to_timespec(chunk);
+      const int rc = pthread_cond_timedwait_relative_np(&cond_, lock.native_handle(), &rel_ts);
 #else
-    const struct timespec abs_ts = ns_to_timespec(deadline_ns);
-    while (!p()) {
+      const uint64_t target_ns =
+          (UINT64_MAX - now < chunk) ? UINT64_MAX : (now + chunk);
+      const struct timespec abs_ts = ns_to_timespec(target_ns);
       const int rc = pthread_cond_timedwait(&cond_, lock.native_handle(), &abs_ts);
-      if (rc != 0 && rc != EINTR) {
+#endif
+      if (rc == 0 || rc == EINTR) {
+        continue;
+      }
+      if (rc == ETIMEDOUT) {
+        if (rem > kMaxWaitChunkNs) {
+          continue;
+        }
         return p();
       }
+      return p();
     }
     return true;
-#endif
   }
 
   bool wait_for(Mutex &lock, uint32_t time_ms) {  // NOLINT

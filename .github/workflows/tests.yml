@@ -7,6 +7,42 @@ on:
     branches: [ "main" ]
 
 jobs:
+  mcu-gates:
+    name: ubuntu-latest.mcu-gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ARM Cortex-M3 Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-dev
+
+      - name: Run Cortex-M3 -Os Flash, Symbol & .rodata/.init_array Gates
+        run: timeout 60 bash scripts/check_mcu_gates.sh
+
+      - name: Strict -fno-exceptions -fno-rtti -Werror Build (GCC & Clang, C++14/17/20)
+        run: |
+          for cc_pair in "gcc:g++" "clang:clang++"; do
+            CC_BIN="${cc_pair%%:*}"
+            CXX_BIN="${cc_pair##*:}"
+            for std in 14 17 20; do
+              BDIR="${{ github.workspace }}/build-strict-${CC_BIN}-${std}"
+              cmake -B "${BDIR}" \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_CXX_STANDARD=${std} \
+                -DUORB_BUILD_TESTS=OFF \
+                -DUORB_BUILD_EXAMPLES=OFF \
+                -DCMAKE_C_COMPILER=${CC_BIN} \
+                -DCMAKE_CXX_COMPILER=${CXX_BIN} \
+                -DCMAKE_CXX_FLAGS="-fno-exceptions -fno-rtti -Wall -Wextra -Werror"
+              cmake --build "${BDIR}" --parallel
+              printf '#include <uorb/uorb.h>\n#include <uorb/bytes.h>\n#include <uorb/publication.h>\n#include <uorb/subscription.h>\n#include <uorb/event_loop.h>\n#include <uorb/async_dispatcher.h>\nstruct s_t { uint32_t v; };\nORB_DECLARE(t_fixed, s_t);\nORB_DEFINE(t_fixed, s_t, 1);\nORB_DECLARE_BYTES(t_bytes);\nORB_DEFINE_BYTES(t_bytes, 64);\nint main() { uorb::BytesPublication<uorb::msg::t_bytes> p; uorb::BytesSubscription<uorb::msg::t_bytes> s; return (p.Publish("ok", 2) == ORB_OK && s.Updated()) ? 0 : 1; }\n' | \
+                ${CXX_BIN} -x c++ -std=c++${std} -fno-exceptions -fno-rtti -Wall -Wextra -Werror \
+                -Iinclude -Icomponents/uevent/include -fsyntax-only -
+            done
+          done
+
   test:
     name: ${{ matrix.os }}.${{ matrix.compiler.name }}.${{ matrix.build_type }}
     runs-on: ${{ matrix.os }}
@@ -36,7 +72,69 @@ jobs:
 
       - name: Test
         working-directory: ${{ github.workspace }}/build
-        run: ctest -C ${{ matrix.build_type }} --output-on-failure
+        run: |
+          if command -v timeout >/dev/null 2>&1; then
+            timeout 120 ctest -C ${{ matrix.build_type }} --timeout 60 --output-on-failure
+            timeout 30 ./examples/cpp_pub_sub/cpp_bytes_stream
+          elif command -v gtimeout >/dev/null 2>&1; then
+            gtimeout 120 ctest -C ${{ matrix.build_type }} --timeout 60 --output-on-failure
+            gtimeout 30 ./examples/cpp_pub_sub/cpp_bytes_stream
+          else
+            ctest -C ${{ matrix.build_type }} --timeout 60 --output-on-failure
+            python3 -c 'import subprocess, sys; sys.exit(subprocess.run(sys.argv[1:], timeout=30).returncode)' ./examples/cpp_pub_sub/cpp_bytes_stream
+          fi
+
+  arm64-stress:
+    name: ubuntu-24.04-arm.${{ matrix.build_type }}
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [ Debug, Release ]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure, Build & Stress Test (ARM64 Weak Memory Model)
+        run: |
+          cmake -B ${{ github.workspace }}/build-arm64 \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DUORB_BUILD_TESTS=ON \
+            -DUORB_BUILD_EXAMPLES=ON
+          cmake --build ${{ github.workspace }}/build-arm64 --parallel
+          timeout 120 ctest --test-dir ${{ github.workspace }}/build-arm64 --timeout 60 --output-on-failure
+          timeout 120 ${{ github.workspace }}/build-arm64/tests/uorb_test \
+            --gtest_filter="BytesStreamTest.*:UorbEventSourceTest.LazyAllocationIdempotentOomAndConcurrentGet:UorbEventSourceTest.HighRateBurstPublishWithSlowWaiterStress:UeventTest.StripedNotifyConcurrentClearWakeupStress:EventPollInternalTest.AddRemovePressureWithActivePublisher:UnitTest.*concurrent*:UnitTest.*lock_free*:UnitTest.*stress*" \
+            --gtest_repeat=3 --gtest_break_on_failure
+          timeout 30 ${{ github.workspace }}/build-arm64/examples/cpp_pub_sub/cpp_bytes_stream
+
+  linux-32bit:
+    name: ubuntu-latest.i386-32bit.Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install 32-bit Multilib Toolchain & Local GoogleTest Source
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-multilib g++-multilib libgtest-dev
+
+      - name: Configure, Build & Run Full 32-bit Test Suite
+        run: |
+          cmake -B ${{ github.workspace }}/build-32 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DUORB_BUILD_TESTS=ON \
+            -DUORB_BUILD_EXAMPLES=ON \
+            -DUORB_FORCE_LOCAL_GTEST=ON \
+            -DCMAKE_C_FLAGS="-m32" \
+            -DCMAKE_CXX_FLAGS="-m32" \
+            -DCMAKE_EXE_LINKER_FLAGS="-m32"
+          cmake --build ${{ github.workspace }}/build-32 --parallel
+          timeout 120 ctest --test-dir ${{ github.workspace }}/build-32 --timeout 60 --output-on-failure
+          timeout 120 ${{ github.workspace }}/build-32/tests/uorb_test \
+            --gtest_filter="BytesStreamTest.*:ConditionVariableTest.*" \
+            --gtest_repeat=2 --gtest_break_on_failure
+          timeout 30 ${{ github.workspace }}/build-32/examples/cpp_pub_sub/cpp_bytes_stream
 
   sanitizer:
     name: ubuntu-latest.${{ matrix.sanitizer.name }}
@@ -47,8 +145,13 @@ jobs:
         sanitizer:
           - name: asan-ubsan
             flags: -fsanitize=address,undefined -fno-omit-frame-pointer
+            extra_cmake_args: ""
           - name: tsan
             flags: -fsanitize=thread -fno-omit-frame-pointer
+            extra_cmake_args: ""
+          - name: tsan-1stripe
+            flags: -fsanitize=thread -fno-omit-frame-pointer -DUORB_WAIT_STRIPES=1u
+            extra_cmake_args: ""
 
     steps:
       - uses: actions/checkout@v4
@@ -63,15 +166,153 @@ jobs:
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_C_FLAGS="${{ matrix.sanitizer.flags }}" \
             -DCMAKE_CXX_FLAGS="${{ matrix.sanitizer.flags }}" \
-            -DCMAKE_EXE_LINKER_FLAGS="${{ matrix.sanitizer.flags }}"
+            -DCMAKE_EXE_LINKER_FLAGS="${{ matrix.sanitizer.flags }}" \
+            ${{ matrix.sanitizer.extra_cmake_args }}
 
       - name: Build
         run: cmake --build ${{ github.workspace }}/build --config Debug --parallel
 
       - name: Test
         working-directory: ${{ github.workspace }}/build
-        run: ctest -C Debug --output-on-failure
+        run: |
+          timeout 180 ctest -C Debug --timeout 120 --output-on-failure
+          timeout 30 ./examples/cpp_pub_sub/cpp_bytes_stream
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1
           TSAN_OPTIONS: halt_on_error=1
+
+      - name: TSan Concurrency Stress Repeat
+        if: startsWith(matrix.sanitizer.name, 'tsan')
+        working-directory: ${{ github.workspace }}/build
+        run: |
+          timeout 120 ./tests/uorb_test \
+            --gtest_filter="BytesStreamTest.*:UorbEventSourceTest.LazyAllocationIdempotentOomAndConcurrentGet" \
+            --gtest_repeat=3 --gtest_break_on_failure
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+
+  minsize-and-install:
+    name: ubuntu-latest.MinSizeRel.Install
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build MinSizeRel, Test & Install
+        run: |
+          cmake -B ${{ github.workspace }}/build-min \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DUORB_BUILD_TESTS=ON \
+            -DUORB_BUILD_EXAMPLES=ON \
+            -DUORB_INSTALL=ON
+          cmake --build ${{ github.workspace }}/build-min --parallel
+          timeout 120 ctest --test-dir ${{ github.workspace }}/build-min --timeout 60 --output-on-failure
+          size ${{ github.workspace }}/build-min/libuorb.a
+          size ${{ github.workspace }}/build-min/components/uevent/libuevent.a
+          cmake --install ${{ github.workspace }}/build-min --prefix ${{ github.workspace }}/pkg
+
+      - name: Verify Downstream find_package(uorb) & Relocatable pkg-config Consumer
+        run: |
+          installed_headers=$(cd ${{ github.workspace }}/pkg/include && find . -type f | sed 's|^\./||' | LC_ALL=C sort | tr '\n' ' ')
+          echo "Installed headers: ${installed_headers}"
+          for h in uevent/uevent.h uorb/uorb.h uorb/bytes.h uorb/event_loop.h uorb/async_dispatcher.h uorb/publication.h uorb/subscription.h; do
+            test -f "${{ github.workspace }}/pkg/include/${h}"
+          done
+
+          mkdir -p ${{ github.workspace }}/consumer
+          cat > ${{ github.workspace }}/consumer/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.5)
+          project(uorb_consumer LANGUAGES C CXX)
+          set(CMAKE_CXX_STANDARD 14)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_EXTENSIONS OFF)
+          find_package(uorb CONFIG REQUIRED)
+          add_executable(cpp_app main.cpp c_helper.c)
+          target_compile_options(cpp_app PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti>
+            -Wall -Wextra -Werror)
+          target_link_libraries(cpp_app PRIVATE uorb::uorb)
+          EOF
+          cat > ${{ github.workspace }}/consumer/topics.h <<'EOF'
+          #pragma once
+          #include <uorb/uorb.h>
+          struct demo_msg_s { uint32_t seq; };
+          ORB_DECLARE(demo_msg, struct demo_msg_s);
+          ORB_DECLARE_BYTES(demo_bytes);
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          int c_check_meta(void);
+          #ifdef __cplusplus
+          }
+          #endif
+          EOF
+          cat > ${{ github.workspace }}/consumer/c_helper.c <<'EOF'
+          #include "topics.h"
+          int c_check_meta(void) {
+            return (ORB_ID(demo_msg)->o_size == sizeof(struct demo_msg_s) &&
+                    orb_meta_is_bytes(ORB_ID(demo_bytes)) &&
+                    orb_meta_bytes_capacity(ORB_ID(demo_bytes)) == 128u) ? 0 : 1;
+          }
+          EOF
+          cat > ${{ github.workspace }}/consumer/main.cpp <<'EOF'
+          #include "topics.h"
+          #include <uorb/bytes.h>
+          #include <uorb/publication.h>
+          #include <uorb/subscription.h>
+          #include <cstring>
+          ORB_DEFINE(demo_msg, struct demo_msg_s, 1);
+          ORB_DEFINE_BYTES(demo_bytes, 128);
+          int main() {
+            if (c_check_meta() != 0) return 1;
+            uorb::Publication<uorb::msg::demo_msg> pub;
+            uorb::SubscriptionData<uorb::msg::demo_msg> sub;
+            demo_msg_s m{77u};
+            if (pub.Publish(m) != ORB_OK || !sub.Update() || sub.data().seq != 77u) return 2;
+            uorb::BytesPublication<uorb::msg::demo_bytes> bpub;
+            uorb::BytesSubscription<uorb::msg::demo_bytes> bsub;
+            uorb::BytesLoan loan;
+            if (bpub.Loan(32u, &loan) != ORB_OK) return 3;
+            std::memcpy(loan.data(), "ok", 2u);
+            if (loan.Send(2u) != ORB_OK) return 4;
+            char out[16]{};
+            size_t len = 0u;
+            if (!bsub.Update(out, sizeof(out), &len) || len != 2u || std::memcmp(out, "ok", 2u) != 0) return 5;
+            return 0;
+          }
+          EOF
+          cmake -S ${{ github.workspace }}/consumer -B ${{ github.workspace }}/consumer-build \
+            -DCMAKE_PREFIX_PATH=${{ github.workspace }}/pkg
+          cmake --build ${{ github.workspace }}/consumer-build --parallel
+          timeout 30 ${{ github.workspace }}/consumer-build/cpp_app
+
+          pc_file=$(find ${{ github.workspace }}/pkg -name uorb.pc | head -n 1)
+          test -n "${pc_file}"
+          pc_dir=$(dirname "${pc_file}")
+          grep -Fq '${pcfiledir}' "${pc_dir}/uorb.pc"
+          PKG_CONFIG_PATH="${pc_dir}" cc -std=c11 -Wall -Wextra -Werror -c \
+            ${{ github.workspace }}/consumer/c_helper.c \
+            $(PKG_CONFIG_PATH="${pc_dir}" pkg-config --cflags uorb) \
+            -o ${{ github.workspace }}/consumer/c_helper.o
+          PKG_CONFIG_PATH="${pc_dir}" c++ -std=c++14 -fno-exceptions -fno-rtti -Wall -Wextra -Werror \
+            ${{ github.workspace }}/consumer/main.cpp ${{ github.workspace }}/consumer/c_helper.o \
+            $(PKG_CONFIG_PATH="${pc_dir}" pkg-config --cflags --libs --static uorb) \
+            -o ${{ github.workspace }}/consumer/pc_app
+          timeout 30 ${{ github.workspace }}/consumer/pc_app
+
+      - name: Verify add_subdirectory Subproject Consumption
+        run: |
+          mkdir -p ${{ github.workspace }}/sub-consumer
+          cat > ${{ github.workspace }}/sub-consumer/CMakeLists.txt <<EOF
+          cmake_minimum_required(VERSION 3.5)
+          project(uorb_sub_consumer LANGUAGES C CXX)
+          set(CMAKE_CXX_STANDARD 14)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_EXTENSIONS OFF)
+          add_subdirectory("${{ github.workspace }}" uorb_sub)
+          add_executable(app "${{ github.workspace }}/consumer/main.cpp" "${{ github.workspace }}/consumer/c_helper.c")
+          target_link_libraries(app PRIVATE uorb::uorb)
+          EOF
+          cmake -S ${{ github.workspace }}/sub-consumer -B ${{ github.workspace }}/sub-consumer-build
+          cmake --build ${{ github.workspace }}/sub-consumer-build --parallel
+          timeout 30 ${{ github.workspace }}/sub-consumer-build/app

@@ -256,3 +256,43 @@ TEST(ConditionVariableTest, wait_until_ns_wakeup_timeout_and_spurious) {
   }
 }
 
+TEST(ConditionVariableTest, wait_until_ns_far_future_chunked) {
+  using namespace uevent::base;
+
+  // Deadlines > 24h (and UINT64_MAX) must chunk safely without time_t overflow or EINVAL,
+  // and wake immediately when notified.
+  const uint64_t deadlines[2] = {
+      ConditionVariable::now_ns() + 48ULL * 3600ULL * ConditionVariable::kNSecPerSec,
+      UINT64_MAX,
+  };
+
+  for (int idx = 0; idx < 2; ++idx) {
+    ConditionVariable cv;
+    Mutex mutex;
+    ThreadBarrier barrier(2);
+    bool flag = false;
+
+    std::thread waker([&]() {
+      barrier.wait();
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      {
+        LockGuard<> lock(mutex);
+        flag = true;
+      }
+      cv.notify_one();
+    });
+
+    barrier.wait();
+    Timer timer;
+    bool ret = false;
+    {
+      LockGuard<> lock(mutex);
+      ret = cv.wait_until_ns(mutex, deadlines[idx], [&]() { return flag; });
+    }
+    const uint64_t elapsed = timer.elapsed_ms();
+    waker.join();
+    ASSERT_TRUE(ret);
+    ASSERT_LT(elapsed, 400ULL);
+  }
+}
+

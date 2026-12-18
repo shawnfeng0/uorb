@@ -69,6 +69,7 @@ typedef int clockid_t;
 extern "C" {
 #endif
 int clock_gettime(clockid_t clk_id, struct timespec *tp);
+int nanosleep(const struct timespec *req, struct timespec *rem);
 #ifdef __cplusplus
 }
 #endif
@@ -213,8 +214,10 @@ struct topic_default_s { uint64_t ts; int32_t val; };
 struct topic_single_s { uint64_t ts; int32_t val; };
 ORB_DECLARE(topic_default, topic_default_s);
 ORB_DECLARE(topic_single, topic_single_s);
+ORB_DECLARE_BYTES(topic_bytes);
 ORB_DEFINE(topic_default, struct topic_default_s, 1);
 ORB_DEFINE(topic_single, struct topic_single_s, 0, "", 1, ORB_DURABILITY_DURABLE, 1);
+ORB_DEFINE_BYTES(topic_bytes, 256, ORB_DURABILITY_DURABLE, 1);
 EOF
 
 cat > "${TMPDIR}/topic_c_use.c" <<'EOF'
@@ -224,11 +227,14 @@ struct topic_default_s { uint64_t ts; int32_t val; };
 struct topic_single_s { uint64_t ts; int32_t val; };
 ORB_DECLARE(topic_default, struct topic_default_s);
 ORB_DECLARE(topic_single, struct topic_single_s);
-uint16_t read_c_meta(void) {
+ORB_DECLARE_BYTES(topic_bytes);
+uint32_t read_c_meta(void) {
   uevent_alloc_fn a = NULL;
   uevent_free_fn f = NULL;
   (void)uevent_set_allocator(a, f);
-  return ORB_ID(topic_default)->o_max_instances + ORB_ID(topic_single)->o_max_instances;
+  return (uint32_t)ORB_ID(topic_default)->o_max_instances +
+         (uint32_t)ORB_ID(topic_single)->o_max_instances +
+         orb_meta_bytes_capacity(ORB_ID(topic_bytes));
 }
 EOF
 
@@ -237,8 +243,8 @@ arm-none-eabi-gcc "${C_FLAGS[@]}" -c "${TMPDIR}/topic_c_use.c" -o "${TMPDIR}/top
 arm-none-eabi-size -B "${TMPDIR}/topic_def.o" "${TMPDIR}/topic_c_use.o"
 
 TOPIC_DATA_BSS="$(arm-none-eabi-size -B "${TMPDIR}/topic_def.o" | awk 'NR==2 {print $2 ":" $3}')"
-if [ "${TOPIC_DATA_BSS}" != "0:20" ]; then
-  echo "[FAIL] Expected topic_def.o data:bss == 0:20, got ${TOPIC_DATA_BSS}" >&2
+if [ "${TOPIC_DATA_BSS}" != "0:24" ]; then
+  echo "[FAIL] Expected topic_def.o data:bss == 0:24, got ${TOPIC_DATA_BSS}" >&2
   arm-none-eabi-objdump -h "${TMPDIR}/topic_def.o" >&2
   exit 1
 fi
@@ -250,7 +256,7 @@ if arm-none-eabi-nm -u "${TMPDIR}/topic_def.o" "${TMPDIR}/topic_c_use.o" | grep 
   echo "[FAIL] Forbidden symbol in topic_def.o / topic_c_use.o!" >&2
   exit 1
 fi
-echo "[PASS] topic_def.o places orb_metadata + __orb_* strictly in .rodata (data=0, bss=20, no .init_array)."
+echo "[PASS] topic_def.o places fixed + bytes orb_metadata strictly in .rodata (data=0, bss=24, no .init_array)."
 
 echo "=== [MCU Gate 4] Secondary libuorb.a (-DUORB_ENABLE_PUBLISH_TIMESTAMP=1) ==="
 UORB_TS_OBJS=()

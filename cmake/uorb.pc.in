@@ -1,0 +1,11 @@
+prefix=@UORB_PC_PREFIX@
+exec_prefix=${prefix}
+libdir=@UORB_PC_LIBDIR@
+includedir=@UORB_PC_INCLUDEDIR@
+
+Name: uorb
+Description: Lightweight lock-free POSIX/RTOS publish-subscribe messaging library
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -luorb -luevent
+Libs.private: @UORB_PC_LIBS_PRIVATE@
+Cflags: -I${includedir}
