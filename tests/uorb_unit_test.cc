@@ -1193,9 +1193,10 @@ TEST_F(UnitTest, orb_strerror_and_no_entry_semantics) {
   EXPECT_NE(orb_strerror(ORB_ERR_BUSY), nullptr);
   EXPECT_NE(orb_strerror(ORB_ERR_EXIST), nullptr);
   EXPECT_NE(orb_strerror(ORB_ERR_NO_ENTRY), nullptr);
-  // -6 is an unnamed value within the C++14 representable range [-8, 7] of orb_err,
+  EXPECT_NE(orb_strerror(ORB_ERR_SIZE), nullptr);
+  // -7 is an unnamed value within the C++14 representable range [-8, 7] of orb_err,
   // exercising the default branch without triggering UBSan -fsanitize=enum.
-  EXPECT_STREQ(orb_strerror(static_cast<orb_err>(-6)), "Unknown error");
+  EXPECT_STREQ(orb_strerror(static_cast<orb_err>(-7)), "Unknown error");
 
   UORB_TEST_TOPIC(empty_topic, "orb_empty_copy_test", orb_test_s, 1, ORB_DURABILITY_DURABLE);
   orb_sub_t sub = ORB_SUB_INITIALIZER;

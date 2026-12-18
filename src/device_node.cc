@@ -1,6 +1,8 @@
 #include "device_node.h"
 
 #include <pthread.h>
+#include <sched.h>
+#include <time.h>
 
 #include <cstring>
 #include <new>
@@ -127,13 +129,109 @@ inline uint32_t SeqlockReadBarrier(const std::atomic<uint32_t> &a) {
 #endif
 }
 
+constexpr uint32_t kBytesHdrShift = 30u;
+constexpr uint32_t kBytesHdrTagMask = 0x3u << kBytesHdrShift;
+constexpr uint32_t kBytesHdrValMask = (1u << kBytesHdrShift) - 1u;
+constexpr uint32_t kBytesHdrData = 1u << kBytesHdrShift;
+constexpr uint32_t kBytesHdrSkip = 2u << kBytesHdrShift;
+
+inline uint32_t BytesHdrTag(uint32_t h) { return h & kBytesHdrTagMask; }
+inline uint32_t BytesHdrVal(uint32_t h) { return h & kBytesHdrValMask; }
+inline uint32_t MakeBytesHdr(uint32_t tag, uint32_t val) {
+  return tag | (val & kBytesHdrValMask);
+}
+inline uint32_t BytesFrameStride(uint32_t payload_len) {
+  return (4u + payload_len + 3u) & ~3u;
+}
+inline uint32_t BytesPosAdd(uint32_t p, uint32_t n, uint32_t mod) {
+  const uint32_t rem = mod - p;
+  return (n < rem) ? (p + n) : (n - rem);
+}
+inline uint32_t BytesPosDist(uint32_t head, uint32_t tail, uint32_t mod) {
+  return (head >= tail) ? (head - tail) : ((mod - tail) + head);
+}
+inline bool BytesPosBehind(uint32_t a, uint32_t b, uint32_t mod) {
+  return (a != b) && (BytesPosDist(b, a, mod) < (mod >> 1u));
+}
+inline uint32_t LoadBytesHdr(const uint8_t *ring, uint32_t off) {
+  return reinterpret_cast<const std::atomic<uint32_t> *>(ring + off)
+      ->load(std::memory_order_acquire);
+}
+inline void StoreBytesHdrRel(uint8_t *ring, uint32_t off, uint32_t v) {
+  reinterpret_cast<std::atomic<uint32_t> *>(ring + off)
+      ->store(v, std::memory_order_release);
+}
+inline uint32_t BytesHdrStep(uint32_t h) {
+  const uint32_t tag = BytesHdrTag(h);
+  if (tag == kBytesHdrSkip) {
+    return BytesHdrVal(h);
+  }
+  if (tag == kBytesHdrData) {
+    return BytesFrameStride(BytesHdrVal(h));
+  }
+  return 0u;
+}
+
+uint32_t BytesWalkEvict(const uint8_t *ring, uint32_t ep, uint32_t wp,
+                        uint32_t cap, uint32_t mod, uint32_t target_max_used) {
+  uint32_t cand = ep;
+  while (cand != wp && BytesPosDist(wp, cand, mod) > target_max_used) {
+    const uint32_t step = BytesHdrStep(LoadBytesHdr(ring, cand % cap));
+    if (step == 0u) {
+      cand = wp;
+      break;
+    }
+    const uint32_t nxt = BytesPosAdd(cand, step, mod);
+    if (BytesPosBehind(wp, nxt, mod)) {
+      cand = wp;
+      break;
+    }
+    cand = nxt;
+  }
+  // Never leave evict_pos resting on a SKIP frame.
+  while (cand != wp) {
+    const uint32_t h = LoadBytesHdr(ring, cand % cap);
+    if (BytesHdrTag(h) != kBytesHdrSkip) {
+      break;
+    }
+    const uint32_t step = BytesHdrVal(h);
+    if (step == 0u) {
+      cand = wp;
+      break;
+    }
+    const uint32_t nxt = BytesPosAdd(cand, step, mod);
+    if (BytesPosBehind(wp, nxt, mod)) {
+      cand = wp;
+      break;
+    }
+    cand = nxt;
+  }
+  return cand;
+}
+
 }  // namespace
 
 uorb::DeviceNode::DeviceNode(const struct orb_metadata &meta, uint8_t instance)
     : meta_(meta),
       packed_meta_(static_cast<uint32_t>(instance) << kInstanceShift) {
-  uint8_t *buf = ring_buffer();
-  const size_t total_bytes = static_cast<size_t>(physical_slots()) * SlotStride(item_size());
+  uint8_t *buf = nullptr;
+  size_t total_bytes = 0u;
+  if (is_bytes()) {
+    static_assert(sizeof(BytesRingHeader) % alignof(std::atomic<uint32_t>) == 0u,
+                  "BytesRingHeader must preserve 4-byte alignment for trailing byte ring");
+    auto *hdr = new (ring_buffer()) BytesRingHeader();
+    hdr->epoch_readers[0].store(0u, std::memory_order_relaxed);
+    hdr->epoch_readers[1].store(0u, std::memory_order_relaxed);
+    const uint32_t cap = AlignedBytesCapacity(meta);
+    hdr->cap_bytes = cap;
+    hdr->pos_mod = (cap > 0u) ? ((0xFFFFFFFFu / cap) * cap) : 0u;
+    hdr->unacked_evict = 0u;
+    buf = bytes_ring();
+    total_bytes = static_cast<size_t>(cap);
+  } else {
+    buf = ring_buffer();
+    total_bytes = static_cast<size_t>(physical_slots()) * SlotStride(item_size());
+  }
 #if UORB_TSAN_ENABLED
   auto *payload_init = reinterpret_cast<std::atomic<uint32_t> *>(buf);
   const size_t total_words = total_bytes / sizeof(uint32_t);
@@ -191,7 +289,7 @@ uint64_t uorb::DeviceNode::LoadLastPublishTime() const {
 }
 
 bool uorb::DeviceNode::Copy(void *dst, unsigned *sub_generation_ptr) const {
-  if (!dst || !sub_generation_ptr) {
+  if (!dst || !sub_generation_ptr || is_bytes()) {
     return false;
   }
 
@@ -259,6 +357,17 @@ bool uorb::DeviceNode::Copy(void *dst, unsigned *sub_generation_ptr) const {
 }
 
 unsigned uorb::DeviceNode::updates_available(unsigned generation) const {
+  if (is_bytes()) {
+    const BytesRingHeader *hdr = bytes_header();
+    const uint32_t mod = hdr->pos_mod;
+    const uint32_t ep = hdr->evict_probe_pos.load(std::memory_order_seq_cst);
+    const uint32_t wp = hdr->write_pos.load(std::memory_order_seq_cst);
+    uint32_t pos = generation;
+    if (BytesPosBehind(pos, ep, mod)) {
+      pos = ep;
+    }
+    return (pos != wp && BytesPosBehind(pos, wp, mod)) ? BytesPosDist(wp, pos, mod) : 0u;
+  }
   const uint16_t q = queue_size();
   if (q == 1u) {
     const uint32_t cur_gen = ctrl_.load(std::memory_order_seq_cst) >> kStateGenShift;
@@ -269,7 +378,7 @@ unsigned uorb::DeviceNode::updates_available(unsigned generation) const {
 }
 
 orb_err uorb::DeviceNode::Publish(const void *data) {
-  if (data == nullptr) {
+  if (data == nullptr || is_bytes()) {
     return ORB_ERR_INVALID;
   }
 
@@ -341,6 +450,315 @@ orb_err uorb::DeviceNode::Publish(const void *data) {
   }
 
   return ORB_OK;
+}
+
+void uorb::DeviceNode::BytesReserveLocked(BytesRingHeader *hdr, uint32_t fb, bool for_loan,
+                                          uint32_t *out_frame_pos, uint32_t *out_skip_pos,
+                                          uint32_t *out_skip_len) {
+  uint8_t *ring = bytes_ring();
+  const uint32_t cap = hdr->cap_bytes;
+  const uint32_t mod = hdr->pos_mod;
+  const uint32_t wp = hdr->write_pos.load(std::memory_order_relaxed);
+  const uint32_t ep = hdr->evict_pos.load(std::memory_order_relaxed);
+  const uint32_t off_w = wp % cap;
+  const uint32_t to_end = cap - off_w;
+  bool evicted = false;
+
+  if (fb <= to_end) {
+    const uint32_t new_ep = BytesWalkEvict(ring, ep, wp, cap, mod, cap - fb);
+    if (new_ep != ep) {
+      evicted = true;
+      hdr->evict_probe_pos.store(new_ep, std::memory_order_seq_cst);
+      hdr->evict_pos.store(new_ep, std::memory_order_release);
+    }
+    *out_frame_pos = wp;
+    *out_skip_pos = 0u;
+    *out_skip_len = 0u;
+  } else if (to_end + fb <= cap) {
+    const uint32_t new_ep = BytesWalkEvict(ring, ep, wp, cap, mod, cap - (to_end + fb));
+    if (new_ep == wp) {
+      // Ring emptied: fast-forward directly to offset 0 instead of emitting a SKIP frame.
+      const uint32_t zero_pos = BytesPosAdd(wp, to_end, mod);
+      evicted = (ep != wp);
+      hdr->evict_probe_pos.store(zero_pos, std::memory_order_seq_cst);
+      hdr->write_pos.store(zero_pos, std::memory_order_release);
+      hdr->evict_pos.store(zero_pos, std::memory_order_release);
+      *out_frame_pos = zero_pos;
+      *out_skip_pos = 0u;
+      *out_skip_len = 0u;
+    } else {
+      if (new_ep != ep) {
+        evicted = true;
+        hdr->evict_probe_pos.store(new_ep, std::memory_order_seq_cst);
+        hdr->evict_pos.store(new_ep, std::memory_order_release);
+      }
+      *out_frame_pos = BytesPosAdd(wp, to_end, mod);
+      *out_skip_pos = wp;
+      *out_skip_len = to_end;
+    }
+  } else {
+    // Frame does not fit before end and to_end + fb > cap: evict live frames and jump to offset 0.
+    const uint32_t zero_pos = BytesPosAdd(wp, to_end, mod);
+    evicted = (ep != wp);
+    if (ep != wp || off_w != 0u) {
+      hdr->evict_probe_pos.store(zero_pos, std::memory_order_seq_cst);
+      hdr->write_pos.store(zero_pos, std::memory_order_release);
+      hdr->evict_pos.store(zero_pos, std::memory_order_release);
+    }
+    *out_frame_pos = zero_pos;
+    *out_skip_pos = 0u;
+    *out_skip_len = 0u;
+  }
+
+  if (for_loan) {
+    if (evicted || hdr->unacked_evict != 0u) {
+      // Drain in-flight CopyBytes() readers from the previous epoch so caller's plain writes
+      // to loan.data have a strict happens-before edge after all evicted-region reads.
+      const uint32_t old_ep = hdr->read_epoch.fetch_xor(1u, std::memory_order_seq_cst) & 1u;
+      uint32_t spins = 0u;
+      while (hdr->epoch_readers[old_ep].load(std::memory_order_acquire) != 0u) {
+        ++spins;
+        if (spins < 64u) {
+          sched_yield();
+        } else {
+          struct timespec ts = {0, 100000};  // 100 us: avoids SCHED_FIFO priority inversion
+          (void)nanosleep(&ts, nullptr);
+        }
+      }
+      hdr->unacked_evict = 0u;
+    }
+  } else if (evicted) {
+    hdr->unacked_evict = 1u;
+  }
+}
+
+void uorb::DeviceNode::BytesCommitLocked(BytesRingHeader *hdr, uint32_t frame_pos,
+                                         uint32_t skip_pos, uint32_t skip_len,
+                                         uint32_t actual_len, uint32_t cur_ctrl) {
+  const uint32_t cap = hdr->cap_bytes;
+  const uint32_t mod = hdr->pos_mod;
+  const uint32_t actual_fb = BytesFrameStride(actual_len);
+  uint8_t *ring = bytes_ring();
+
+  StoreBytesHdrRel(ring, frame_pos % cap, MakeBytesHdr(kBytesHdrData, actual_len));
+  if (skip_len > 0u) {
+    StoreBytesHdrRel(ring, skip_pos % cap, MakeBytesHdr(kBytesHdrSkip, skip_len));
+  }
+  hdr->last_frame_pos.store(frame_pos, std::memory_order_release);
+  hdr->write_pos.store(BytesPosAdd(frame_pos, actual_fb, mod), std::memory_order_seq_cst);
+#if UORB_ENABLE_PUBLISH_TIMESTAMP
+  StoreLastPublishTime(orb_absolute_time_us());
+#endif
+  const uint32_t next_cnt = ((cur_ctrl >> kQueueGenShift) + 1u) & kQueueGenMask;
+  ctrl_.store(next_cnt << kQueueGenShift, std::memory_order_seq_cst);
+  if ((packed_meta_.load(std::memory_order_relaxed) & kFlagPublished) == 0u) {
+    packed_meta_.fetch_or(kFlagPublished, std::memory_order_release);
+  }
+  if ((waiters_head_.load(std::memory_order_seq_cst) & kWaitArmedBit) != 0u) {
+    NotifyWaiters();
+  }
+}
+
+orb_err uorb::DeviceNode::PublishBytes(const void *data, size_t len) {
+  if (!is_bytes() || (data == nullptr && len > 0u)) {
+    return ORB_ERR_INVALID;
+  }
+
+  BytesRingHeader *hdr = bytes_header();
+  const uint32_t cap = hdr->cap_bytes;
+  if (len > static_cast<size_t>(cap - 4u)) {
+    return ORB_ERR_SIZE;
+  }
+
+  uint32_t cur = ctrl_.load(std::memory_order_acquire);
+  for (;;) {
+    if ((cur & kQueueWritingBit) != 0u) {
+      return ORB_ERR_BUSY;
+    }
+    if (ctrl_.compare_exchange_weak(cur, cur | kQueueWritingBit,
+                                    std::memory_order_acq_rel,
+                                    std::memory_order_relaxed)) {
+      break;
+    }
+  }
+
+  const uint32_t len32 = static_cast<uint32_t>(len);
+  const uint32_t fb = BytesFrameStride(len32);
+  uint32_t frame_pos = 0u;
+  uint32_t skip_pos = 0u;
+  uint32_t skip_len = 0u;
+  BytesReserveLocked(hdr, fb, false, &frame_pos, &skip_pos, &skip_len);
+
+  if (len32 > 0u) {
+    WritePayload(bytes_ring() + (frame_pos % cap) + 4u, data, len32);
+  }
+  BytesCommitLocked(hdr, frame_pos, skip_pos, skip_len, len32, cur);
+  return ORB_OK;
+}
+
+orb_err uorb::DeviceNode::LoanBytes(size_t max_len, orb_bytes_loan_t *loan) {
+  if (!is_bytes() || loan == nullptr) {
+    return ORB_ERR_INVALID;
+  }
+
+  BytesRingHeader *hdr = bytes_header();
+  const uint32_t cap = hdr->cap_bytes;
+  if (max_len > static_cast<size_t>(cap - 4u)) {
+    return ORB_ERR_SIZE;
+  }
+
+  uint32_t cur = ctrl_.load(std::memory_order_acquire);
+  for (;;) {
+    if ((cur & kQueueWritingBit) != 0u) {
+      return ORB_ERR_BUSY;
+    }
+    if (ctrl_.compare_exchange_weak(cur, cur | kQueueWritingBit,
+                                    std::memory_order_acq_rel,
+                                    std::memory_order_relaxed)) {
+      break;
+    }
+  }
+
+  const uint32_t max_len32 = static_cast<uint32_t>(max_len);
+  const uint32_t fb = BytesFrameStride(max_len32);
+  uint32_t frame_pos = 0u;
+  uint32_t skip_pos = 0u;
+  uint32_t skip_len = 0u;
+  BytesReserveLocked(hdr, fb, true, &frame_pos, &skip_pos, &skip_len);
+
+  loan->_dev = this;
+  loan->data = bytes_ring() + (frame_pos % cap) + 4u;
+  loan->capacity = max_len;
+  loan->_frame_pos = frame_pos;
+  loan->_skip_pos = skip_pos;
+  loan->_skip_len = skip_len;
+  return ORB_OK;
+}
+
+orb_err uorb::DeviceNode::LoanBytesSend(orb_bytes_loan_t *loan, size_t actual_len) {
+  if (!is_bytes() || loan == nullptr || loan->_dev != this || loan->data == nullptr) {
+    return ORB_ERR_INVALID;
+  }
+  if (actual_len > loan->capacity) {
+    return ORB_ERR_SIZE;
+  }
+
+  const uint32_t cur_ctrl = ctrl_.load(std::memory_order_relaxed);
+  BytesCommitLocked(bytes_header(), loan->_frame_pos, loan->_skip_pos, loan->_skip_len,
+                    static_cast<uint32_t>(actual_len), cur_ctrl);
+  loan->_dev = nullptr;
+  loan->data = nullptr;
+  loan->capacity = 0u;
+  loan->_frame_pos = 0u;
+  loan->_skip_pos = 0u;
+  loan->_skip_len = 0u;
+  return ORB_OK;
+}
+
+void uorb::DeviceNode::LoanBytesCancel(orb_bytes_loan_t *loan) {
+  if (!is_bytes() || loan == nullptr || loan->_dev != this) {
+    return;
+  }
+  ctrl_.fetch_and(~kQueueWritingBit, std::memory_order_release);
+  loan->_dev = nullptr;
+  loan->data = nullptr;
+  loan->capacity = 0u;
+  loan->_frame_pos = 0u;
+  loan->_skip_pos = 0u;
+  loan->_skip_len = 0u;
+}
+
+orb_err uorb::DeviceNode::CopyBytes(void *dst, size_t dst_cap, size_t *out_len,
+                                    unsigned *sub_pos_ptr) const {
+  if (!is_bytes() || sub_pos_ptr == nullptr || (dst == nullptr && dst_cap > 0u)) {
+    return ORB_ERR_INVALID;
+  }
+
+  const BytesRingHeader *hdr = bytes_header();
+  const uint8_t *ring = bytes_ring();
+  const uint32_t cap = hdr->cap_bytes;
+  const uint32_t mod = hdr->pos_mod;
+
+  uint32_t ep_slot = 0u;
+  for (;;) {
+    ep_slot = hdr->read_epoch.load(std::memory_order_acquire) & 1u;
+    hdr->epoch_readers[ep_slot].fetch_add(1u, std::memory_order_seq_cst);
+    if ((hdr->read_epoch.load(std::memory_order_seq_cst) & 1u) == ep_slot) {
+      break;
+    }
+    hdr->epoch_readers[ep_slot].fetch_sub(1u, std::memory_order_release);
+  }
+  struct EpochGuard {
+    const BytesRingHeader *h;
+    uint32_t slot;
+    ~EpochGuard() { h->epoch_readers[slot].fetch_sub(1u, std::memory_order_release); }
+  } guard{hdr, ep_slot};
+
+  for (;;) {
+    const uint32_t probe1 = hdr->evict_probe_pos.load(std::memory_order_acquire);
+    const uint32_t wp = hdr->write_pos.load(std::memory_order_acquire);
+
+    uint32_t pos = *sub_pos_ptr;
+    if (BytesPosBehind(pos, probe1, mod)) {
+      pos = probe1;
+    }
+    if (pos == wp || !BytesPosBehind(pos, wp, mod)) {
+      *sub_pos_ptr = wp;
+      return ORB_ERR_NO_ENTRY;
+    }
+
+    const uint32_t off = pos % cap;
+    const uint32_t frame_hdr = LoadBytesHdr(ring, off);
+    const uint32_t probe2 = SeqlockReadBarrier(hdr->evict_probe_pos);
+    if (BytesPosBehind(pos, probe2, mod)) {
+      continue;
+    }
+
+    const uint32_t tag = BytesHdrTag(frame_hdr);
+    if (tag == kBytesHdrSkip) {
+      const uint32_t skip = BytesHdrVal(frame_hdr);
+      if (skip == 0u || skip > (cap - off)) {
+        continue;
+      }
+      *sub_pos_ptr = BytesPosAdd(pos, skip, mod);
+      continue;
+    }
+    if (tag != kBytesHdrData) {
+      continue;
+    }
+
+    const uint32_t msg_len = BytesHdrVal(frame_hdr);
+    if (msg_len > cap - 4u) {
+      continue;
+    }
+    const uint32_t stride = BytesFrameStride(msg_len);
+    if (stride > (cap - off)) {
+      continue;
+    }
+
+    if (dst_cap < static_cast<size_t>(msg_len)) {
+      *sub_pos_ptr = pos;
+      if (out_len != nullptr) {
+        *out_len = msg_len;
+      }
+      return ORB_ERR_SIZE;
+    }
+
+    if (msg_len > 0u) {
+      ReadPayload(dst, ring + off + 4u, msg_len);
+    }
+
+    const uint32_t probe3 = SeqlockReadBarrier(hdr->evict_probe_pos);
+    if (BytesPosBehind(pos, probe3, mod)) {
+      continue;
+    }
+
+    *sub_pos_ptr = BytesPosAdd(pos, stride, mod);
+    if (out_len != nullptr) {
+      *out_len = msg_len;
+    }
+    return ORB_OK;
+  }
 }
 
 bool uorb::DeviceNode::RegisterWaiter(detail::WaiterEntry *entry) {
@@ -443,6 +861,24 @@ void uorb::DeviceNode::mark_untracked_subscriber() {
 }
 
 unsigned uorb::DeviceNode::initial_generation() const {
+  if (is_bytes()) {
+    const BytesRingHeader *hdr = bytes_header();
+    const uint32_t wp = hdr->write_pos.load(std::memory_order_acquire);
+    if (meta_.o_durability == ORB_DURABILITY_VOLATILE) {
+      return wp;
+    }
+    const bool published = (packed_meta_.load(std::memory_order_acquire) & kFlagPublished) != 0u;
+    if (!published) {
+      return 0u;
+    }
+    const uint32_t ep = hdr->evict_probe_pos.load(std::memory_order_acquire);
+    const uint32_t lfp = hdr->last_frame_pos.load(std::memory_order_acquire);
+    if (ep == wp || BytesPosBehind(lfp, ep, hdr->pos_mod)) {
+      return wp;
+    }
+    return lfp;
+  }
+
   const uint16_t q = queue_size();
   if (q == 1u) {
     return (meta_.o_durability == ORB_DURABILITY_VOLATILE)
@@ -480,14 +916,20 @@ void uorb::DeviceNode::FillStatus(orb_status *status) const {
   const uint32_t pm = packed_meta_.load(std::memory_order_acquire);
   const uint32_t sub = (pm >> kSubCountShift) & kCountFieldMask;
   const uint32_t pub = (pm >> kPubCountShift) & kCountFieldMask;
-  const uint16_t q = queue_size();
-  status->queue_size = q;
+  if (is_bytes()) {
+    const uint32_t cap = bytes_header()->cap_bytes;
+    status->queue_size = static_cast<uint16_t>(cap > 0xFFFFu ? 0xFFFFu : cap);
+    status->latest_data_index = ctrl_.load(std::memory_order_acquire) >> kQueueGenShift;
+  } else {
+    const uint16_t q = queue_size();
+    status->queue_size = q;
+    status->latest_data_index = (q == 1u)
+                                    ? (ctrl_.load(std::memory_order_acquire) >> kStateGenShift)
+                                    : (ctrl_.load(std::memory_order_acquire) >> kQueueGenShift);
+  }
   status->subscriber_count = static_cast<uint8_t>(sub > kMaxCounterValue ? kMaxCounterValue : sub);
   status->has_untracked_subscriber = (pm & kFlagUntrackedSub) != 0u;
   status->publisher_count = static_cast<uint8_t>(pub > kMaxCounterValue ? kMaxCounterValue : pub);
   status->has_untracked_publisher = (pm & kFlagUntrackedPub) != 0u;
-  status->latest_data_index = (q == 1u)
-                                  ? (ctrl_.load(std::memory_order_acquire) >> kStateGenShift)
-                                  : (ctrl_.load(std::memory_order_acquire) >> kQueueGenShift);
   status->last_publish_time_us = LoadLastPublishTime();
 }

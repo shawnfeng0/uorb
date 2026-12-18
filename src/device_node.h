@@ -52,6 +52,13 @@ class DeviceNode {
   // Publish data to this node (lock-free Try-CAS; returns ORB_ERR_BUSY on concurrent write collision).
   orb_err Publish(const void *data);
 
+  // Variable-length byte-stream publish / loan / copy APIs (only valid when is_bytes() is true).
+  orb_err PublishBytes(const void *data, size_t len);
+  orb_err LoanBytes(size_t max_len, orb_bytes_loan_t *loan);
+  orb_err LoanBytesSend(orb_bytes_loan_t *loan, size_t actual_len);
+  void LoanBytesCancel(orb_bytes_loan_t *loan);
+  orb_err CopyBytes(void *dst, size_t dst_cap, size_t *out_len, unsigned *sub_pos) const;
+
   void FillStatus(orb_status *status) const;
 
   void add_subscriber();
@@ -77,11 +84,12 @@ class DeviceNode {
   bool UnregisterWaiter(detail::WaiterEntry *entry);
   void RearmWaiter(detail::WaiterEntry *entry);
 
-  // Returns the number of updated data relative to the parameter 'generation'
+  // Returns the number of updated samples (fixed) or pending bytes (bytes topic) relative to 'generation'
   unsigned updates_available(unsigned generation) const;
   unsigned initial_generation() const;
 
   const orb_metadata &meta() const { return meta_; }
+  bool is_bytes() const { return meta_.o_size == 0u; }
   uint8_t instance() const {
     return static_cast<uint8_t>(packed_meta_.load(std::memory_order_relaxed) >> kInstanceShift);
   }
@@ -102,6 +110,20 @@ class DeviceNode {
  private:
   friend uORBTest::UnitTest;
 
+  // Inline control header placed immediately after DeviceNode ONLY for variable-length byte-stream topics.
+  // Keeps fixed-size DeviceNode at 0 B extra overhead (20 B on 32-bit / 32 B on 64-bit).
+  struct BytesRingHeader {
+    std::atomic<uint32_t> write_pos{0};
+    std::atomic<uint32_t> evict_probe_pos{0};
+    std::atomic<uint32_t> evict_pos{0};
+    std::atomic<uint32_t> last_frame_pos{0};
+    std::atomic<uint32_t> read_epoch{0};
+    mutable std::atomic<uint32_t> epoch_readers[2];
+    uint32_t cap_bytes{0};
+    uint32_t pos_mod{0};
+    uint32_t unacked_evict{0};
+  };
+
   static constexpr uint8_t kMaxCounterValue = 0x7Fu;
   static constexpr uintptr_t kWaitArmedBit = 1u;
 
@@ -111,10 +133,20 @@ class DeviceNode {
   static constexpr uint32_t kStateGenShift = 2u;
   static constexpr uint32_t kStateGenMask = 0x3FFFFFFFu;
 
-  // Queue (queue_size >= 2) ctrl_ layout: [31b commit_gen | 1b WRITING]
+  // Queue (queue_size >= 2) & Bytes ctrl_ layout: [31b commit_gen/publish_count | 1b WRITING]
   static constexpr uint32_t kQueueWritingBit = 0x00000001u;
   static constexpr uint32_t kQueueGenShift = 1u;
   static constexpr uint32_t kQueueGenMask = 0x7FFFFFFFu;
+
+  // Variable-length byte ring frame header layout: [2b tag | 30b len/skip]
+  static constexpr uint32_t kBytesHdrShift = 30u;
+  static constexpr uint32_t kBytesHdrTagMask = 0x3u << kBytesHdrShift;
+  static constexpr uint32_t kBytesHdrValMask = (1u << kBytesHdrShift) - 1u;
+  static constexpr uint32_t kBytesHdrFree = 0u;
+  static constexpr uint32_t kBytesHdrData = 1u << kBytesHdrShift;
+  static constexpr uint32_t kBytesHdrSkip = 2u << kBytesHdrShift;
+  static constexpr uint32_t kBytesMinCap = 8u;
+  static constexpr uint32_t kBytesMaxCap = 0x10000000u;  // 256 MiB (guarantees pos_mod >= 15 * cap)
 
   // Packed atomic packed_meta_ layout:
   //   bits [3:0]   : state_flags (kFlagPublished, kFlagUntrackedSub, kFlagUntrackedPub)
@@ -149,7 +181,27 @@ class DeviceNode {
                : ((static_cast<size_t>(item_sz) + kAlign - 1u) & ~(kAlign - 1u));
   }
 
+  static uint32_t AlignedBytesCapacity(const struct orb_metadata &meta) {
+    const uint32_t raw_cap = orb_meta_bytes_capacity(&meta);
+    if (raw_cap < kBytesMinCap || raw_cap > kBytesMaxCap) {
+      return 0u;
+    }
+    const uint32_t aligned = (raw_cap + 3u) & ~3u;
+    return (aligned <= kBytesMaxCap) ? aligned : 0u;
+  }
+
   static size_t AllocationSize(const struct orb_metadata &meta) {
+    if (orb_meta_is_bytes(&meta)) {
+      const uint32_t cap = AlignedBytesCapacity(meta);
+      if (cap == 0u) {
+        return 0u;
+      }
+      const size_t overhead = sizeof(DeviceNode) + sizeof(BytesRingHeader);
+      if (static_cast<size_t>(cap) > SIZE_MAX - overhead) {
+        return 0u;
+      }
+      return overhead + static_cast<size_t>(cap);
+    }
     const uint16_t q = (meta.o_queue_size == 0u) ? 1u : meta.o_queue_size;
     const size_t slots = (q == 1u) ? 2u : static_cast<size_t>(q);
     const size_t stride = SlotStride(meta.o_size);
@@ -165,7 +217,7 @@ class DeviceNode {
     return (meta_.o_queue_size == 0u) ? 1u : meta_.o_queue_size;
   }
 
-  bool is_state_pp() const { return queue_size() == 1u; }
+  bool is_state_pp() const { return !is_bytes() && queue_size() == 1u; }
 
   uint32_t physical_slots() const {
     const uint16_t q = queue_size();
@@ -181,6 +233,28 @@ class DeviceNode {
   const uint8_t *ring_buffer() const {
     return reinterpret_cast<const uint8_t *>(this) + sizeof(DeviceNode);
   }
+
+  BytesRingHeader *bytes_header() {
+    return reinterpret_cast<BytesRingHeader *>(ring_buffer());
+  }
+
+  const BytesRingHeader *bytes_header() const {
+    return reinterpret_cast<const BytesRingHeader *>(ring_buffer());
+  }
+
+  uint8_t *bytes_ring() {
+    return ring_buffer() + sizeof(BytesRingHeader);
+  }
+
+  const uint8_t *bytes_ring() const {
+    return ring_buffer() + sizeof(BytesRingHeader);
+  }
+
+  void BytesReserveLocked(BytesRingHeader *hdr, uint32_t fb, bool for_loan,
+                          uint32_t *out_frame_pos, uint32_t *out_skip_pos,
+                          uint32_t *out_skip_len);
+  void BytesCommitLocked(BytesRingHeader *hdr, uint32_t frame_pos, uint32_t skip_pos,
+                         uint32_t skip_len, uint32_t actual_len, uint32_t cur_ctrl);
 
   static size_t GenSlot(uint32_t g, uint32_t q, uint32_t mod) {
     return (mod == 0u) ? static_cast<size_t>(g & (q - 1u))

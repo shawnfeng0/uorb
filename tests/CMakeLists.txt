@@ -14,6 +14,7 @@ set(TEST_SOURCE
         uorb_event_source_test.cc
         event_loop_test.cc
         event_poll_internal_test.cc
+        bytes_stream_test.cc
         )
 add_executable(${PROJECT_NAME} ${TEST_SOURCE})
 target_link_libraries(${PROJECT_NAME} PRIVATE GTest::gtest_main uorb uorb_unittests_msgs)

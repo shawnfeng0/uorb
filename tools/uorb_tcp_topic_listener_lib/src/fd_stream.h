@@ -48,6 +48,7 @@ class Fd {
   static void mark_non_block(int fd) {
     auto ret = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
     assert(-1 != ret);
+    (void)ret;
   }
 
   int fd_;

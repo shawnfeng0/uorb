@@ -5,6 +5,8 @@
 
 #include <uorb/uorb.h>
 
+#include <time.h>
+
 #include <new>
 
 #include "base/allocator.h"
@@ -79,17 +81,29 @@ struct ReceiverLocal {
   bool Copy(void *buffer) {
     const bool ok = dev.Copy(buffer, &last_generation);
     if (ok) {
-      auto *ev = event_source.load(std::memory_order_acquire);
-      if (ev != nullptr &&
-          ev->waiter_registered.load(std::memory_order_acquire) != 0u &&
-          ev->signaled.load(std::memory_order_acquire) != 0u) {
-        dev.RearmWaiter(ev);
-        if (updates_available() > 0u) {
-          ev->notify_waiters();
-        }
-      }
+      RearmAfterConsume();
     }
     return ok;
+  }
+
+  orb_err CopyBytes(void *buffer, size_t buffer_cap, size_t *out_len) {
+    const orb_err err = dev.CopyBytes(buffer, buffer_cap, out_len, &last_generation);
+    if (err == ORB_OK) {
+      RearmAfterConsume();
+    }
+    return err;
+  }
+
+  void RearmAfterConsume() {
+    auto *ev = event_source.load(std::memory_order_acquire);
+    if (ev != nullptr &&
+        ev->waiter_registered.load(std::memory_order_acquire) != 0u &&
+        ev->signaled.load(std::memory_order_acquire) != 0u) {
+      dev.RearmWaiter(ev);
+      if (updates_available() > 0u) {
+        ev->notify_waiters();
+      }
+    }
   }
 
   unsigned updates_available() const { return dev.updates_available(last_generation); }
@@ -184,7 +198,7 @@ orb_err orb_pub_publish(orb_pub_t pub, const void *data) {
 }
 
 orb_err orb_pub_publish_once(const struct orb_metadata *meta, const void *data) {
-  if (!meta || !data) {
+  if (!meta || !data || orb_meta_is_bytes(meta)) {
     return ORB_ERR_INVALID;
   }
 
@@ -197,6 +211,55 @@ orb_err orb_pub_publish_once(const struct orb_metadata *meta, const void *data) 
 
   dev->mark_untracked_publisher();
   return dev->Publish(data);
+}
+
+orb_err orb_pub_publish_bytes(orb_pub_t pub, const void *data, size_t len) {
+  if (!pub._handle || (data == nullptr && len > 0u)) {
+    return ORB_ERR_INVALID;
+  }
+
+  auto &dev = *reinterpret_cast<uorb::DeviceNode *>(pub._handle);
+  return dev.PublishBytes(data, len);
+}
+
+orb_err orb_pub_publish_bytes_once(const struct orb_metadata *meta, const void *data, size_t len) {
+  if (!meta || !orb_meta_is_bytes(meta) || (data == nullptr && len > 0u)) {
+    return ORB_ERR_INVALID;
+  }
+
+  auto &device_master = DeviceMaster::get_instance();
+  DeviceNode *dev = nullptr;
+  orb_err err = device_master.OpenDeviceNode(*meta, 0, &dev);
+  if (err != ORB_OK) {
+    return err;
+  }
+
+  dev->mark_untracked_publisher();
+  return dev->PublishBytes(data, len);
+}
+
+orb_err orb_pub_loan_bytes(orb_pub_t pub, size_t max_len, orb_bytes_loan_t *loan) {
+  if (!pub._handle || !loan) {
+    return ORB_ERR_INVALID;
+  }
+  auto &dev = *reinterpret_cast<uorb::DeviceNode *>(pub._handle);
+  return dev.LoanBytes(max_len, loan);
+}
+
+orb_err orb_pub_loan_send(orb_bytes_loan_t *loan, size_t actual_len) {
+  if (!loan || !loan->_dev) {
+    return ORB_ERR_INVALID;
+  }
+  auto *dev = reinterpret_cast<uorb::DeviceNode *>(loan->_dev);
+  return dev->LoanBytesSend(loan, actual_len);
+}
+
+void orb_pub_loan_cancel(orb_bytes_loan_t *loan) {
+  if (!loan || !loan->_dev) {
+    return;
+  }
+  auto *dev = reinterpret_cast<uorb::DeviceNode *>(loan->_dev);
+  dev->LoanBytesCancel(loan);
 }
 
 orb_err orb_sub_create(orb_sub_t *sub, const struct orb_metadata *meta) {
@@ -241,12 +304,15 @@ orb_err orb_sub_copy(orb_sub_t sub, void *buffer) {
   }
 
   auto &r = *reinterpret_cast<ReceiverLocal *>(sub._handle);
+  if (r.dev.is_bytes()) {
+    return ORB_ERR_INVALID;
+  }
 
   return r.Copy(buffer) ? ORB_OK : ORB_ERR_NO_ENTRY;
 }
 
 orb_err orb_sub_copy_once(const struct orb_metadata *meta, void *buffer) {
-  if (!meta || !buffer) {
+  if (!meta || !buffer || orb_meta_is_bytes(meta)) {
     return ORB_ERR_INVALID;
   }
 
@@ -264,6 +330,37 @@ orb_err orb_sub_copy_once(const struct orb_metadata *meta, void *buffer) {
   dev->mark_untracked_subscriber();
   unsigned last_generation_ = dev->initial_generation();
   return dev->Copy(buffer, &last_generation_) ? ORB_OK : ORB_ERR_NO_ENTRY;
+}
+
+orb_err orb_sub_copy_bytes(orb_sub_t sub, void *buffer, size_t buffer_cap, size_t *out_len) {
+  if (!sub._handle || (buffer == nullptr && buffer_cap > 0u)) {
+    return ORB_ERR_INVALID;
+  }
+
+  auto &r = *reinterpret_cast<ReceiverLocal *>(sub._handle);
+  return r.CopyBytes(buffer, buffer_cap, out_len);
+}
+
+orb_err orb_sub_copy_bytes_once(const struct orb_metadata *meta, void *buffer,
+                                size_t buffer_cap, size_t *out_len) {
+  if (!meta || !orb_meta_is_bytes(meta) || (buffer == nullptr && buffer_cap > 0u)) {
+    return ORB_ERR_INVALID;
+  }
+
+  if (meta->o_durability == ORB_DURABILITY_VOLATILE) {
+    return ORB_ERR_NO_ENTRY;
+  }
+
+  auto &device_master = DeviceMaster::get_instance();
+  DeviceNode *dev = nullptr;
+  orb_err err = device_master.OpenDeviceNode(*meta, 0, &dev);
+  if (err != ORB_OK) {
+    return err;
+  }
+
+  dev->mark_untracked_subscriber();
+  unsigned pos = dev->initial_generation();
+  return dev->CopyBytes(buffer, buffer_cap, out_len, &pos);
 }
 
 bool orb_sub_check_update(orb_sub_t sub) {
@@ -367,7 +464,16 @@ const char *orb_strerror(orb_err err) {
       return "Already exists";
     case ORB_ERR_NO_ENTRY:
       return "Not found / no data";
+    case ORB_ERR_SIZE:
+      return "Message size out of range";
     default:
       return "Unknown error";
   }
+}
+
+orb_abstime_us orb_absolute_time_us(void) {
+  struct timespec ts = {0, 0};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<orb_abstime_us>(ts.tv_sec) * 1000000ULL +
+         static_cast<orb_abstime_us>(ts.tv_nsec) / 1000ULL;
 }

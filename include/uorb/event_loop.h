@@ -113,6 +113,47 @@ class EventLoop {
     return RegisterEntry(entry);
   }
 
+  /// Subscribe to a variable-length byte-stream topic (defined with ORB_DEFINE_BYTES).
+  /// Callback signature: void(const void *data, size_t len).
+  /// max_frame_bytes == 0 defaults to (orb_meta_bytes_capacity(&meta) - 4).
+  template <const orb_metadata &meta, typename Callback>
+  Token SubscribeBytes(Callback &&cb, unsigned instance = 0,
+                       ConsumePolicy policy = ConsumePolicy::kSingle,
+                       size_t max_frame_bytes = 0) {
+    if (!base_._handle || !orb_meta_is_bytes(&meta)) return kInvalidToken;
+
+    const uint32_t ring_cap = orb_meta_bytes_capacity(&meta);
+    if (ring_cap < 8u) return kInvalidToken;
+    const size_t buf_cap = (max_frame_bytes > 0u) ? max_frame_bytes
+                                                  : static_cast<size_t>(ring_cap - 4u);
+
+    orb_sub_t sub = ORB_SUB_INITIALIZER;
+    if (orb_sub_create_multi(&sub, &meta, instance) != ORB_OK) return kInvalidToken;
+
+    uevent_source_t source = orb_sub_event_source(sub);
+    if (!source._handle) {
+      orb_sub_destroy(&sub);
+      return kInvalidToken;
+    }
+
+    void *scratch = detail::Alloc(buf_cap);
+    if (!scratch) {
+      orb_sub_destroy(&sub);
+      return kInvalidToken;
+    }
+
+    using Callable = typename std::decay<Callback>::type;
+    auto *entry = detail::New<BytesEntry<Callable>>(
+        sub, source, policy, scratch, buf_cap, std::forward<Callback>(cb));
+    if (!entry) {
+      detail::Free(scratch);
+      orb_sub_destroy(&sub);
+      return kInvalidToken;
+    }
+
+    return RegisterEntry(entry);
+  }
+
   /// Member-function overload for Subscribe().
   template <const orb_metadata &meta, typename C, typename R>
   Token Subscribe(R (C::*method)(const typename msg::TypeMap<meta>::type &),
@@ -277,6 +318,68 @@ class EventLoop {
       }
     }
 
+    Callable cb;
+  };
+
+  template <typename Callable>
+  struct BytesEntry final : EntryBase {
+    template <typename G>
+    BytesEntry(orb_sub_t s, uevent_source_t src, ConsumePolicy p, void *buf, size_t cap, G &&g)
+        : EntryBase(s, src, p), scratch(buf), scratch_cap(cap), cb(std::forward<G>(g)) {}
+
+    ~BytesEntry() override {
+      if (scratch) {
+        detail::Free(scratch);
+        scratch = nullptr;
+      }
+    }
+
+    void Dispatch(const std::atomic<bool> &quit_requested) override {
+      switch (policy) {
+        case ConsumePolicy::kSingle: {
+          if (orb_sub_check_update(sub)) {
+            size_t len = 0u;
+            if (orb_sub_copy_bytes(sub, scratch, scratch_cap, &len) == ORB_OK) {
+              cb(static_cast<const void *>(scratch), len);
+            }
+          }
+          break;
+        }
+        case ConsumePolicy::kLatestOnly: {
+          size_t len = 0u;
+          bool has_msg = false;
+          for (uint32_t i = 0; i < kMaxDrainIterations && orb_sub_check_update(sub); ++i) {
+            size_t cur_len = 0u;
+            if (orb_sub_copy_bytes(sub, scratch, scratch_cap, &cur_len) == ORB_OK) {
+              len = cur_len;
+              has_msg = true;
+            } else {
+              break;
+            }
+          }
+          if (has_msg) {
+            cb(static_cast<const void *>(scratch), len);
+          }
+          break;
+        }
+        case ConsumePolicy::kDrainAll: {
+          for (uint32_t i = 0; i < kMaxDrainIterations && orb_sub_check_update(sub); ++i) {
+            size_t len = 0u;
+            if (orb_sub_copy_bytes(sub, scratch, scratch_cap, &len) != ORB_OK) {
+              break;
+            }
+            cb(static_cast<const void *>(scratch), len);
+            if (quit_requested.load(std::memory_order_acquire) || pending_destroy) {
+              break;
+            }
+          }
+          break;
+        }
+      }
+    }
+
+    void *scratch{nullptr};
+    size_t scratch_cap{0};
     Callable cb;
   };
 

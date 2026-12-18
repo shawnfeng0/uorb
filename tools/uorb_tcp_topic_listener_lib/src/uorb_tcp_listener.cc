@@ -58,6 +58,11 @@ static void CmdListener(uorb::listener::Fd &fd,
     return;
   }
 
+  if (orb_meta_is_bytes(meta)) {
+    fd.write("Topic '" + topic_name + "' is a variable-length byte stream (no structured fields).\n");
+    return;
+  }
+
   orb_sub_t sub = ORB_SUB_INITIALIZER;
   if (orb_sub_create(&sub, meta) != ORB_OK) {
     fd.write("Failed to create subscription\n");

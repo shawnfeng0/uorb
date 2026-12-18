@@ -15,3 +15,6 @@ target_link_libraries(cpp_pub_sub_multi PRIVATE uorb_examples_msgs uorb Threads:
 
 add_executable(cpp_subscription_interval cpp_subscription_interval.cc)
 target_link_libraries(cpp_subscription_interval PRIVATE uorb_examples_msgs uorb Threads::Threads)
+
+add_executable(cpp_bytes_stream cpp_bytes_stream.cc)
+target_link_libraries(cpp_bytes_stream PRIVATE uorb Threads::Threads)

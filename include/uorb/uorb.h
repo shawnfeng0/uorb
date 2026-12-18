@@ -7,8 +7,8 @@
 
 #include <inttypes.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
-#include <time.h>
 
 #include <uevent/uevent.h>
 
@@ -31,6 +31,7 @@ typedef enum {
   ORB_ERR_BUSY = -3,
   ORB_ERR_EXIST = -4,
   ORB_ERR_NO_ENTRY = -5,
+  ORB_ERR_SIZE = -6,
 } orb_err;
 
 /**
@@ -71,12 +72,28 @@ struct orb_metadata {
   const char *o_fields;             /**< semicolon separated list of fields (with type) */
   orb_instance_slot_t *o_instances; /**< mutable runtime instance table in .bss (length = o_max_instances) */
   uint32_t o_name_hash;             /**< compile-time FNV-1a 32-bit hash of o_name */
-  const uint16_t o_size;            /**< object size */
-  const uint16_t o_size_no_padding; /**< object size w/o padding (external logger contract, not used by library) */
-  uint16_t o_queue_size;            /**< maximum number of queued samples */
+  const uint16_t o_size;            /**< object size (0 for variable-length byte-stream topics) */
+  const uint16_t o_size_no_padding; /**< fixed: size w/o padding; bytes: high 16 bits of ring capacity */
+  uint16_t o_queue_size;            /**< fixed: max queued samples; bytes: low 16 bits of ring capacity */
   uint8_t o_durability;             /**< orb_durability_t (default: ORB_DURABILITY_DURABLE) */
   uint8_t o_max_instances;          /**< capacity of o_instances (1..ORB_MULTI_MAX_INSTANCES) */
 };
+
+/**
+ * Returns true if meta describes a variable-length byte-stream topic (defined with ORB_DEFINE_BYTES).
+ */
+static inline bool orb_meta_is_bytes(const struct orb_metadata *meta) {
+  return meta != NULL && meta->o_size == 0u;
+}
+
+/**
+ * Returns the byte ring capacity in bytes for a byte-stream topic, or 0 for fixed-size topics.
+ */
+static inline uint32_t orb_meta_bytes_capacity(const struct orb_metadata *meta) {
+  return orb_meta_is_bytes(meta)
+             ? (((uint32_t)meta->o_size_no_padding << 16u) | (uint32_t)meta->o_queue_size)
+             : 0u;
+}
 
 /**
  * The status of a topic
@@ -139,6 +156,24 @@ struct TypeMap;
 #endif
 
 /**
+ * Declare (prototype) a variable-length byte-stream topic.
+ *
+ * Byte-stream topics carry variable-length raw payloads (0 .. cap_bytes - 4 bytes)
+ * in a contiguous overwrite ring buffer with writer-side zero-copy Loan + shrink-on-send.
+ */
+#if defined(__cplusplus)
+#define ORB_DECLARE_BYTES(_name)          \
+  namespace uorb {                        \
+  namespace msg {                         \
+  extern const struct orb_metadata _name; \
+  }                                       \
+  }                                       \
+  extern "C" const struct orb_metadata *const __orb_##_name
+#else
+#define ORB_DECLARE_BYTES(_name) extern const struct orb_metadata *const __orb_##_name
+#endif
+
+/**
  * Define (instantiate) the uORB metadata for a topic.
  *
  * The uORB metadata is used to help ensure that updates and
@@ -191,11 +226,53 @@ struct TypeMap;
 #define ORB_DEFINE_SELECT(_1, _2, _3, _4, _5, _6, _7, NAME, ...) NAME
 #define ORB_DEFINE(...) \
   ORB_DEFINE_SELECT(__VA_ARGS__, ORB_DEFINE_7, ORB_DEFINE_6, ORB_DEFINE_5, ORB_DEFINE_4, ORB_DEFINE_3)(__VA_ARGS__)
+
+/**
+ * Define (instantiate) a variable-length byte-stream topic.
+ *
+ * Forms:
+ *   ORB_DEFINE_BYTES(name, cap_bytes);
+ *   ORB_DEFINE_BYTES(name, cap_bytes, durability);
+ *   ORB_DEFINE_BYTES(name, cap_bytes, durability, max_instances);
+ *
+ * cap_bytes is rounded up to a 4-byte multiple and must be in [8, 256 MiB].
+ * Each frame occupies align_up4(4 + payload_len) bytes in the ring; the maximum
+ * single-frame payload is (aligned_cap_bytes - 4) bytes.
+ */
+#define ORB_DEFINE_BYTES_2(_name, _cap_bytes) \
+  ORB_DEFINE_BYTES_4(_name, _cap_bytes, ORB_DURABILITY_DURABLE, ORB_MULTI_MAX_INSTANCES)
+#define ORB_DEFINE_BYTES_3(_name, _cap_bytes, _durability) \
+  ORB_DEFINE_BYTES_4(_name, _cap_bytes, _durability, ORB_MULTI_MAX_INSTANCES)
+#define ORB_DEFINE_BYTES_4(_name, _cap_bytes, _durability, _max_instances)                        \
+  static_assert(static_cast<uint64_t>(_cap_bytes) >= 8ULL &&                                      \
+                    static_cast<uint64_t>(_cap_bytes) <= 0x10000000ULL,                           \
+                "uORB byte-stream capacity must be in [8, 256 MiB]");                             \
+  static_assert((_max_instances) >= 1 && (_max_instances) <= ORB_MULTI_MAX_INSTANCES &&           \
+                    (_max_instances) <= 255,                                                      \
+                "uORB topic max_instances must be in [1, ORB_MULTI_MAX_INSTANCES]");              \
+  static orb_instance_slot_t __orb_instances_##_name[_max_instances]{};                           \
+  const struct orb_metadata uorb::msg::_name = {                                                  \
+      #_name,                                                                                     \
+      "",                                                                                         \
+      __orb_instances_##_name,                                                                    \
+      uorb::topic_hash(#_name),                                                                   \
+      0u,                                                                                         \
+      static_cast<uint16_t>((((static_cast<uint32_t>(_cap_bytes) + 3u) & ~3u) >> 16u) & 0xFFFFu), \
+      static_cast<uint16_t>(((static_cast<uint32_t>(_cap_bytes) + 3u) & ~3u) & 0xFFFFu),          \
+      static_cast<uint8_t>(_durability),                                                          \
+      static_cast<uint8_t>(_max_instances)};                                                      \
+  extern "C" const struct orb_metadata *const __orb_##_name = &uorb::msg::_name;                  \
+  struct hack
+#define ORB_DEFINE_BYTES_SELECT(_1, _2, _3, _4, NAME, ...) NAME
+#define ORB_DEFINE_BYTES(...) \
+  ORB_DEFINE_BYTES_SELECT(__VA_ARGS__, ORB_DEFINE_BYTES_4, ORB_DEFINE_BYTES_3, ORB_DEFINE_BYTES_2)(__VA_ARGS__)
 #else
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 #define ORB_DEFINE(...) _Static_assert(0, "ORB_DEFINE is only supported in C++ translation units")
+#define ORB_DEFINE_BYTES(...) _Static_assert(0, "ORB_DEFINE_BYTES is only supported in C++ translation units")
 #else
 #define ORB_DEFINE(...) typedef char ORB_DEFINE_is_only_supported_in_Cplusplus_translation_units[-1]
+#define ORB_DEFINE_BYTES(...) typedef char ORB_DEFINE_BYTES_is_only_supported_in_Cplusplus_translation_units[-1]
 #endif
 #endif
 
@@ -206,13 +283,16 @@ extern "C" {
 /**
  * Public C API index:
  *
- * - Metadata: ORB_ID(), ORB_DECLARE(), ORB_DEFINE(), orb_metadata.
- * - Publication: orb_pub_create(), orb_pub_create_multi(),
+ * - Metadata: ORB_ID(), ORB_DECLARE(), ORB_DEFINE(), ORB_DECLARE_BYTES(),
+ *   ORB_DEFINE_BYTES(), orb_meta_is_bytes(), orb_meta_bytes_capacity().
+ * - Publication (fixed): orb_pub_create(), orb_pub_create_multi(),
  *   orb_pub_destroy(), orb_pub_publish(), orb_pub_publish_once().
- * - Subscription: orb_sub_create(),
- *   orb_sub_create_multi(), orb_sub_destroy(), orb_sub_copy(),
- *   orb_sub_copy_once(), orb_sub_check_update(),
- *   orb_sub_event_source().
+ * - Publication (bytes): orb_pub_publish_bytes(), orb_pub_publish_bytes_once(),
+ *   orb_pub_loan_bytes(), orb_pub_loan_send(), orb_pub_loan_cancel().
+ * - Subscription (fixed): orb_sub_create(), orb_sub_create_multi(),
+ *   orb_sub_destroy(), orb_sub_copy(), orb_sub_copy_once(),
+ *   orb_sub_check_update(), orb_sub_event_source().
+ * - Subscription (bytes): orb_sub_copy_bytes(), orb_sub_copy_bytes_once().
  * - Introspection: orb_exists(), orb_group_count(),
  *   orb_get_topic_status(), orb_for_each_topic(), orb_version(), orb_strerror().
  * - Memory / RTOS: orb_set_allocator(), orb_topic_preallocate().
@@ -244,6 +324,24 @@ typedef struct {
 } orb_sub_t;
 
 #define ORB_SUB_INITIALIZER {NULL}
+
+/**
+ * Writer-side zero-copy reservation handle for variable-length byte-stream topics.
+ *
+ * Obtained via orb_pub_loan_bytes() and finalized with orb_pub_loan_send(actual_len)
+ * (which shrinks the ring allocation to actual_len with zero wasted tail bytes) or
+ * aborted with orb_pub_loan_cancel(). Caller-owned stack struct (zero heap allocation).
+ */
+typedef struct {
+  void *_dev;          /**< internal DeviceNode pointer (NULL when inactive) */
+  void *data;          /**< writable contiguous payload buffer inside ring */
+  size_t capacity;     /**< reserved payload capacity in bytes */
+  uint32_t _frame_pos; /**< internal frame start position */
+  uint32_t _skip_pos;  /**< internal wrap-SKIP start position */
+  uint32_t _skip_len;  /**< internal wrap-SKIP length (0 if no wrap) */
+} orb_bytes_loan_t;
+
+#define ORB_BYTES_LOAN_INITIALIZER {NULL, NULL, 0, 0, 0, 0}
 
 /**
  * Create a publication handle for topic instance 0.
@@ -311,6 +409,49 @@ orb_err orb_pub_publish(orb_pub_t pub, const void *data);
  * @return @see orb_pub_publish()
  */
 orb_err orb_pub_publish_once(const struct orb_metadata *meta, const void *data);
+
+/**
+ * Publish a variable-length byte frame to a byte-stream topic (defined with ORB_DEFINE_BYTES).
+ *
+ * Lock-free overwrite ring: slow readers never block writers. Returns ORB_ERR_SIZE
+ * if len exceeds (orb_meta_bytes_capacity(meta) - 4), ORB_ERR_BUSY on concurrent
+ * write collision on the same instance, or ORB_ERR_INVALID if pub is not a bytes topic.
+ * A zero-length frame (len == 0) is valid (data may be NULL when len == 0).
+ */
+orb_err orb_pub_publish_bytes(orb_pub_t pub, const void *data, size_t len);
+
+/**
+ * Publish a variable-length byte frame on instance 0 without creating a publication handle.
+ */
+orb_err orb_pub_publish_bytes_once(const struct orb_metadata *meta, const void *data, size_t len);
+
+/**
+ * Reserve a contiguous writable payload buffer of up to max_len bytes inside a byte-stream ring.
+ *
+ * Enables zero-copy serialization directly into the ring buffer. Finalize with
+ * orb_pub_loan_send(loan, actual_len) to commit and shrink the reservation to actual_len
+ * (zero wasted tail bytes), or abort with orb_pub_loan_cancel(loan).
+ *
+ * While a loan is active on an instance, concurrent publishes/loans on the same instance
+ * return ORB_ERR_BUSY; readers remain lock-free and unaffected.
+ */
+orb_err orb_pub_loan_bytes(orb_pub_t pub, size_t max_len, orb_bytes_loan_t *loan);
+
+/**
+ * Commit a loaned byte frame with its actual written length (actual_len <= loan->capacity).
+ *
+ * Shrinks the ring advance to actual_len (unused tail bytes remain available for the next
+ * publish), wakes waiting subscribers, and clears the loan handle. Returns ORB_ERR_SIZE if
+ * actual_len > loan->capacity (leaving the loan active so the caller may retry or cancel).
+ */
+orb_err orb_pub_loan_send(orb_bytes_loan_t *loan, size_t actual_len);
+
+/**
+ * Abort an active byte-frame loan without publishing data or waking subscribers.
+ *
+ * Idempotent and NULL-safe.
+ */
+void orb_pub_loan_cancel(orb_bytes_loan_t *loan);
 
 /**
  * Create a subscription handle for topic instance 0.
@@ -393,6 +534,31 @@ orb_err orb_sub_copy(orb_sub_t sub, void *buffer);
  * @return @see orb_sub_copy()
  */
 orb_err orb_sub_copy_once(const struct orb_metadata *meta, void *buffer);
+
+/**
+ * Copy the next unread variable-length byte frame from a byte-stream subscription.
+ *
+ * Lock-free optimistic copy: if slow readers fall behind the ring capacity, older
+ * frames are automatically skipped to the oldest intact frame boundary.
+ *
+ * If buffer_cap is smaller than the next frame's length, *out_len (if non-NULL) is
+ * set to the required byte count, the subscriber cursor is NOT advanced, and
+ * ORB_ERR_SIZE is returned. Returns ORB_ERR_NO_ENTRY if no unread frame is available.
+ *
+ * @param sub         Subscription handle for a byte-stream topic.
+ * @param buffer      Destination buffer (may be NULL only when buffer_cap == 0).
+ * @param buffer_cap  Capacity of buffer in bytes.
+ * @param out_len     Optional output receiving copied length (or required length on ORB_ERR_SIZE).
+ * @return ORB_OK, ORB_ERR_NO_ENTRY, ORB_ERR_SIZE, or ORB_ERR_INVALID.
+ */
+orb_err orb_sub_copy_bytes(orb_sub_t sub, void *buffer, size_t buffer_cap, size_t *out_len);
+
+/**
+ * Copy the latest variable-length byte frame from instance 0 without a subscription handle.
+ *
+ * Returns ORB_ERR_NO_ENTRY for ORB_DURABILITY_VOLATILE or unpublished byte-stream topics.
+ */
+orb_err orb_sub_copy_bytes_once(const struct orb_metadata *meta, void *buffer, size_t buffer_cap, size_t *out_len);
 
 /**
  * Check whether a topic has been published to since the last orb_sub_copy.
@@ -543,13 +709,9 @@ const char *orb_strerror(orb_err err);
 typedef uint64_t orb_abstime_us;
 
 /**
- * Get absolute time in [us] (does not wrap).
+ * Get absolute time in [us] (monotonic, does not wrap).
  */
-static inline orb_abstime_us orb_absolute_time_us(void) {
-  struct timespec ts = {0, 0};
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (orb_abstime_us)(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
-}
+orb_abstime_us orb_absolute_time_us(void);
 
 /**
  * Compute the delta between a timestamp taken in the past and now.
@@ -582,6 +744,22 @@ inline orb_err publish(const typename msg::TypeMap<meta>::type &data) {
 template <const orb_metadata &meta>
 inline orb_err copy(typename msg::TypeMap<meta>::type &out) {
   return orb_sub_copy_once(&meta, &out);
+}
+
+/**
+ * C++ convenience wrapper around orb_pub_publish_bytes_once().
+ */
+template <const orb_metadata &meta>
+inline orb_err publish_bytes(const void *data, size_t len) {
+  return orb_pub_publish_bytes_once(&meta, data, len);
+}
+
+/**
+ * C++ convenience wrapper around orb_sub_copy_bytes_once().
+ */
+template <const orb_metadata &meta>
+inline orb_err copy_bytes(void *out, size_t cap, size_t *out_len) {
+  return orb_sub_copy_bytes_once(&meta, out, cap, out_len);
 }
 
 }  // namespace uorb
