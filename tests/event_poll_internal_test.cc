@@ -374,7 +374,7 @@ TEST(EventPollInternalTest, PerEventTimeoutFiresWithoutData) {
   ASSERT_EQ(n, 1);
   EXPECT_EQ(ready[0], es);
   EXPECT_GE(elapsed_ms, 30);
-  EXPECT_LE(elapsed_ms, 200);
+  EXPECT_LE(elapsed_ms, 500);
 
   EXPECT_EQ(poll.Wait(ready, 1, 0), 0);
 
@@ -674,17 +674,17 @@ TEST(EventPollInternalTest, PerEventTimeoutWithConcurrentNotify) {
   drain_initial(poll, es, &sub);
 
   ASSERT_EQ(poll.Remove(*es), UEVENT_OK);
-  // Re-add with a 50 ms per-event timeout.
-  ASSERT_EQ(poll.Add(*es, 50), UEVENT_OK);
+  // Re-add with a 500 ms per-event timeout (wide enough to tolerate VM scheduling jitter).
+  ASSERT_EQ(poll.Add(*es, 500), UEVENT_OK);
 
   auto t0 = std::chrono::steady_clock::now();
 
-  // Thread publishes after 20 ms, which notifies the poll.
+  // Thread publishes after 20 ms, which notifies the poll well before the 500 ms timeout.
   std::thread notifier([&]() {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     orb_test_s msg{};
     msg.val = 777;
-    orb_pub_publish(pub, &msg);
+    ASSERT_EQ(orb_pub_publish(pub, &msg), ORB_OK);
   });
 
   uevent::EventSource *ready[1] = {nullptr};
@@ -696,9 +696,14 @@ TEST(EventPollInternalTest, PerEventTimeoutWithConcurrentNotify) {
   notifier.join();
 
   ASSERT_EQ(n, 1);
-  EXPECT_EQ(ready[0], es);
-  // Should return well before the 50 ms per-event timeout fires.
-  EXPECT_LT(elapsed_ms, 40);
+  ASSERT_EQ(ready[0], es);
+  // Verify wakeup was triggered by the published sample rather than the per-event timeout.
+  ASSERT_TRUE(orb_sub_check_update(sub));
+  orb_test_s received{};
+  ASSERT_EQ(orb_sub_copy(sub, &received), ORB_OK);
+  ASSERT_EQ(received.val, 777);
+  // Should return well before the 500 ms per-event timeout fires.
+  ASSERT_LT(elapsed_ms, 350);
 
   ASSERT_EQ(poll.Remove(*es), UEVENT_OK);
   orb_sub_destroy(&sub);

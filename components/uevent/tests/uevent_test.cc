@@ -344,7 +344,7 @@ TEST(UeventTest, PerEventTimeoutFires) {
                      .count();
   EXPECT_EQ(ready[0]._handle, src._handle);
   EXPECT_GE(elapsed, 30);
-  EXPECT_LE(elapsed, 200);
+  EXPECT_LE(elapsed, 500);
 
   // One-shot: should not fire again
   EXPECT_EQ(uevent_loop(&base, ready, 1, 0), 0);

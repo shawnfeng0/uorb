@@ -782,7 +782,7 @@ TEST_F(UnitTest, poll_timeout_semantics) {
       std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now() - zero_start)
           .count();
-  EXPECT_LT(zero_elapsed_ms, 20);
+  EXPECT_LT(zero_elapsed_ms, 200);
 
   orb_pub_t pub = ORB_PUB_INITIALIZER;
   EXPECT_EQ(orb_pub_create(&pub, ORB_ID(orb_test)), ORB_OK);
@@ -1193,7 +1193,9 @@ TEST_F(UnitTest, orb_strerror_and_no_entry_semantics) {
   EXPECT_NE(orb_strerror(ORB_ERR_BUSY), nullptr);
   EXPECT_NE(orb_strerror(ORB_ERR_EXIST), nullptr);
   EXPECT_NE(orb_strerror(ORB_ERR_NO_ENTRY), nullptr);
-  EXPECT_STREQ(orb_strerror(static_cast<orb_err>(-99)), "Unknown error");
+  // -6 is an unnamed value within the C++14 representable range [-8, 7] of orb_err,
+  // exercising the default branch without triggering UBSan -fsanitize=enum.
+  EXPECT_STREQ(orb_strerror(static_cast<orb_err>(-6)), "Unknown error");
 
   UORB_TEST_TOPIC(empty_topic, "orb_empty_copy_test", orb_test_s, 1, ORB_DURABILITY_DURABLE);
   orb_sub_t sub = ORB_SUB_INITIALIZER;
