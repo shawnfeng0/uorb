@@ -1,10 +1,10 @@
 project(uorb_examples_msgs LANGUAGES NONE)
 
-find_package(Python3 COMPONENTS Interpreter Development)
+find_package(Python3 COMPONENTS Interpreter)
 # We have a custom error message to tell users how to install python3.
 if (NOT Python3_Interpreter_FOUND)
     message(FATAL_ERROR "Python 3 not found. Please install Python 3:\n"
-            "    Ubuntu: sudo apt install python3 python3-dev python3-pip\n"
+            "    Ubuntu: sudo apt install python3\n"
             "    macOS: brew install python")
 endif ()
 

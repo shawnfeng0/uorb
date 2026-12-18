@@ -446,6 +446,7 @@ TEST(BytesStreamTest, ConcurrentPublishLoanShrinkEvictionStress) {
   ASSERT_EQ(orb_pub_create(&pub, ORB_ID(bytes_stress_stream)), ORB_OK);
 
   std::atomic<bool> done{false};
+  std::atomic<int> ready_readers{0};
   std::atomic<uint64_t> total_reads{0};
   std::vector<std::thread> readers;
   readers.reserve(kReaders);
@@ -454,6 +455,7 @@ TEST(BytesStreamTest, ConcurrentPublishLoanShrinkEvictionStress) {
     readers.emplace_back([&, r]() {
       orb_sub_t sub = ORB_SUB_INITIALIZER;
       ASSERT_EQ(orb_sub_create(&sub, ORB_ID(bytes_stress_stream)), ORB_OK);
+      ready_readers.fetch_add(1, std::memory_order_release);
       uint8_t buf[256]{};
       uint32_t last_seq = 0u;
       uint64_t local_reads = 0u;
@@ -480,6 +482,10 @@ TEST(BytesStreamTest, ConcurrentPublishLoanShrinkEvictionStress) {
       total_reads.fetch_add(local_reads, std::memory_order_relaxed);
       orb_sub_destroy(&sub);
     });
+  }
+
+  while (ready_readers.load(std::memory_order_acquire) < kReaders) {
+    std::this_thread::yield();
   }
 
   uint8_t staging[256]{};

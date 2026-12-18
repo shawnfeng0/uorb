@@ -124,7 +124,10 @@ inline uint32_t SeqlockReadBarrier(const std::atomic<uint32_t> &a) {
 #if UORB_TSAN_ENABLED
   return a.load(std::memory_order_seq_cst);
 #else
-  std::atomic_thread_fence(std::memory_order_acquire);
+  // acq_rel prevents both compiler sinking of earlier ReadPayload() loads past
+  // the fence and CPU reordering of the subsequent load ahead of them (dmb ish
+  // on ARM64, dmb sy on Cortex-M3, 0 instructions on x86-64).
+  std::atomic_thread_fence(std::memory_order_acq_rel);
   return a.load(std::memory_order_relaxed);
 #endif
 }
@@ -255,7 +258,7 @@ void uorb::DeviceNode::StoreLastPublishTime(uint64_t ts) {
     last_pub_time_lo_.store(lo, std::memory_order_release);
   } else {
     last_pub_time_hi_.store(old_hi | kTsUpdatingBit, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
     last_pub_time_lo_.store(lo, std::memory_order_relaxed);
     last_pub_time_hi_.store(hi, std::memory_order_release);
   }
@@ -276,7 +279,7 @@ uint64_t uorb::DeviceNode::LoadLastPublishTime() const {
       continue;
     }
     const uint32_t lo = last_pub_time_lo_.load(std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_acquire);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
     const uint32_t hi2 = last_pub_time_hi_.load(std::memory_order_relaxed);
     if (hi1 == hi2) {
       return (static_cast<uint64_t>(hi1) << 32u) | static_cast<uint64_t>(lo);
@@ -424,6 +427,10 @@ orb_err uorb::DeviceNode::Publish(const void *data) {
         break;
       }
     }
+    // Seqlock write-begin barrier: on weak-memory CPUs (ARM64 LL/SC & LSE),
+    // the store-release part of CAS does not order subsequent plain memcpy
+    // stores (WritePayload) after visibility of kQueueWritingBit.
+    std::atomic_thread_fence(std::memory_order_acq_rel);
 
     const uint32_t q32 = static_cast<uint32_t>(q);
     const uint32_t mod = ComputeGenMod(q32);
@@ -463,11 +470,13 @@ void uorb::DeviceNode::BytesReserveLocked(BytesRingHeader *hdr, uint32_t fb, boo
   const uint32_t off_w = wp % cap;
   const uint32_t to_end = cap - off_w;
   bool evicted = false;
+  bool probe_updated = false;
 
   if (fb <= to_end) {
     const uint32_t new_ep = BytesWalkEvict(ring, ep, wp, cap, mod, cap - fb);
     if (new_ep != ep) {
       evicted = true;
+      probe_updated = true;
       hdr->evict_probe_pos.store(new_ep, std::memory_order_seq_cst);
       hdr->evict_pos.store(new_ep, std::memory_order_release);
     }
@@ -480,6 +489,7 @@ void uorb::DeviceNode::BytesReserveLocked(BytesRingHeader *hdr, uint32_t fb, boo
       // Ring emptied: fast-forward directly to offset 0 instead of emitting a SKIP frame.
       const uint32_t zero_pos = BytesPosAdd(wp, to_end, mod);
       evicted = (ep != wp);
+      probe_updated = true;
       hdr->evict_probe_pos.store(zero_pos, std::memory_order_seq_cst);
       hdr->write_pos.store(zero_pos, std::memory_order_release);
       hdr->evict_pos.store(zero_pos, std::memory_order_release);
@@ -489,6 +499,7 @@ void uorb::DeviceNode::BytesReserveLocked(BytesRingHeader *hdr, uint32_t fb, boo
     } else {
       if (new_ep != ep) {
         evicted = true;
+        probe_updated = true;
         hdr->evict_probe_pos.store(new_ep, std::memory_order_seq_cst);
         hdr->evict_pos.store(new_ep, std::memory_order_release);
       }
@@ -501,6 +512,7 @@ void uorb::DeviceNode::BytesReserveLocked(BytesRingHeader *hdr, uint32_t fb, boo
     const uint32_t zero_pos = BytesPosAdd(wp, to_end, mod);
     evicted = (ep != wp);
     if (ep != wp || off_w != 0u) {
+      probe_updated = true;
       hdr->evict_probe_pos.store(zero_pos, std::memory_order_seq_cst);
       hdr->write_pos.store(zero_pos, std::memory_order_release);
       hdr->evict_pos.store(zero_pos, std::memory_order_release);
@@ -508,6 +520,13 @@ void uorb::DeviceNode::BytesReserveLocked(BytesRingHeader *hdr, uint32_t fb, boo
     *out_frame_pos = zero_pos;
     *out_skip_pos = 0u;
     *out_skip_len = 0u;
+  }
+
+  if (probe_updated) {
+    // Seqlock write-begin barrier: on weak-memory CPUs (ARM64/RISC-V/Cortex-M),
+    // store(seq_cst)/store(release) (stlr) does not prevent subsequent plain
+    // memcpy stores (WritePayload) from becoming visible before evict_probe_pos.
+    std::atomic_thread_fence(std::memory_order_acq_rel);
   }
 
   if (for_loan) {
