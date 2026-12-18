@@ -1172,8 +1172,8 @@ TEST(EventLoopTest, CustomAllocatorCoversEventLoopAndAsyncDispatcher) {
     ASSERT_EQ(timer_hits.load(), 1);
   }
 
-  ASSERT_EQ(alloc_calls.load(), 5);
-  ASSERT_EQ(free_calls.load(), 5);
+  ASSERT_EQ(alloc_calls.load(), 6);
+  ASSERT_EQ(free_calls.load(), 6);
 
   {
     uorb::AsyncDispatcher dispatcher;
@@ -1200,8 +1200,8 @@ TEST(EventLoopTest, CustomAllocatorCoversEventLoopAndAsyncDispatcher) {
     ASSERT_EQ(timer_hits.load(), 1);
   }
 
-  ASSERT_EQ(alloc_calls.load(), 10);
-  ASSERT_EQ(free_calls.load(), 10);
+  ASSERT_EQ(alloc_calls.load(), 12);
+  ASSERT_EQ(free_calls.load(), 12);
 }
 
 }  // namespace uORBTest

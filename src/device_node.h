@@ -20,12 +20,12 @@ class UnitTest;
 namespace uorb {
 namespace detail {
 
-// Intrusive waiter entry inheriting uevent::EventSource so a subscriber embeds
-// both its EventSource and DeviceNode waiter node with zero extra pointers or
-// heap allocations.
+// Intrusive waiter entry inheriting uevent::EventSource so an attached waiter embeds
+// both its EventSource and DeviceNode waiter node with zero extra pointers.
 struct WaiterEntry : public uevent::EventSource {
   std::atomic<uint8_t> signaled{0};
   uint8_t attached{0};
+  std::atomic<uint8_t> waiter_registered{0};
   WaiterEntry *prev{nullptr};
   WaiterEntry *next{nullptr};
   ~WaiterEntry() override = default;

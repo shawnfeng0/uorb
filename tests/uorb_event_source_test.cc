@@ -12,7 +12,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <thread>
+#include <vector>
 
 // ---- orb_sub_event_source ----
 
@@ -609,4 +611,122 @@ TEST(UorbEventSourceTest, HighRateBurstPublishWithSlowWaiterStress) {
     orb_sub_destroy(&sub);
     orb_pub_destroy(&pub);
   }
+}
+
+TEST(UorbEventSourceTest, LazyAllocationIdempotentOomAndConcurrentGet) {
+  struct RestoreGuard {
+    ~RestoreGuard() { (void)orb_set_allocator(nullptr, nullptr); }
+  } restore_guard;
+
+  ASSERT_EQ(orb_topic_preallocate(ORB_ID(orb_test), 0u), ORB_OK);
+
+  static std::atomic<int> alloc_calls{0};
+  static std::atomic<int> free_calls{0};
+  static std::atomic<size_t> last_alloc_size{0};
+  static std::atomic<bool> fail_next{false};
+  alloc_calls.store(0);
+  free_calls.store(0);
+  last_alloc_size.store(0);
+  fail_next.store(false);
+
+  ASSERT_EQ(orb_set_allocator(
+                [](size_t n) -> void * {
+                  if (fail_next.exchange(false, std::memory_order_acq_rel)) {
+                    return nullptr;
+                  }
+                  last_alloc_size.store(n, std::memory_order_release);
+                  alloc_calls.fetch_add(1, std::memory_order_relaxed);
+                  return std::malloc(n);
+                },
+                [](void *p) {
+                  free_calls.fetch_add(1, std::memory_order_relaxed);
+                  std::free(p);
+                }),
+            ORB_OK);
+
+  // 1) Pure polling subscriber: only 1 compact allocation (<= 24 B) and 0 extra on copy/check.
+  orb_pub_t pub = ORB_PUB_INITIALIZER;
+  ASSERT_EQ(orb_pub_create(&pub, ORB_ID(orb_test)), ORB_OK);
+  orb_sub_t sub = ORB_SUB_INITIALIZER;
+  ASSERT_EQ(orb_sub_create(&sub, ORB_ID(orb_test)), ORB_OK);
+  ASSERT_EQ(alloc_calls.load(), 1);
+  ASSERT_LE(last_alloc_size.load(), 24u);
+
+  orb_test_s msg{};
+  msg.val = 101;
+  ASSERT_EQ(orb_pub_publish(pub, &msg), ORB_OK);
+  ASSERT_TRUE(orb_sub_check_update(sub));
+  orb_test_s got{};
+  ASSERT_EQ(orb_sub_copy(sub, &got), ORB_OK);
+  ASSERT_EQ(got.val, 101);
+  ASSERT_EQ(alloc_calls.load(), 1);
+  ASSERT_EQ(free_calls.load(), 0);
+
+  // 2) Fault injection on lazy orb_sub_event_source(): returns empty handle cleanly, polling works.
+  fail_next.store(true, std::memory_order_release);
+  uevent_source_t oom_src = orb_sub_event_source(sub);
+  ASSERT_EQ(oom_src._handle, nullptr);
+  ASSERT_EQ(alloc_calls.load(), 1);
+
+  msg.val = 202;
+  ASSERT_EQ(orb_pub_publish(pub, &msg), ORB_OK);
+  ASSERT_TRUE(orb_sub_check_update(sub));
+  ASSERT_EQ(orb_sub_copy(sub, &got), ORB_OK);
+  ASSERT_EQ(got.val, 202);
+
+  // 3) Successful lazy creation, idempotency, borrowed uevent_source_destroy() no-op, and teardown.
+  uevent_source_t src1 = orb_sub_event_source(sub);
+  ASSERT_NE(src1._handle, nullptr);
+  ASSERT_EQ(alloc_calls.load(), 2);
+
+  uevent_source_t src2 = orb_sub_event_source(sub);
+  ASSERT_EQ(src2._handle, src1._handle);
+  ASSERT_EQ(alloc_calls.load(), 2);
+
+  uevent_source_destroy(&src1);
+  ASSERT_EQ(src1._handle, nullptr);
+  ASSERT_EQ(free_calls.load(), 0);
+
+  uevent_source_t src3 = orb_sub_event_source(sub);
+  ASSERT_EQ(src3._handle, src2._handle);
+
+  orb_sub_destroy(&sub);
+  ASSERT_EQ(free_calls.load(), 2);
+
+  // 4) Concurrent orb_sub_event_source() CAS race across 4 threads returns identical handle, 0 leaks.
+  orb_sub_t race_sub = ORB_SUB_INITIALIZER;
+  ASSERT_EQ(orb_sub_create(&race_sub, ORB_ID(orb_test)), ORB_OK);
+  ASSERT_EQ(alloc_calls.load(), 3);
+
+  constexpr int kThreads = 4;
+  std::atomic<int> ready{0};
+  std::atomic<bool> go{false};
+  std::vector<void *> handles(kThreads, nullptr);
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&, t]() {
+      ready.fetch_add(1, std::memory_order_acq_rel);
+      while (!go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      uevent_source_t s = orb_sub_event_source(race_sub);
+      ASSERT_NE(s._handle, nullptr);
+      handles[t] = s._handle;
+    });
+  }
+  while (ready.load(std::memory_order_acquire) < kThreads) {
+    std::this_thread::yield();
+  }
+  go.store(true, std::memory_order_release);
+  for (auto &w : workers) {
+    w.join();
+  }
+  for (int t = 1; t < kThreads; ++t) {
+    ASSERT_EQ(handles[t], handles[0]);
+  }
+
+  orb_sub_destroy(&race_sub);
+  orb_pub_destroy(&pub);
+  ASSERT_EQ(alloc_calls.load(), free_calls.load());
 }

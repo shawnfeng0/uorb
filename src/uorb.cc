@@ -20,14 +20,29 @@ std::atomic<orb_free_fn> Allocator::free_fn_{nullptr};
 
 using namespace uorb;
 
+struct ReceiverLocal;
+
+// SubscriberEventSource: lazy uevent::EventSource + WaiterEntry attachment created on
+// first orb_sub_event_source() call, freeing polling-only subscribers from EventPoll overhead.
+struct SubscriberEventSource final : public detail::WaiterEntry {
+  ReceiverLocal &owner;
+
+  explicit SubscriberEventSource(ReceiverLocal &r) : owner(r) {}
+  ~SubscriberEventSource() override;
+
+  bool is_owned_by_uevent() const override { return false; }
+  bool is_ready() const override;
+  void Rearm() override;
+  uevent_err SetWakeup(uevent::EventPoll *poll) override;
+  void OnRemoved() override;
+};
+
 // ReceiverLocal: internal struct representing a uORB subscription.
-// Inherits detail::WaiterEntry (which inherits uevent::EventSource) directly so
-// any subscriber handle embeds both its wait node and EventSource with zero extra
-// allocation, zero redundant back-pointers, and zero synchronous callback hooks.
-struct ReceiverLocal final : public detail::WaiterEntry {
+// Stores only the topic DeviceNode, optional lazy EventSource pointer, and local cursor.
+struct ReceiverLocal {
   DeviceNode &dev;
+  std::atomic<SubscriberEventSource *> event_source{nullptr};
   unsigned last_generation;
-  std::atomic<bool> waiter_registered{false};
 
   explicit ReceiverLocal(DeviceNode &device_node)
       : dev(device_node),
@@ -35,51 +50,43 @@ struct ReceiverLocal final : public detail::WaiterEntry {
     device_node.add_subscriber();
   }
 
-  ~ReceiverLocal() override {
-    if (waiter_registered.exchange(false, std::memory_order_acq_rel)) {
-      dev.UnregisterWaiter(this);
+  ~ReceiverLocal() {
+    auto *ev = event_source.exchange(nullptr, std::memory_order_acq_rel);
+    if (ev != nullptr) {
+      base::Allocator::Delete(ev);
     }
     dev.remove_subscriber();
   }
 
-  bool is_owned_by_uevent() const override { return false; }
-
-  bool is_ready() const override { return updates_available() > 0; }
-
-  void Rearm() override {
-    if (waiter_registered.load(std::memory_order_acquire)) {
-      dev.RearmWaiter(this);
+  uevent::EventSource *GetOrCreateEventSource() {
+    auto *ev = event_source.load(std::memory_order_acquire);
+    if (ev != nullptr) {
+      return ev;
     }
-  }
-
-  uevent_err SetWakeup(uevent::EventPoll *poll) override {
-    const uevent_err err = EventSource::SetWakeup(poll);
-    if (err != UEVENT_OK) {
-      return err;
+    auto *created = base::Allocator::New<SubscriberEventSource>(*this);
+    if (!created) {
+      return nullptr;
     }
-    if (!waiter_registered.exchange(true, std::memory_order_acq_rel)) {
-      if (!dev.RegisterWaiter(this)) {
-        waiter_registered.store(false, std::memory_order_release);
-        ClearWakeup();
-        return UEVENT_ERR_INVALID;
-      }
+    SubscriberEventSource *expected = nullptr;
+    if (!event_source.compare_exchange_strong(expected, created, std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+      base::Allocator::Delete(created);
+      return expected;
     }
-    return UEVENT_OK;
-  }
-
-  void OnRemoved() override {
-    if (waiter_registered.exchange(false, std::memory_order_acq_rel)) {
-      dev.UnregisterWaiter(this);
-    }
+    return created;
   }
 
   bool Copy(void *buffer) {
     const bool ok = dev.Copy(buffer, &last_generation);
-    if (ok && waiter_registered.load(std::memory_order_acquire) &&
-        signaled.load(std::memory_order_acquire) != 0u) {
-      dev.RearmWaiter(this);
-      if (updates_available() > 0u) {
-        notify_waiters();
+    if (ok) {
+      auto *ev = event_source.load(std::memory_order_acquire);
+      if (ev != nullptr &&
+          ev->waiter_registered.load(std::memory_order_acquire) != 0u &&
+          ev->signaled.load(std::memory_order_acquire) != 0u) {
+        dev.RearmWaiter(ev);
+        if (updates_available() > 0u) {
+          ev->notify_waiters();
+        }
       }
     }
     return ok;
@@ -88,8 +95,45 @@ struct ReceiverLocal final : public detail::WaiterEntry {
   unsigned updates_available() const { return dev.updates_available(last_generation); }
 };
 
-static_assert(sizeof(ReceiverLocal) <= (UINTPTR_MAX > 0xFFFFFFFFu ? 104u : 64u),
+SubscriberEventSource::~SubscriberEventSource() {
+  if (waiter_registered.exchange(0u, std::memory_order_acq_rel) != 0u) {
+    owner.dev.UnregisterWaiter(this);
+  }
+}
+
+bool SubscriberEventSource::is_ready() const { return owner.updates_available() > 0u; }
+
+void SubscriberEventSource::Rearm() {
+  if (waiter_registered.load(std::memory_order_acquire) != 0u) {
+    owner.dev.RearmWaiter(this);
+  }
+}
+
+uevent_err SubscriberEventSource::SetWakeup(uevent::EventPoll *poll) {
+  const uevent_err err = EventSource::SetWakeup(poll);
+  if (err != UEVENT_OK) {
+    return err;
+  }
+  if (waiter_registered.exchange(1u, std::memory_order_acq_rel) == 0u) {
+    if (!owner.dev.RegisterWaiter(this)) {
+      waiter_registered.store(0u, std::memory_order_release);
+      ClearWakeup();
+      return UEVENT_ERR_INVALID;
+    }
+  }
+  return UEVENT_OK;
+}
+
+void SubscriberEventSource::OnRemoved() {
+  if (waiter_registered.exchange(0u, std::memory_order_acq_rel) != 0u) {
+    owner.dev.UnregisterWaiter(this);
+  }
+}
+
+static_assert(sizeof(ReceiverLocal) <= (UINTPTR_MAX > 0xFFFFFFFFu ? 24u : 12u),
               "ReceiverLocal size regression");
+static_assert(sizeof(SubscriberEventSource) <= (UINTPTR_MAX > 0xFFFFFFFFu ? 96u : 64u),
+              "SubscriberEventSource size regression");
 
 #ifndef UORB_GIT_TAG
 #define UORB_GIT_TAG "v0.0.0-0-unknown"
@@ -238,7 +282,7 @@ uevent_source_t orb_sub_event_source(orb_sub_t sub) {
     return src;
   }
   auto *r = reinterpret_cast<ReceiverLocal *>(sub._handle);
-  src._handle = static_cast<uevent::EventSource *>(r);
+  src._handle = r->GetOrCreateEventSource();
   return src;
 }
 

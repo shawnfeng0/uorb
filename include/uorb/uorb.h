@@ -413,17 +413,20 @@ bool orb_sub_check_update(orb_sub_t sub);
 /**
  * Obtain a borrowed uevent_source_t view for a uORB subscriber handle.
  *
- * The returned event source is owned by the subscriber handle (zero extra
- * allocation) and can be added directly to a uevent loop via uevent_add().
- * When new data is published to the subscriber's topic, the event source is
- * woken and reported as ready in uevent_loop().
+ * The event source attachment is lazily allocated on first call (using the
+ * custom allocator installed via orb_set_allocator(), if any), cached and
+ * owned by the subscriber handle until orb_sub_destroy(), and can be added
+ * directly to a uevent loop via uevent_add(). When new data is published to
+ * the subscriber's topic, the event source is woken and reported as ready in
+ * uevent_loop().
  *
  * Lifetime: remove the source from its uevent base via uevent_remove() before
  * calling orb_sub_destroy(). Calling uevent_source_destroy() on a
  * borrowed subscriber source is unnecessary (and safely ignored).
  *
  * @param sub subscription handle (passed by value)
- * @return initialized uevent_source_t, or UEVENT_SOURCE_INITIALIZER if sub is invalid
+ * @return initialized uevent_source_t, or UEVENT_SOURCE_INITIALIZER if sub is
+ *         invalid or event-source attachment allocation fails (out of memory)
  */
 uevent_source_t orb_sub_event_source(orb_sub_t sub);
 
