@@ -10,45 +10,51 @@
 建议在源码目录之外构建 uORB，让生成文件留在 build 目录：
 
 ```shell
-mkdir uorb-build
-cd uorb-build
-cmake -DCMAKE_C_COMPILER=clang     \
-        -DCMAKE_CXX_COMPILER=clang++ \
-        -DCMAKE_INSTALL_PREFIX=./install \
-        $HOME/uorb                         # we're assuming this is where uorb is.
-make
-make install
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DUORB_INSTALL=ON
+cmake --build build --parallel
+cmake --install build --prefix ./install
 ```
 
-`./install`目录包含一个lib目录和一个include目录，链接lib目录中的库，然后将include文件夹添加到项目的include路径。
+在下游项目中使用 CMake `find_package` 引入：
 
-或参考工具链目录（`toolchains`）中的`x.toolchain.cmake`文件，为相应平台编写一个cmake工具链文件。
+```cmake
+find_package(uorb CONFIG REQUIRED)
+target_link_libraries(${PROJECT_NAME} PRIVATE uorb::uorb)
+```
 
-## 从源代码构建uORB
-
-从源代码构建的最佳方法是将其作为cmake项目的子目录：
-
-将源代码添加到您的项目。
+或使用 `pkg-config`：
 
 ```shell
-git submodule add https://github.com/ShawnFeng0/uorb.git # If you don't use git, just download the source code and unzip it.
+PKG_CONFIG_PATH=./install/lib/pkgconfig pkg-config --cflags --libs --static uorb
 ```
 
-在您自己的项目的CMakeLists.txt中链接uORB库。
+交叉编译可参考 `toolchains/` 目录中的 `*.toolchain.cmake` 文件。
+
+## 从源代码构建 uORB
+
+从源代码构建的最佳方法是将其作为 CMake 项目的子目录：
+
+将源代码添加到您的项目：
+
+```shell
+git submodule add https://github.com/ShawnFeng0/uorb.git # 若不用 git，可直接下载解压源码
+```
+
+在您项目的 `CMakeLists.txt` 中链接 uORB 库（作为子目录引入时 `UORB_INSTALL` 自动默认为 `OFF`）：
 
 ```cmake
 # uORB library
 add_subdirectory(uorb)
-target_link_libraries(${PROJECT_NAME} PRIVATE uorb) # Link the uorb library and add the include path of uorb
+target_link_libraries(${PROJECT_NAME} PRIVATE uorb::uorb)
 ```
 
-这是使用此方法的一个示例（**推荐**）[uorb-examples](https://github.com/ShawnFeng0/uorb-examples.git).
+这是使用此方法的一个示例（**推荐**）：[uorb-examples](https://github.com/ShawnFeng0/uorb-examples.git)。
 
-# 使用uORB
+# 使用 uORB
 
-uORB基于话题而不是数据流进行通信，并且每个话题都有对应的结构体。
+uORB 基于话题进行通信，同时支持**定长 POD 结构体话题**（`ORB_DEFINE` / `.msg`）和**变长字节流话题**（`ORB_DEFINE_BYTES`）。
 
-uORB的C接口在uorb/uorb.h中定义。
+uORB 的 C 接口定义在 `uorb/uorb.h` 中。
 
 ## 创建uORB话题
 
@@ -286,10 +292,52 @@ loop.Subscribe<uorb::msg::example_string>(
 
 完整示例见 [examples/cpp_pub_sub/cpp_pub_sub_event_loop.cc](../examples/cpp_pub_sub/cpp_pub_sub_event_loop.cc)，演示了 `Subscribe<>()`、多线程发布以及跨线程 `Quit()`。
 
+## 变长字节流与写端零拷贝 `Loan` 缩容
+
+对于变长帧场景（协议报文、Protobuf/FlatBuffers 序列化帧、日志等），可使用 `ORB_DECLARE_BYTES` / `ORB_DEFINE_BYTES` 定义字节流话题并包含 `<uorb/bytes.h>`：
+
+```cpp
+#include <uorb/bytes.h>
+#include <uorb/event_loop.h>
+
+ORB_DECLARE_BYTES(telemetry_frame);
+ORB_DEFINE_BYTES(telemetry_frame, 512);  // 512 B 覆盖式字节环
+
+uorb::BytesPublication<uorb::msg::telemetry_frame> pub;
+
+// 1) 直接拷贝发布
+pub.Publish("HELLO", 5);
+
+// 2) 写端零拷贝 Loan：按最大长度预留环内连续空间，原地序列化后按实际长度缩容提交
+uorb::BytesLoan loan;
+if (pub.Loan(128, &loan) == ORB_OK) {
+  int n = snprintf(static_cast<char *>(loan.data()), loan.capacity(), "SEQ=%d", 1);
+  if (n > 0) loan.Send(static_cast<size_t>(n));
+  // 若未调用 Send()，BytesLoan 析构时自动 Cancel()，不浪费环空间也不误唤醒
+}
+
+// 3) 无锁拷贝读取，或使用 EventLoop::SubscribeBytes() 回调分发
+uorb::BytesSubscription<uorb::msg::telemetry_frame> sub;
+char buf[128];
+size_t len = 0;
+if (sub.Update(buf, sizeof(buf), &len)) {
+  // 处理 buf[0..len)
+}
+```
+
+完整可运行示例见 [examples/cpp_pub_sub/cpp_bytes_stream.cc](../examples/cpp_pub_sub/cpp_bytes_stream.cc)。
+
+## RTOS 确定性与自定义内存分配器
+
+- 启动时调用 `orb_set_allocator(my_alloc, my_free)`，可将 `uorb` 与 `uevent` 全链路分配（含 `DeviceNode`、订阅句柄、`EventLoop`、`AsyncDispatcher`）统一接入静态内存池。
+- 启动时调用 `orb_topic_preallocate(ORB_ID(my_topic), instance)` 预分配节点与环形缓冲，确保运行期 `Publish()` 零堆分配。
+- 纯轮询订阅者仅占 `12 B`（32-bit MCU）/ `24 B`（64-bit）；仅在首次调用 `orb_sub_event_source()` 时按需懒分配事件源附着块。
+
 ## 其它示例
 
 * [C event poll](../examples/c_pub_sub/c_event_poll.c)：使用 `uevent_*` API 等待多个 C 订阅。
 * [C++ multi-instance publishing](../examples/cpp_pub_sub/cpp_pub_sub_multi.cc)：在独立实例上发布同一话题类型。
 * [C++ subscription interval](../examples/cpp_pub_sub/cpp_subscription_interval.cc)：使用 `SubscriptionInterval` 对高频发布者限频消费。
+* [C++ 变长字节流与写端 Loan 缩容](../examples/cpp_pub_sub/cpp_bytes_stream.cc)：演示 `ORB_DEFINE_BYTES`、`BytesLoan` 原地写入缩容及 `EventLoop::SubscribeBytes()`。
 
 

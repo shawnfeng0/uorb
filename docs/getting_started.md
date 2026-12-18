@@ -11,23 +11,29 @@ There are two common ways to use uORB in your project:
 It is recommended that you build uORB outside of the source directory, so generated files stay in the build tree:
 
 ```shell
-mkdir uorb-build
-cd uorb-build
-cmake -DCMAKE_C_COMPILER=clang     \
-        -DCMAKE_CXX_COMPILER=clang++ \
-        -DCMAKE_INSTALL_PREFIX=./install \
-        $HOME/uorb                         # we're assuming this is where uorb is.
-make
-make install
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DUORB_INSTALL=ON
+cmake --build build --parallel
+cmake --install build --prefix ./install
 ```
 
-The `./install` directory contains a lib directory and an include directory, link the libraries in the lib directory, and then add the include folder to the include path of your project.
+In your downstream project, consume the installed package via CMake `find_package`:
 
-Or refer to the x.toolchain.cmake file in the toolchain directory to write a cmake toolchain file for your corresponding platform.
+```cmake
+find_package(uorb CONFIG REQUIRED)
+target_link_libraries(${PROJECT_NAME} PRIVATE uorb::uorb)
+```
+
+Or via `pkg-config`:
+
+```shell
+PKG_CONFIG_PATH=./install/lib/pkgconfig pkg-config --cflags --libs --static uorb
+```
+
+Or refer to the `*.toolchain.cmake` files in the `toolchains/` directory for cross-compilation.
 
 ## Build uORB from source
 
-The best way to build from source code is as a subdirectory of the cmake project:
+The best way to build from source code is as a subdirectory of your CMake project:
 
 Add the source code to your project.
 
@@ -35,21 +41,21 @@ Add the source code to your project.
 git submodule add https://github.com/ShawnFeng0/uorb.git # If you don't use git, just download the source code and unzip it.
 ```
 
-Link the uORB library in the CMakeLists.txt of your own project.
+Link the uORB library in the `CMakeLists.txt` of your own project (`UORB_INSTALL` automatically defaults to `OFF` for subprojects).
 
 ```cmake
 # uORB library
 add_subdirectory(uorb)
-target_link_libraries(${PROJECT_NAME} PRIVATE uorb) # Link the uorb library and add the include path of uorb
+target_link_libraries(${PROJECT_NAME} PRIVATE uorb::uorb)
 ```
 
 This is an example of using this method (**recommended**): [uorb-examples](https://github.com/ShawnFeng0/uorb-examples.git).
 
 # Using uORB
 
-uORB communicates based on topics, not data streams, and each topic has a corresponding structure.
+uORB communicates via topics — supporting both **fixed-size POD struct topics** (`ORB_DEFINE` / `.msg`) and **variable-length byte-stream topics** (`ORB_DEFINE_BYTES`).
 
-The C interface of uORB is defined in uorb/uorb.h.
+The C interface of uORB is defined in `uorb/uorb.h`.
 
 ## Create uORB topic
 
@@ -287,8 +293,51 @@ loop.Subscribe<uorb::msg::example_string>(
 
 See [examples/cpp_pub_sub/cpp_pub_sub_event_loop.cc](../examples/cpp_pub_sub/cpp_pub_sub_event_loop.cc) for a runnable example covering `Subscribe<>()`, multi-threaded publishers, and a cross-thread `Quit()`.
 
+## Variable-length byte streams & zero-copy `Loan`
+
+For variable-length frames (protocol packets, serialized Protobuf/FlatBuffers payloads, logs), define a byte-stream topic using `ORB_DECLARE_BYTES` / `ORB_DEFINE_BYTES` and include `<uorb/bytes.h>`:
+
+```cpp
+#include <uorb/bytes.h>
+#include <uorb/event_loop.h>
+
+ORB_DECLARE_BYTES(telemetry_frame);
+ORB_DEFINE_BYTES(telemetry_frame, 512);  // 512 B overwrite ring
+
+uorb::BytesPublication<uorb::msg::telemetry_frame> pub;
+
+// 1) Direct copy publish
+pub.Publish("HELLO", 5);
+
+// 2) Zero-copy Loan: reserve worst-case capacity, serialize directly into ring,
+//    then shrink to actual_len on Send() with zero wasted tail bytes.
+uorb::BytesLoan loan;
+if (pub.Loan(128, &loan) == ORB_OK) {
+  int n = snprintf(static_cast<char *>(loan.data()), loan.capacity(), "SEQ=%d", 1);
+  if (n > 0) loan.Send(static_cast<size_t>(n));
+  // Unsent BytesLoan automatically cancels in ~BytesLoan().
+}
+
+// 3) Lock-free copy read or EventLoop::SubscribeBytes()
+uorb::BytesSubscription<uorb::msg::telemetry_frame> sub;
+char buf[128];
+size_t len = 0;
+if (sub.Update(buf, sizeof(buf), &len)) {
+  // process buf[0..len)
+}
+```
+
+See [examples/cpp_pub_sub/cpp_bytes_stream.cc](../examples/cpp_pub_sub/cpp_bytes_stream.cc) for a full runnable example.
+
+## RTOS determinism & custom allocators
+
+- Call `orb_set_allocator(my_alloc, my_free)` at startup to route all `uorb` and `uevent` allocations (including `DeviceNode`, subscribers, `EventLoop`, and `AsyncDispatcher`) to a deterministic static pool.
+- Call `orb_topic_preallocate(ORB_ID(my_topic), instance)` during initialization so runtime `Publish()` calls perform zero heap allocations.
+- Polling-only subscribers allocate only `12 B` (32-bit MCU) / `24 B` (64-bit); the `uevent` source attachment is allocated lazily on the first `orb_sub_event_source()` call.
+
 ## Additional examples
 
 * [C event poll](../examples/c_pub_sub/c_event_poll.c): waits on multiple C subscriptions with `uevent_*` API.
 * [C++ multi-instance publishing](../examples/cpp_pub_sub/cpp_pub_sub_multi.cc): publishes the same topic type on independent instances.
 * [C++ subscription interval](../examples/cpp_pub_sub/cpp_subscription_interval.cc): throttles a fast publisher with `SubscriptionInterval`.
+* [C++ variable-length byte stream](../examples/cpp_pub_sub/cpp_bytes_stream.cc): publishes and dispatches variable-length byte frames with zero-copy `BytesLoan` shrink-on-send.

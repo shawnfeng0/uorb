@@ -9,58 +9,31 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- Add `orb_callback_ctx` union type for callback context (supports `void*`, `uint32_t`, `uint64_t`), similar to POSIX `union sigval`.
-- Pass published message pointer to subscriber callbacks via `on_publish(msg, ctx)`.
-- Add notification drain mechanism in `EventSource` (mutex-protected) to prevent use-after-free during `EventPoll` destruction.
-- Expand test coverage with edge-case and stress tests across all components.
-- Add epoll-style `uevent_data_t` user payload on `uevent_source_t` and upgrade `uorb::EventLoop` to O(1) direct pointer dispatch without `std::function` or hash map lookup.
-- Add `orb_strerror()` and return `ORB_ERR_NO_ENTRY` when copying from an unpublished topic or querying a non-existent topic instance.
-- Add topic durability policy (`ORB_DURABILITY_DURABLE` / `ORB_DURABILITY_VOLATILE`) in `orb_metadata`, `ORB_DEFINE`, and the `.msg` code generator (`ORB_DURABILITY` constant).
-- Add C++ convenience helpers `uorb::publish<Topic>()` / `uorb::copy<Topic>()` and `Subscription::SetCallback()` / `ClearCallback()`.
-- Add built-in software-triggered manual event source API (`uevent_manual_source_create/trigger/reset`).
-- Add thread-safe `uorb::AsyncDispatcher` (`<uorb_uevent/async_dispatcher.h>`) running topic callbacks on a dedicated POSIX worker thread with O(1) stack depth, zero STL containers, and safe cross-thread/self `Unsubscribe()`.
+- Add variable-length byte-stream topics (`ORB_DECLARE_BYTES` / `ORB_DEFINE_BYTES`, `orb_meta_is_bytes()`, `orb_meta_bytes_capacity()`, `ORB_ERR_SIZE`) backed by a lock-free overwrite BipBuffer ring (`4 B` frame header + wrap `SKIP`, 0 B overhead on fixed-size `DeviceNode` and `ReceiverLocal`).
+- Add byte-stream C API (`orb_pub_publish_bytes*`, `orb_sub_copy_bytes*`, writer-side zero-copy `orb_pub_loan_bytes` / `orb_pub_loan_send` tail shrink / `orb_pub_loan_cancel`), C++14 RAII wrappers (`<uorb/bytes.h>`: `BytesLoan`, `BytesPublication`, `BytesPublicationMulti`, `BytesSubscription`), `EventLoop::SubscribeBytes()`, `AsyncDispatcher::SubscribeBytes()` / `SubscribeBytesScoped()`, and runnable example `examples/cpp_pub_sub/cpp_bytes_stream.cc`.
+- Add topic durability policy (`ORB_DURABILITY_DURABLE` / `ORB_DURABILITY_VOLATILE`) in `orb_metadata`, `ORB_DEFINE`, `ORB_DEFINE_BYTES`, and `.msg` generator (`ORB_DURABILITY`).
+- Add pluggable RTOS custom allocator hooks (`orb_set_allocator()`, `uevent_set_allocator()`) covering `DeviceNode`, ring buffers, subscribers, `EventPoll`, `EventLoop`, and `AsyncDispatcher`, plus `orb_topic_preallocate()` for zero-heap hot paths.
+- Add standalone `uevent` manual-trigger and one-shot/periodic timer sources (`uevent_manual_source_*`, `uevent_timer_source_create`), epoll-style `uevent_data_t` payload, and shared `uorb::ConsumePolicy` (`kSingle` / `kLatestOnly` / `kDrainAll`) across `uorb::EventLoop` and `uorb::AsyncDispatcher`.
+- Add thread-safe `uorb::AsyncDispatcher` (`<uorb/async_dispatcher.h>`) with explicit `Start(ThreadConfig)`, `ScopedSubscription`, and safe cross-thread/self `Unsubscribe()`.
+- Add `orb_strerror()`, `orb_for_each_topic()`, `uorb::publish<Topic>()` / `uorb::copy<Topic>()` / `uorb::publish_bytes<Topic>()` / `uorb::copy_bytes<Topic>()`, and `UORB_ENABLE_PUBLISH_TIMESTAMP` compile-time toggle (default `0`).
+- Add `scripts/check_mcu_gates.sh` Cortex-M3 `-Os` Flash/RAM/`.rodata`/`0 __atomic_*_8`/`0 __cxa_guard_*`/`0 .init_array` gate and enable CMake `UORB_INSTALL` (`uorb::uorb`, `uorb::uevent`, `find_package(uorb CONFIG)`, relocatable `uorb.pc`).
+- Expand GitHub Actions CI with Cortex-M3 MCU gates, strict GCC/Clang `-fno-exceptions -fno-rtti -Werror` (C++14/17/20), ARM64 weak-memory stress (`ubuntu-24.04-arm`), 32-bit multilib (`-m32`), TSan 1-stripe stress, and `MinSizeRel` install consumer checks.
 
 ### Changed
 
-- Decouple event loop from uORB core into a standalone `uevent` component with a `uorb_uevent` bridge library.
-- Remove `orb_poll`; unify on `uevent` event loop API.
-- Adopt struct-with-void-handle API pattern (`orb_subscriber_t`, `uevent_t`, etc.) across uORB and uevent C APIs.
-- Replace virtual dispatch with CRTP in the `Subscription` class hierarchy.
-- Simplify `EventLoop` API: `Quit()` is now thread-safe and restartable.
-- Use negative `orb_err` enum codes and eliminate `errno` throughout the uORB C API.
-- Split `DeviceNode` into separate `data_lock_` and `callback_lock_` for finer-grained locking.
-- Pass data parameter to publish notification callbacks (`notify_all` → `on_publish`).
-- Replace manual lock/unlock with RAII `UniqueLock` in `EventPoll::Wait`.
-- Lower CMake minimum version to 3.5 for broader platform compatibility.
-- Set C++14 standard consistently across all toolchain files.
-- Remove redundant `cmake_minimum_required` from subdirectory CMakeLists.
-- Refresh `ARCHITECTURE.md` and getting started docs (English and Chinese) to reflect new API.
-- Add O(1) lock-free `DeviceNode` lookup via `orb_metadata::instances` array.
-- Make `DeviceNode` counters (`subscriber_count_`, `publisher_count_`, `initial_generation()`, `FillStatus()`) lock-free using wait-free atomics; add Dekker fast-path in `Publish()` to skip `callback_lock_` when no callbacks are registered.
-- Make `DeviceNode::Copy()` 100% lock-free using per-slot 4-byte `std::atomic<uint32_t>` SeqLock tags (`physical_slots = (queue_size == 1) ? 2 : queue_size`, single allocation, zero extra slots for `queue_size >= 2`) and relaxed atomic word copies (TSan/UBSan clean, wait-free against single-core RTOS preemption, no `sched_yield()` required).
-- Group `DeviceNode` member fields to isolate writer-only `data_lock_` from the lock-free `Copy()` reader block (`buffer_`, slot geometry, `generation_`) using cold callback/lifecycle fields as a zero-overhead separator.
-- Dispatch `DeviceNode` publish callbacks outside `callback_lock_` via an intrusive stack cursor with per-entry `active_calls` drain, self-unregister/self-destroy detachment, and a `kMaxSyncCallbackDepth` stack-overflow circuit breaker; document the two-layer notification architecture in `ARCHITECTURE.md`.
-- Switch `DeviceNode::receiver_list_` to a doubly-linked intrusive list for O(1) callback unregistration and invoke user callbacks directly without lambda indirection.
-- Replace `std::list` in `EventPoll` with a zero-allocation intrusive doubly-linked list, coalesce notifications via atomic `in_ready_queue_` fast-path, only signal condition variables when waiters are blocked, and lazily fetch clocks for timeouts.
-- Consolidate all unit and integration tests into a single `uorb_test` executable.
-- Remove all STL containers (`std::unordered_map`, `std::unordered_set`, `std::vector`) from `uevent` using intrusive per-event timeout fields and `nothrow` ring buffer storage, enabling `-fno-exceptions -fno-rtti` builds for `uorb`, `uevent`, and `uorb_uevent`.
-- Implement `uorb_uevent` bridge directly as a single-allocation `UorbEventSource` subclass to cut per-source allocations in half and remove C callback indirection.
-- Rename `components/uevent/src/base/` to `uevent_base/` to eliminate include-path collisions with `src/base/`, and clean up remaining compiler and duplicate-library linker warnings.
+- Evolve core `DeviceNode` into a unified 32-bit lock-free Try-CAS engine (`STATE_PP` 2-slot ping-pong for `queue_size == 1`, exact non-power-of-two `0 B/slot` contiguous inline ring for `queue_size >= 2`), shrinking `DeviceNode` to `20 B` (32-bit) / `32 B` (64-bit) with `TS=0` default.
+- Split `orb_metadata` strictly into `.rodata` paired with per-topic `.bss` `o_instances` arrays (configurable `o_max_instances`) and eliminate `DeviceMaster` `.init_array` static constructor via `pthread_once` + constexpr intrusive list.
+- Remove raw synchronous publish callback hooks and separate `uorb_uevent` bridge library; unify notification on `orb_sub_event_source()` + striped `ARMED` edge-triggered waiters.
+- Lazily allocate `SubscriberEventSource` on first `orb_sub_event_source()` via lock-free CAS, reducing polling-only `ReceiverLocal` to `12 B` (32-bit) / `24 B` (64-bit).
+- Decouple event multiplexing into standalone `uevent` with zero-allocation intrusive ready queue, partitioned `deadline_head_` list, monotonic `wait_until_ns()`, and `UORB_ENABLE_PI_MUTEX` support.
+- Replace virtual dispatch with CRTP in `uorb::Subscription`, adopt negative `orb_err` enum codes throughout the C API, lower CMake minimum version to 3.5, and support `-fno-exceptions -fno-rtti` with zero STL containers in library code.
 
 ### Fixed
 
-- Prevent AB-BA deadlock between `DeviceNode` and `EventPoll` locks.
-- Fix TSan data race in latency test.
-- Fix data race on `DeviceNode` non-atomic publisher/subscriber bitfield counters and saturation underflow past 127 handles.
-- Reset `EventSource::in_ready_queue_` in `~EventPoll()`, prevent stale queue entries after per-event deadline expiration, and wake blocked `Wait()` when adding an already-ready or timed source.
-- Add null checks for callback, buffer, and instance parameters in C API.
-- Always unregister callback on subscriber destroy (remove `if (publish_cb)` guard).
-- Add thread safety documentation for `EventLoop` and subscriber callbacks.
-- Fix C++17 structured bindings usage in C++14 component.
-- Fix misleading lock order comment in `DeviceNode`.
-- Remove redundant `generation_.load()` under `data_lock_`.
-- Fix spurious space in Chinese getting started doc include path.
-- Check `orb_publisher_publish()` return value in architecture example.
+- Add 24-hour timeout chunking and macOS/POSIX `EINTR` retry to `uevent::base::ConditionVariable::wait_until_ns()` to prevent 32-bit RTOS `time_t`/tick overflow.
+- Fix Clang UBSan `-fsanitize=enum` violation in `orb_strerror` unit test and eliminate macOS VM scheduling flakes in `EventPollInternalTest` and `ConditionVariableTest`.
+- Prevent AB-BA deadlocks and UAF races across `DeviceNode` waiter teardown, `EventSource::ClearWakeup()`, `EventPoll` destruction, and `AsyncDispatcher` cross-thread unsubscribe.
+- Guard `uorb_tcp_topic_listener` against variable-length byte-stream topics and silence unused-variable warning in Release builds.
 
 [Unreleased]: https://github.com/ShawnFeng0/uorb/compare/v0.5.0...HEAD
 

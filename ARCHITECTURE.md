@@ -49,39 +49,42 @@ A standalone generic event-multiplexing library with zero dependency on uORB and
 
 **Key features:**
 - Event base management (`uevent_create`, `uevent_destroy`, `uevent_loop`, `uevent_loopbreak`)
-- Zero-allocation intrusive FIFO ready queue and per-event monotonic deadlines
+- Zero-allocation intrusive FIFO ready queue and partitioned monotonic deadline list (`deadline_head_`)
+- 24-hour chunked `ConditionVariable::wait_until_ns()` with `EINTR` retry for 32-bit RTOS safety
 - Built-in manual-trigger sources and one-shot/periodic timers
-- Support for borrowed `EventSource` views (`is_owned_by_uevent() == false`)
+- Custom allocator hook (`uevent_set_allocator`) and borrowed `EventSource` views (`is_owned_by_uevent() == false`)
 
-### 2. uorb (Pub/Sub & C++ Callback Dispatchers)
+### 2. uorb (Pub/Sub, Variable-Length Byte Streams & Dispatchers)
 
 The publish/subscribe library built directly on `uevent::EventSource`. Spawns **zero implicit threads** and exposes **no raw synchronous publish callback hooks**.
 
 **Source files:**
-- `src/device_master.cc` - Topic registry, lookup, and single contiguous `DeviceNode` + trailing ring buffer allocation (`CreateNodeLocked`)
-- `src/device_node.cc` - Lock-free Try-CAS `Publish()` / `Copy()` via 32-bit `ctrl_` (`STATE_PP` + exact non-pow2 0 B/slot inline trailing ring) and striped `ARMED` edge waiter list (0 allocation locks, 0 secondary allocations)
-- `src/uorb.cc` - C API and `ReceiverLocal` (inherits `uevent::EventSource` directly)
-- `src/async_dispatcher.cc` - Non-template `uorb::AsyncDispatcher` implementation
+- `src/device_master.cc` - Topic registry (`pthread_once`-initialized lock, `0 .init_array`), O(1) lookup, and single contiguous `DeviceNode` + trailing buffer allocation (`CreateNodeLocked`)
+- `src/device_node.cc` - Lock-free Try-CAS `Publish()` / `Copy()` via 32-bit `ctrl_` (`STATE_PP` + exact non-pow2 `0 B/slot` ring), variable-length overwrite byte ring (`BytesRingHeader` + BipBuffer `SKIP` + 2-epoch writer `LoanBytes` shrink/cancel), and striped `ARMED` edge waiter list
+- `src/uorb.cc` - C API, compact `ReceiverLocal` (`12 B` M3 / `24 B` x64), and lazily allocated `SubscriberEventSource` (`64 B` M3 / `96 B` x64)
+- `src/async_dispatcher.cc` - Non-template `uorb::AsyncDispatcher` worker engine
 
 **Headers:**
-- `include/uorb/uorb.h` - Public C API (including `orb_sub_event_source()`)
+- `include/uorb/uorb.h` - Public C API (fixed & variable-length byte topics, `orb_sub_event_source()`, allocator hooks)
+- `include/uorb/bytes.h` - C++14 RAII `BytesLoan`, `BytesPublication`, `BytesPublicationMulti`, `BytesSubscription`
 - `include/uorb/publication.h` - C++ `Publication` / `PublicationData`
 - `include/uorb/publication_multi.h` - C++ `PublicationMulti` / `PublicationMultiData`
 - `include/uorb/subscription.h` - C++ `Subscription` / `SubscriptionData`
 - `include/uorb/subscription_interval.h` - C++ `SubscriptionInterval`
-- `include/uorb/event_loop.h` - Single-threaded, user-driven `uorb::EventLoop` (0 threads)
-- `include/uorb/async_dispatcher.h` - Thread-safe `uorb::AsyncDispatcher` (explicit `Start()` worker thread)
+- `include/uorb/event_loop.h` - Single-threaded, user-driven `uorb::EventLoop` (`Subscribe` + `SubscribeBytes`, 0 threads)
+- `include/uorb/async_dispatcher.h` - Thread-safe `uorb::AsyncDispatcher` (`Subscribe` + `SubscribeBytes`, explicit `Start()`)
 
 **Dependencies:**
-- `uevent` + POSIX `pthread`
+- `uevent` + POSIX `Threads::Threads`
 
 **Key features:**
-- Compact `DeviceNode` (`40 B` on x86_64 / `28 B` on 32-bit MCU by default, or `32 B` / `20 B` with `-DUORB_ENABLE_PUBLISH_TIMESTAMP=0`; 100% packed atomic `packed_meta_`, 32-bit `kTsUpdatingBit` timestamp protection, defaulted destructor, 0 secondary heap allocations) with its trailing ring buffer allocated in a **single contiguous allocation** (`offset == sizeof(DeviceNode)`)
-- Flash-friendly `orb_metadata` (`40 B` on x86_64 / `24 B` on 32-bit MCU in `.rodata`) paired with per-topic `.bss` instance tables (`o_instances`, configurable capacity `o_max_instances` via `ORB_MAX_INSTANCES` / 7-arg `ORB_DEFINE`)
-- Fully lock-free `Publish()`, `Copy()`, and `RearmWaiter()` via unified 32-bit `ctrl_` (`STATE_PP` 2-slot ping-pong for depth=1, exact non-pow2 `0 B/slot` ring for depth≥2, `memcpy` fast path in non-TSan builds, Try-CAS `WRITING_BIT` returning `ORB_ERR_BUSY` on concurrent write collision)
-- Pluggable RTOS allocator (`orb_set_allocator`, `orb_topic_preallocate`) for zero-heap hot paths and compile-time `UORB_ENABLE_PUBLISH_TIMESTAMP` toggle
-- Configurable priority-inheritance internal locks via `UORB_ENABLE_PI_MUTEX` (`1` on `__NuttX__`, opt-in `-DUORB_ENABLE_PI_MUTEX=1` on Linux `PREEMPT_RT`, fast `PTHREAD_MUTEX_INITIALIZER` by default on desktop POSIX) for global striped waiter locks and `uevent`
-- Zero-allocation `orb_sub_event_source(sub)` borrowed `uevent_source_t` view
+- Compact `DeviceNode` (`32 B` on x86_64 / `20 B` on 32-bit MCU with `UORB_ENABLE_PUBLISH_TIMESTAMP=0` default, or `40 B` / `28 B` with `-DUORB_ENABLE_PUBLISH_TIMESTAMP=1`) with its trailing ring buffer allocated in a **single contiguous allocation** (`offset == sizeof(DeviceNode)`)
+- Variable-length byte-stream topics (`ORB_DEFINE_BYTES`) attach an inline `BytesRingHeader` (`36 B`) only for byte topics (0 B overhead on fixed-size `DeviceNode` and `ReceiverLocal`), supporting lock-free overwrite `CopyBytes()` and writer-side zero-copy `LoanBytes()` + `LoanBytesSend(actual_len)` shrink / `LoanBytesCancel()` with 2-epoch reader drain
+- Flash-friendly `orb_metadata` (`40 B` on x86_64 / `24 B` on 32-bit MCU strictly in `.rodata`) paired with per-topic `.bss` instance tables (`o_instances`, configurable capacity `o_max_instances`)
+- Fully lock-free `Publish()`, `Copy()`, `PublishBytes()`, `CopyBytes()`, and `RearmWaiter()` via unified 32-bit `ctrl_`
+- Pluggable full-stack RTOS allocator (`orb_set_allocator` forwards to `uevent_set_allocator`, `orb_topic_preallocate`) for zero-heap hot paths
+- Configurable priority-inheritance internal locks via `UORB_ENABLE_PI_MUTEX` (`1` on `__NuttX__`, opt-in `-DUORB_ENABLE_PI_MUTEX=1` on Linux `PREEMPT_RT`, fast static init by default on desktop POSIX)
+- Lazily allocated `orb_sub_event_source(sub)` borrowed `uevent_source_t` view (polling-only subscribers pay only `12 B` / `24 B`)
 - `EventLoop` (caller-driven, zero threads) and `AsyncDispatcher` (explicit background worker thread)
 
 ## Directory Structure
@@ -89,9 +92,11 @@ The publish/subscribe library built directly on `uevent::EventSource`. Spawns **
 ```
 uorb/
 ├── CMakeLists.txt
+├── cmake/                            # Package config (uorbConfig.cmake.in, uorb.pc.in), GTest, version
 ├── include/
 │   └── uorb/                         # uorb public headers
 │       ├── uorb.h
+│       ├── bytes.h
 │       ├── publication.h
 │       ├── publication_multi.h
 │       ├── subscription.h
@@ -118,19 +123,21 @@ uorb/
 │       │   ├── uevent.cc
 │       │   ├── uevent_source.cc
 │       │   └── uevent_base/
+│       │       ├── allocator.h
 │       │       ├── mutex.h
 │       │       └── condition_variable.h
 │       └── tests/
 │           ├── condition_variable_test.cc
 │           └── uevent_test.cc
 ├── scripts/
-│   └── check_mcu_gates.sh            # Cortex-M3 -Os size & symbol hygiene gate
+│   └── check_mcu_gates.sh            # Cortex-M3 -Os size, .rodata/.init_array & symbol hygiene gate
 ├── tests/                            # Unified test suite & benchmark
 │   ├── msg/
 │   ├── uorb_unit_test.cc / .h
 │   ├── uorb_event_source_test.cc
 │   ├── event_loop_test.cc
 │   ├── event_poll_internal_test.cc
+│   ├── bytes_stream_test.cc
 │   └── device_master_bench.cc
 ├── examples/
 └── tools/
