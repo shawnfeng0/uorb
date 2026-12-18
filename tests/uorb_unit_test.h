@@ -58,7 +58,7 @@
   static orb_instance_slot_t var##_instances[max_inst]{};                             \
   static const struct orb_metadata var = {                                            \
       name, "", var##_instances, uorb::topic_hash(name),                              \
-      sizeof(type), 0, (queue_size), static_cast<uint8_t>(durability), (max_inst)}
+      (queue_size), sizeof(type), static_cast<uint8_t>(durability), (max_inst)}
 
 #define UORB_TEST_TOPIC(var, name, type, queue_size, durability) \
   UORB_TEST_TOPIC_EX(var, name, type, queue_size, durability, ORB_MULTI_MAX_INSTANCES)

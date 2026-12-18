@@ -72,9 +72,8 @@ struct orb_metadata {
   const char *o_fields;             /**< semicolon separated list of fields (with type) */
   orb_instance_slot_t *o_instances; /**< mutable runtime instance table in .bss (length = o_max_instances) */
   uint32_t o_name_hash;             /**< compile-time FNV-1a 32-bit hash of o_name */
+  uint32_t o_queue_size;            /**< fixed: max queued samples (1..65535); bytes: aligned ring capacity in bytes */
   const uint16_t o_size;            /**< object size (0 for variable-length byte-stream topics) */
-  const uint16_t o_size_no_padding; /**< fixed: size w/o padding; bytes: high 16 bits of ring capacity */
-  uint16_t o_queue_size;            /**< fixed: max queued samples; bytes: low 16 bits of ring capacity */
   uint8_t o_durability;             /**< orb_durability_t (default: ORB_DURABILITY_DURABLE) */
   uint8_t o_max_instances;          /**< capacity of o_instances (1..ORB_MULTI_MAX_INSTANCES) */
 };
@@ -90,9 +89,7 @@ static inline bool orb_meta_is_bytes(const struct orb_metadata *meta) {
  * Returns the byte ring capacity in bytes for a byte-stream topic, or 0 for fixed-size topics.
  */
 static inline uint32_t orb_meta_bytes_capacity(const struct orb_metadata *meta) {
-  return orb_meta_is_bytes(meta)
-             ? (((uint32_t)meta->o_size_no_padding << 16u) | (uint32_t)meta->o_queue_size)
-             : 0u;
+  return orb_meta_is_bytes(meta) ? meta->o_queue_size : 0u;
 }
 
 /**
@@ -174,26 +171,24 @@ struct TypeMap;
 #endif
 
 /**
- * Define (instantiate) the uORB metadata for a topic.
- *
- * The uORB metadata is used to help ensure that updates and
- * copies are accessing the right data.
+ * Define (instantiate) the uORB metadata for a fixed-size POD struct topic.
  *
  * Note that there must be no more than one instance of this macro
  * for each topic.
  *
- * Simple topics can omit logger metadata:
- *   ORB_DEFINE(my_topic, struct my_topic_s, 1);
+ * Forms (each shorter form is a prefix of the full form):
+ *   ORB_DEFINE(name, struct, queue_size);
+ *   ORB_DEFINE(name, struct, queue_size, durability);
+ *   ORB_DEFINE(name, struct, queue_size, durability, max_instances);
+ *   ORB_DEFINE(name, struct, queue_size, durability, max_instances, fields);
  *
- * Topics with logger metadata can use the full form:
- *   ORB_DEFINE(my_topic, struct my_topic_s, 12, "uint64_t timestamp;int32_t val", 1);
- *
- * @param _name		The name of the topic.
- * @param _struct	The structure the topic provides.
- * @param _size_no_padding	Struct size w/o padding at the end
- * @param _fields	All fields in a semicolon separated list
- *                      e.g: "float[3] position;bool armed"
- * @param _queue_size	The maximum number of queued samples.
+ * @param _name          The name of the topic.
+ * @param _struct        The structure the topic provides.
+ * @param _queue_size    The maximum number of queued samples (1..65535).
+ * @param _durability    ORB_DURABILITY_DURABLE (default) or ORB_DURABILITY_VOLATILE.
+ * @param _max_instances Maximum concurrent instances (1..ORB_MULTI_MAX_INSTANCES).
+ * @param _fields        Optional semicolon-separated field list for reflection/listener tools
+ *                       e.g. "uint64_t timestamp;int32_t val" (default: "").
  */
 #ifdef __cplusplus
 #define ORB_CHECK_TOPIC_TYPE(_struct)                                                             \
@@ -204,28 +199,35 @@ struct TypeMap;
                 "uORB topic type must use standard layout; virtual functions, mixed access "      \
                 "control, and non-standard object layout are unsupported")
 #define ORB_DEFINE_3(_name, _struct, _queue_size) \
-  ORB_DEFINE_7(_name, _struct, 0, "", _queue_size, ORB_DURABILITY_DURABLE, ORB_MULTI_MAX_INSTANCES)
+  ORB_DEFINE_6(_name, _struct, _queue_size, ORB_DURABILITY_DURABLE, ORB_MULTI_MAX_INSTANCES, "")
 #define ORB_DEFINE_4(_name, _struct, _queue_size, _durability) \
-  ORB_DEFINE_7(_name, _struct, 0, "", _queue_size, _durability, ORB_MULTI_MAX_INSTANCES)
-#define ORB_DEFINE_5(_name, _struct, _size_no_padding, _fields, _queue_size) \
-  ORB_DEFINE_7(_name, _struct, _size_no_padding, _fields, _queue_size, ORB_DURABILITY_DURABLE, ORB_MULTI_MAX_INSTANCES)
-#define ORB_DEFINE_6(_name, _struct, _size_no_padding, _fields, _queue_size, _durability) \
-  ORB_DEFINE_7(_name, _struct, _size_no_padding, _fields, _queue_size, _durability, ORB_MULTI_MAX_INSTANCES)
-#define ORB_DEFINE_7(_name, _struct, _size_no_padding, _fields, _queue_size, _durability, _max_instances) \
-  ORB_CHECK_TOPIC_TYPE(_struct);                                                                          \
-  static_assert((_max_instances) >= 1 && (_max_instances) <= ORB_MULTI_MAX_INSTANCES &&                   \
-                    (_max_instances) <= 255,                                                              \
-                "uORB topic max_instances must be in [1, ORB_MULTI_MAX_INSTANCES]");                      \
-  static orb_instance_slot_t __orb_instances_##_name[_max_instances]{};                                   \
-  const struct orb_metadata uorb::msg::_name = {                                                          \
-      #_name, _fields, __orb_instances_##_name, uorb::topic_hash(#_name),                                 \
-      sizeof(_struct), _size_no_padding, _queue_size, static_cast<uint8_t>(_durability),                  \
-      static_cast<uint8_t>(_max_instances)};                                                              \
-  extern "C" const struct orb_metadata *const __orb_##_name = &uorb::msg::_name;                          \
+  ORB_DEFINE_6(_name, _struct, _queue_size, _durability, ORB_MULTI_MAX_INSTANCES, "")
+#define ORB_DEFINE_5(_name, _struct, _queue_size, _durability, _max_instances) \
+  ORB_DEFINE_6(_name, _struct, _queue_size, _durability, _max_instances, "")
+#define ORB_DEFINE_6(_name, _struct, _queue_size, _durability, _max_instances, _fields) \
+  ORB_CHECK_TOPIC_TYPE(_struct);                                                        \
+  static_assert(sizeof(_struct) >= 1 && sizeof(_struct) <= 65535,                       \
+                "uORB fixed topic struct size must be in [1, 65535]");                  \
+  static_assert((_queue_size) >= 1 && (_queue_size) <= 65535,                           \
+                "uORB topic queue_size must be in [1, 65535]");                         \
+  static_assert((_max_instances) >= 1 && (_max_instances) <= ORB_MULTI_MAX_INSTANCES && \
+                    (_max_instances) <= 255,                                            \
+                "uORB topic max_instances must be in [1, ORB_MULTI_MAX_INSTANCES]");    \
+  static orb_instance_slot_t __orb_instances_##_name[_max_instances]{};                 \
+  const struct orb_metadata uorb::msg::_name = {                                        \
+      #_name,                                                                           \
+      _fields,                                                                          \
+      __orb_instances_##_name,                                                          \
+      uorb::topic_hash(#_name),                                                         \
+      static_cast<uint32_t>(_queue_size),                                               \
+      static_cast<uint16_t>(sizeof(_struct)),                                           \
+      static_cast<uint8_t>(_durability),                                                \
+      static_cast<uint8_t>(_max_instances)};                                            \
+  extern "C" const struct orb_metadata *const __orb_##_name = &uorb::msg::_name;        \
   struct hack
-#define ORB_DEFINE_SELECT(_1, _2, _3, _4, _5, _6, _7, NAME, ...) NAME
+#define ORB_DEFINE_SELECT(_1, _2, _3, _4, _5, _6, NAME, ...) NAME
 #define ORB_DEFINE(...) \
-  ORB_DEFINE_SELECT(__VA_ARGS__, ORB_DEFINE_7, ORB_DEFINE_6, ORB_DEFINE_5, ORB_DEFINE_4, ORB_DEFINE_3)(__VA_ARGS__)
+  ORB_DEFINE_SELECT(__VA_ARGS__, ORB_DEFINE_6, ORB_DEFINE_5, ORB_DEFINE_4, ORB_DEFINE_3)(__VA_ARGS__)
 
 /**
  * Define (instantiate) a variable-length byte-stream topic.
@@ -243,25 +245,24 @@ struct TypeMap;
   ORB_DEFINE_BYTES_4(_name, _cap_bytes, ORB_DURABILITY_DURABLE, ORB_MULTI_MAX_INSTANCES)
 #define ORB_DEFINE_BYTES_3(_name, _cap_bytes, _durability) \
   ORB_DEFINE_BYTES_4(_name, _cap_bytes, _durability, ORB_MULTI_MAX_INSTANCES)
-#define ORB_DEFINE_BYTES_4(_name, _cap_bytes, _durability, _max_instances)                        \
-  static_assert(static_cast<uint64_t>(_cap_bytes) >= 8ULL &&                                      \
-                    static_cast<uint64_t>(_cap_bytes) <= 0x10000000ULL,                           \
-                "uORB byte-stream capacity must be in [8, 256 MiB]");                             \
-  static_assert((_max_instances) >= 1 && (_max_instances) <= ORB_MULTI_MAX_INSTANCES &&           \
-                    (_max_instances) <= 255,                                                      \
-                "uORB topic max_instances must be in [1, ORB_MULTI_MAX_INSTANCES]");              \
-  static orb_instance_slot_t __orb_instances_##_name[_max_instances]{};                           \
-  const struct orb_metadata uorb::msg::_name = {                                                  \
-      #_name,                                                                                     \
-      "",                                                                                         \
-      __orb_instances_##_name,                                                                    \
-      uorb::topic_hash(#_name),                                                                   \
-      0u,                                                                                         \
-      static_cast<uint16_t>((((static_cast<uint32_t>(_cap_bytes) + 3u) & ~3u) >> 16u) & 0xFFFFu), \
-      static_cast<uint16_t>(((static_cast<uint32_t>(_cap_bytes) + 3u) & ~3u) & 0xFFFFu),          \
-      static_cast<uint8_t>(_durability),                                                          \
-      static_cast<uint8_t>(_max_instances)};                                                      \
-  extern "C" const struct orb_metadata *const __orb_##_name = &uorb::msg::_name;                  \
+#define ORB_DEFINE_BYTES_4(_name, _cap_bytes, _durability, _max_instances)              \
+  static_assert(static_cast<uint64_t>(_cap_bytes) >= 8ULL &&                            \
+                    static_cast<uint64_t>(_cap_bytes) <= 0x10000000ULL,                 \
+                "uORB byte-stream capacity must be in [8, 256 MiB]");                   \
+  static_assert((_max_instances) >= 1 && (_max_instances) <= ORB_MULTI_MAX_INSTANCES && \
+                    (_max_instances) <= 255,                                            \
+                "uORB topic max_instances must be in [1, ORB_MULTI_MAX_INSTANCES]");    \
+  static orb_instance_slot_t __orb_instances_##_name[_max_instances]{};                 \
+  const struct orb_metadata uorb::msg::_name = {                                        \
+      #_name,                                                                           \
+      "",                                                                               \
+      __orb_instances_##_name,                                                          \
+      uorb::topic_hash(#_name),                                                         \
+      ((static_cast<uint32_t>(_cap_bytes) + 3u) & ~3u),                                 \
+      0u,                                                                               \
+      static_cast<uint8_t>(_durability),                                                \
+      static_cast<uint8_t>(_max_instances)};                                            \
+  extern "C" const struct orb_metadata *const __orb_##_name = &uorb::msg::_name;        \
   struct hack
 #define ORB_DEFINE_BYTES_SELECT(_1, _2, _3, _4, NAME, ...) NAME
 #define ORB_DEFINE_BYTES(...) \

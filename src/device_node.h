@@ -202,7 +202,11 @@ class DeviceNode {
       }
       return overhead + static_cast<size_t>(cap);
     }
-    const uint16_t q = (meta.o_queue_size == 0u) ? 1u : meta.o_queue_size;
+    if (meta.o_queue_size > 0xFFFFu) {
+      return 0u;
+    }
+    const uint16_t q =
+        (meta.o_queue_size == 0u) ? 1u : static_cast<uint16_t>(meta.o_queue_size);
     const size_t slots = (q == 1u) ? 2u : static_cast<size_t>(q);
     const size_t stride = SlotStride(meta.o_size);
     if (stride > (SIZE_MAX - sizeof(DeviceNode)) / slots) {
@@ -214,7 +218,7 @@ class DeviceNode {
   uint16_t item_size() const { return meta_.o_size; }
 
   uint16_t queue_size() const {
-    return (meta_.o_queue_size == 0u) ? 1u : meta_.o_queue_size;
+    return (meta_.o_queue_size == 0u) ? 1u : static_cast<uint16_t>(meta_.o_queue_size);
   }
 
   bool is_state_pp() const { return !is_bytes() && queue_size() == 1u; }

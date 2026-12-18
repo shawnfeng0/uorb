@@ -216,7 +216,7 @@ ORB_DECLARE(topic_default, topic_default_s);
 ORB_DECLARE(topic_single, topic_single_s);
 ORB_DECLARE_BYTES(topic_bytes);
 ORB_DEFINE(topic_default, struct topic_default_s, 1);
-ORB_DEFINE(topic_single, struct topic_single_s, 0, "", 1, ORB_DURABILITY_DURABLE, 1);
+ORB_DEFINE(topic_single, struct topic_single_s, 1, ORB_DURABILITY_DURABLE, 1);
 ORB_DEFINE_BYTES(topic_bytes, 256, ORB_DURABILITY_DURABLE, 1);
 EOF
 

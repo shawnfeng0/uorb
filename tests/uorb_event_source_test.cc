@@ -465,10 +465,10 @@ TEST(UorbEventSourceTest, EdgeArmedSpuriousWakeupNoStarvation) {
   static orb_instance_slot_t topic_b_instances[ORB_MULTI_MAX_INSTANCES]{};
   static const struct orb_metadata topic_a = {
       "orb_edge_rearm_a", "", topic_a_instances, uorb::topic_hash("orb_edge_rearm_a"),
-      sizeof(orb_test_s), 0, 1, ORB_DURABILITY_VOLATILE, ORB_MULTI_MAX_INSTANCES};
+      1u, sizeof(orb_test_s), ORB_DURABILITY_VOLATILE, ORB_MULTI_MAX_INSTANCES};
   static const struct orb_metadata topic_b = {
       "orb_edge_rearm_b", "", topic_b_instances, uorb::topic_hash("orb_edge_rearm_b"),
-      sizeof(orb_test_s), 0, 1, ORB_DURABILITY_VOLATILE, ORB_MULTI_MAX_INSTANCES};
+      1u, sizeof(orb_test_s), ORB_DURABILITY_VOLATILE, ORB_MULTI_MAX_INSTANCES};
 
   orb_pub_t pub_a = ORB_PUB_INITIALIZER;
   orb_pub_t pub_b = ORB_PUB_INITIALIZER;
@@ -558,9 +558,9 @@ TEST(UorbEventSourceTest, HighRateBurstPublishWithSlowWaiterStress) {
   static orb_instance_slot_t burst_instances[2][ORB_MULTI_MAX_INSTANCES]{};
   static const struct orb_metadata burst_topics[] = {
       {"orb_burst_state_pp", "", burst_instances[0], uorb::topic_hash("orb_burst_state_pp"),
-       sizeof(orb_test_s), 0, 1, ORB_DURABILITY_VOLATILE, ORB_MULTI_MAX_INSTANCES},
+       1u, sizeof(orb_test_s), ORB_DURABILITY_VOLATILE, ORB_MULTI_MAX_INSTANCES},
       {"orb_burst_nonpow2_q5", "", burst_instances[1], uorb::topic_hash("orb_burst_nonpow2_q5"),
-       sizeof(orb_test_s), 0, 5, ORB_DURABILITY_VOLATILE, ORB_MULTI_MAX_INSTANCES},
+       5u, sizeof(orb_test_s), ORB_DURABILITY_VOLATILE, ORB_MULTI_MAX_INSTANCES},
   };
 
   for (const auto &meta : burst_topics) {

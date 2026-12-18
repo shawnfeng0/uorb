@@ -29,6 +29,8 @@ static_assert(sizeof(uorb::DeviceNode) <= (UINTPTR_MAX > 0xFFFFFFFFu ? 40u : 28u
 static_assert(sizeof(uorb::DeviceNode) <= (UINTPTR_MAX > 0xFFFFFFFFu ? 32u : 20u),
               "DeviceNode size regression with timestamps disabled");
 #endif
+static_assert(sizeof(orb_metadata) <= (UINTPTR_MAX > 0xFFFFFFFFu ? 40u : 24u),
+              "orb_metadata size regression");
 
 #if defined(__SANITIZE_THREAD__)
 #define UORB_TSAN_ENABLED 1
