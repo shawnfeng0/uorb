@@ -10,7 +10,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - Add variable-length byte-stream topics (`ORB_DECLARE_BYTES` / `ORB_DEFINE_BYTES`, `orb_meta_is_bytes()`, `orb_meta_bytes_capacity()`, `ORB_ERR_SIZE`) backed by a lock-free overwrite BipBuffer ring (`4 B` frame header + wrap `SKIP`, 0 B overhead on fixed-size `DeviceNode` and `ReceiverLocal`).
-- Add byte-stream C API (`orb_pub_publish_bytes*`, `orb_sub_copy_bytes*`, writer-side zero-copy `orb_pub_loan_bytes` / `orb_pub_loan_send` tail shrink / `orb_pub_loan_cancel`), C++14 RAII wrappers (`<uorb/bytes.h>`: `BytesLoan`, `BytesPublication`, `BytesPublicationMulti`, `BytesSubscription`), `EventLoop::SubscribeBytes()`, `AsyncDispatcher::SubscribeBytes()` / `SubscribeBytesScoped()`, and runnable example `examples/cpp_pub_sub/cpp_bytes_stream.cc`.
+- Add byte-stream C API (`orb_pub_publish_bytes*`, `orb_sub_copy_bytes*`, writer-side zero-copy `orb_pub_loan_bytes` / `orb_pub_loan_send` tail shrink / `orb_pub_loan_cancel`), C++14 RAII wrappers (`<uorb/bytes.h>`: `BytesLoan`, `BytesPublication`, `BytesSubscription`), `EventLoop::SubscribeBytes()`, `AsyncDispatcher::SubscribeBytes()` / `SubscribeBytesScoped()`, and runnable example `examples/cpp_pub_sub/cpp_bytes_stream.cc`.
 - Add topic durability policy (`ORB_DURABILITY_DURABLE` / `ORB_DURABILITY_VOLATILE`) in `orb_metadata`, `ORB_DEFINE`, `ORB_DEFINE_BYTES`, and `.msg` generator (`ORB_DURABILITY`).
 - Add pluggable RTOS custom allocator hooks (`orb_set_allocator()`, `uevent_set_allocator()`) covering `DeviceNode`, ring buffers, subscribers, `EventPoll`, `EventLoop`, and `AsyncDispatcher`, plus `orb_topic_preallocate()` for zero-heap hot paths.
 - Add standalone `uevent` manual-trigger and one-shot/periodic timer sources (`uevent_manual_source_*`, `uevent_timer_source_create`), epoll-style `uevent_data_t` payload, and shared `uorb::ConsumePolicy` (`kSingle` / `kLatestOnly` / `kDrainAll`) across `uorb::EventLoop` and `uorb::AsyncDispatcher`.
@@ -22,11 +22,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Evolve core `DeviceNode` into a unified 32-bit lock-free Try-CAS engine (`STATE_PP` 2-slot ping-pong for `queue_size == 1`, exact non-power-of-two `0 B/slot` contiguous inline ring for `queue_size >= 2`), shrinking `DeviceNode` to `20 B` (32-bit) / `32 B` (64-bit) with `TS=0` default.
-- Split `orb_metadata` strictly into `.rodata` paired with per-topic `.bss` `o_instances` arrays (configurable `o_max_instances`) and eliminate `DeviceMaster` `.init_array` static constructor via `pthread_once` + constexpr intrusive list.
+- Split `orb_metadata` strictly into `.rodata` paired with a single per-topic `.bss` `o_node` pointer slot (`4 B` on 32-bit MCU / `8 B` on 64-bit) and eliminate `DeviceMaster` `.init_array` static constructor via `pthread_once` + constexpr intrusive list.
 - Remove raw synchronous publish callback hooks and separate `uorb_uevent` bridge library; unify notification on `orb_sub_event_source()` + striped `ARMED` edge-triggered waiters.
 - Lazily allocate `SubscriberEventSource` on first `orb_sub_event_source()` via lock-free CAS, reducing polling-only `ReceiverLocal` to `12 B` (32-bit) / `24 B` (64-bit).
 - Decouple event multiplexing into standalone `uevent` with zero-allocation intrusive ready queue, partitioned `deadline_head_` list, monotonic `wait_until_ns()`, and `UORB_ENABLE_PI_MUTEX` support.
 - Replace virtual dispatch with CRTP in `uorb::Subscription`, adopt negative `orb_err` enum codes throughout the C API, lower CMake minimum version to 3.5, and support `-fno-exceptions -fno-rtti` with zero STL containers in library code.
+
+### Removed
+
+- Remove multi-instance topic support (`orb_pub_create_multi()`, `orb_sub_create_multi()`, `orb_group_count()`, `ORB_MULTI_MAX_INSTANCES`, `ORB_ERR_EXIST`, `<uorb/publication_multi.h>`, `BytesPublicationMulti`, and `instance` parameters on `orb_exists()` / `orb_get_topic_status()` / `orb_topic_visitor_fn` / `orb_topic_preallocate()` / `Subscription` / `BytesSubscription` / `SubscriptionInterval` / `EventLoop` / `AsyncDispatcher`) in favor of 1:1 named topics (separate `ORB_DEFINE` topics or `.msg` `# TOPICS` aliases).
 
 ### Fixed
 

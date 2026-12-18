@@ -38,78 +38,35 @@ class MasterLockGuard {
   MasterLockGuard &operator=(const MasterLockGuard &) = delete;
 };
 
-inline unsigned int TopicMaxInstances(const orb_metadata &meta) {
-  if (!meta.o_instances || meta.o_max_instances == 0u) {
-    return 0u;
-  }
-  return (meta.o_max_instances > ORB_MULTI_MAX_INSTANCES)
-             ? static_cast<unsigned int>(ORB_MULTI_MAX_INSTANCES)
-             : static_cast<unsigned int>(meta.o_max_instances);
-}
-
 }  // namespace
 
 uorb::DeviceMaster uorb::DeviceMaster::instance_;
 
-orb_err uorb::DeviceMaster::CreateAdvertiser(const orb_metadata &meta, unsigned int *instance, DeviceNode **out) {
-  const unsigned max_inst = TopicMaxInstances(meta);
-  if (max_inst == 0u) {
-    return ORB_ERR_INVALID;
-  }
-
-  const bool is_single_instance = !instance;
-  const unsigned max_group_tries = is_single_instance ? 1u : max_inst;
-
+orb_err uorb::DeviceMaster::CreateAdvertiser(const orb_metadata &meta, DeviceNode **out) {
   DeviceNode *device_node = nullptr;
-  unsigned group_tries = 0;
-
-  MasterLockGuard lg;
-
-  // Find the following devices that can advertise:
-  // - Unadvertised device
-  // - Single instance device
-  // - Unregistered device
-  do {
-    device_node = static_cast<DeviceNode *>(meta.o_instances[group_tries].load(std::memory_order_relaxed));
-    if (device_node && (!device_node->publisher_count() || is_single_instance)) {
-      device_node->add_publisher();
-      break;  // Find a unadvertised device or single instance device
-    }
-
-    if (!device_node) {
-      device_node = CreateNodeLocked(meta, static_cast<uint8_t>(group_tries), true);
-      if (!device_node) {
-        return ORB_ERR_NO_MEM;
-      }
-      break;  // Create new device
-    }
-    group_tries++;
-  } while (group_tries < max_group_tries);
-
-  // All instances already exist
-  if (group_tries >= max_group_tries) {
-    return ORB_ERR_EXIST;
+  const orb_err err = OpenDeviceNode(meta, &device_node);
+  if (err != ORB_OK) {
+    return err;
   }
-
-  if (instance) *instance = group_tries;
+  device_node->add_publisher();
   *out = device_node;
   return ORB_OK;
 }
 
-uorb::DeviceNode *uorb::DeviceMaster::GetDeviceNode(const orb_metadata &meta, uint8_t instance) const {
-  if (instance >= TopicMaxInstances(meta)) {
+uorb::DeviceNode *uorb::DeviceMaster::GetDeviceNode(const orb_metadata &meta) const {
+  if (!meta.o_node) {
     return nullptr;
   }
-  return static_cast<DeviceNode *>(meta.o_instances[instance].load(std::memory_order_acquire));
+  return static_cast<DeviceNode *>(meta.o_node->load(std::memory_order_acquire));
 }
 
-bool uorb::DeviceMaster::TopicExists(const orb_metadata &meta, uint8_t instance) const {
-  auto *device_node = GetDeviceNode(meta, instance);
+bool uorb::DeviceMaster::TopicExists(const orb_metadata &meta) const {
+  auto *device_node = GetDeviceNode(meta);
   return device_node && device_node->publisher_count() > 0;
 }
 
-bool uorb::DeviceMaster::GetTopicStatus(const orb_metadata &meta, uint8_t instance, orb_status *status) const {
-  auto *device_node = GetDeviceNode(meta, instance);
+bool uorb::DeviceMaster::GetTopicStatus(const orb_metadata &meta, orb_status *status) const {
+  auto *device_node = GetDeviceNode(meta);
   if (!device_node) {
     return false;
   }
@@ -143,15 +100,14 @@ size_t uorb::DeviceMaster::ForEachTopic(orb_topic_visitor_fn visitor, void *ctx)
     orb_status status{};
     node.FillStatus(&status);
     ++visited;
-    if (!visitor(&node.meta(), node.instance(), &status, ctx)) {
+    if (!visitor(&node.meta(), &status, ctx)) {
       break;
     }
   }
   return visited;
 }
 
-uorb::DeviceNode *uorb::DeviceMaster::CreateNodeLocked(const orb_metadata &meta, uint8_t instance,
-                                                       bool add_initial_publisher) {
+uorb::DeviceNode *uorb::DeviceMaster::CreateNodeLocked(const orb_metadata &meta) {
   static_assert(std::is_trivially_destructible<decltype(node_list_)>::value,
                 "DeviceMaster::node_list_ must be trivially destructible");
   const size_t total_bytes = DeviceNode::AllocationSize(meta);
@@ -162,22 +118,19 @@ uorb::DeviceNode *uorb::DeviceMaster::CreateNodeLocked(const orb_metadata &meta,
   if (!raw) {
     return nullptr;
   }
-  auto *node = new (raw) DeviceNode(meta, instance);
-  if (add_initial_publisher) {
-    node->add_publisher();
-  }
+  auto *node = new (raw) DeviceNode(meta);
   node_list_.push_front(*node);
-  meta.o_instances[instance].store(node, std::memory_order_release);
+  meta.o_node->store(node, std::memory_order_release);
   return node;
 }
 
-orb_err uorb::DeviceMaster::OpenDeviceNode(const orb_metadata &meta, unsigned int instance, DeviceNode **out) {
-  if (instance >= TopicMaxInstances(meta)) {
+orb_err uorb::DeviceMaster::OpenDeviceNode(const orb_metadata &meta, DeviceNode **out) {
+  if (!meta.o_node) {
     return ORB_ERR_INVALID;
   }
 
   // Lock-free O(1) fast path: DeviceNodes are persistent once created.
-  auto *device_node = static_cast<DeviceNode *>(meta.o_instances[instance].load(std::memory_order_acquire));
+  auto *device_node = static_cast<DeviceNode *>(meta.o_node->load(std::memory_order_acquire));
   if (device_node) {
     *out = device_node;
     return ORB_OK;
@@ -185,13 +138,13 @@ orb_err uorb::DeviceMaster::OpenDeviceNode(const orb_metadata &meta, unsigned in
 
   MasterLockGuard lg;
 
-  device_node = static_cast<DeviceNode *>(meta.o_instances[instance].load(std::memory_order_relaxed));
+  device_node = static_cast<DeviceNode *>(meta.o_node->load(std::memory_order_relaxed));
   if (device_node) {
     *out = device_node;
     return ORB_OK;
   }
 
-  device_node = CreateNodeLocked(meta, static_cast<uint8_t>(instance));
+  device_node = CreateNodeLocked(meta);
   if (!device_node) {
     return ORB_ERR_NO_MEM;
   }

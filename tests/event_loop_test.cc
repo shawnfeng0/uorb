@@ -850,7 +850,7 @@ TEST(AsyncDispatcherTest, ThreadConfigAndConsumePolicies) {
           latest_val.store(msg.val, std::memory_order_release);
           latest_calls.fetch_add(1, std::memory_order_acq_rel);
         },
-        0, uorb::AsyncDispatcher::ConsumePolicy::kLatestOnly);
+        uorb::AsyncDispatcher::ConsumePolicy::kLatestOnly);
     ASSERT_TRUE(latest_guard);
 
     std::vector<int> drained_vals;
@@ -860,7 +860,7 @@ TEST(AsyncDispatcherTest, ThreadConfigAndConsumePolicies) {
           drained_vals.push_back(msg.val);
           drain_count.fetch_add(1, std::memory_order_acq_rel);
         },
-        0, uorb::AsyncDispatcher::ConsumePolicy::kDrainAll);
+        uorb::AsyncDispatcher::ConsumePolicy::kDrainAll);
     ASSERT_TRUE(drain_guard);
 
     // Self-unsubscribe mid-drain under kDrainAll must stop immediately after 1st sample.
@@ -872,7 +872,7 @@ TEST(AsyncDispatcherTest, ThreadConfigAndConsumePolicies) {
           stop_drain_calls.fetch_add(1, std::memory_order_acq_rel);
           dispatcher.Unsubscribe(stop_drain_tok.load(std::memory_order_acquire));
         },
-        0, uorb::AsyncDispatcher::ConsumePolicy::kDrainAll);
+        uorb::AsyncDispatcher::ConsumePolicy::kDrainAll);
     ASSERT_NE(tok, uorb::AsyncDispatcher::kInvalidToken);
     stop_drain_tok.store(tok, std::memory_order_release);
 
@@ -1077,15 +1077,15 @@ TEST(EventLoopTest, ConsumePoliciesSingleLatestOnlyAndDrainAll) {
   int self_unsub_calls = 0;
 
   ASSERT_NE(loop.Subscribe<uorb::msg::orb_test_volatile>(
-                [&](const orb_test_volatile_s &m) { single_vals.push_back(m.val); }, 0,
+                [&](const orb_test_volatile_s &m) { single_vals.push_back(m.val); },
                 uorb::ConsumePolicy::kSingle),
             uorb::EventLoop::kInvalidToken);
   ASSERT_NE(loop.Subscribe<uorb::msg::orb_test_volatile>(
-                [&](const orb_test_volatile_s &m) { latest_vals.push_back(m.val); }, 0,
+                [&](const orb_test_volatile_s &m) { latest_vals.push_back(m.val); },
                 uorb::ConsumePolicy::kLatestOnly),
             uorb::EventLoop::kInvalidToken);
   ASSERT_NE(loop.Subscribe<uorb::msg::orb_test_volatile>(
-                [&](const orb_test_volatile_s &m) { drain_vals.push_back(m.val); }, 0,
+                [&](const orb_test_volatile_s &m) { drain_vals.push_back(m.val); },
                 uorb::ConsumePolicy::kDrainAll),
             uorb::EventLoop::kInvalidToken);
   self_unsub_tok = loop.Subscribe<uorb::msg::orb_test_volatile>(
@@ -1093,7 +1093,7 @@ TEST(EventLoopTest, ConsumePoliciesSingleLatestOnlyAndDrainAll) {
         ++self_unsub_calls;
         loop.Unsubscribe(self_unsub_tok);
       },
-      0, uorb::ConsumePolicy::kDrainAll);
+      uorb::ConsumePolicy::kDrainAll);
   ASSERT_NE(self_unsub_tok, uorb::EventLoop::kInvalidToken);
 
   // Publish 4 samples into the depth-4 volatile queue before calling RunOnce().
@@ -1131,7 +1131,7 @@ TEST(EventLoopTest, CustomAllocatorCoversEventLoopAndAsyncDispatcher) {
 
   // Ensure the DeviceNode + ring buffer exist before counting begins so
   // allocation/deallocation counts reflect EventLoop, AsyncDispatcher, and uevent.
-  ASSERT_EQ(orb_topic_preallocate(ORB_ID(orb_test), 0), ORB_OK);
+  ASSERT_EQ(orb_topic_preallocate(ORB_ID(orb_test)), ORB_OK);
 
   static std::atomic<int> alloc_calls{0};
   static std::atomic<int> free_calls{0};

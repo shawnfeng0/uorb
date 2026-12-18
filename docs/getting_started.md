@@ -332,12 +332,11 @@ See [examples/cpp_pub_sub/cpp_bytes_stream.cc](../examples/cpp_pub_sub/cpp_bytes
 ## RTOS determinism & custom allocators
 
 - Call `orb_set_allocator(my_alloc, my_free)` at startup to route all `uorb` and `uevent` allocations (including `DeviceNode`, subscribers, `EventLoop`, and `AsyncDispatcher`) to a deterministic static pool.
-- Call `orb_topic_preallocate(ORB_ID(my_topic), instance)` during initialization so runtime `Publish()` calls perform zero heap allocations.
+- Call `orb_topic_preallocate(ORB_ID(my_topic))` during initialization so runtime `Publish()` calls perform zero heap allocations.
 - Polling-only subscribers allocate only `12 B` (32-bit MCU) / `24 B` (64-bit); the `uevent` source attachment is allocated lazily on the first `orb_sub_event_source()` call.
 
 ## Additional examples
 
 * [C event poll](../examples/c_pub_sub/c_event_poll.c): waits on multiple C subscriptions with `uevent_*` API.
-* [C++ multi-instance publishing](../examples/cpp_pub_sub/cpp_pub_sub_multi.cc): publishes the same topic type on independent instances.
 * [C++ subscription interval](../examples/cpp_pub_sub/cpp_subscription_interval.cc): throttles a fast publisher with `SubscriptionInterval`.
 * [C++ variable-length byte stream](../examples/cpp_pub_sub/cpp_bytes_stream.cc): publishes and dispatches variable-length byte frames with zero-copy `BytesLoan` shrink-on-send.

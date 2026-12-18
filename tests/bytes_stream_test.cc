@@ -27,7 +27,7 @@ ORB_DECLARE_BYTES(bytes_basic_volatile);
 ORB_DEFINE_BYTES(bytes_basic_volatile, 128, ORB_DURABILITY_VOLATILE);
 
 ORB_DECLARE_BYTES(bytes_unaligned_cap);
-ORB_DEFINE_BYTES(bytes_unaligned_cap, 61, ORB_DURABILITY_DURABLE, 2);
+ORB_DEFINE_BYTES(bytes_unaligned_cap, 61, ORB_DURABILITY_DURABLE);
 
 ORB_DECLARE_BYTES(bytes_loan_shrink);
 ORB_DEFINE_BYTES(bytes_loan_shrink, 64);
@@ -41,8 +41,8 @@ ORB_DEFINE_BYTES(bytes_event_loop, 256, ORB_DURABILITY_VOLATILE);
 ORB_DECLARE_BYTES(bytes_async_disp);
 ORB_DEFINE_BYTES(bytes_async_disp, 256, ORB_DURABILITY_VOLATILE);
 
-ORB_DECLARE_BYTES(bytes_multi_inst);
-ORB_DEFINE_BYTES(bytes_multi_inst, 96, ORB_DURABILITY_DURABLE, 2);
+ORB_DECLARE_BYTES(bytes_durable_late);
+ORB_DEFINE_BYTES(bytes_durable_late, 96, ORB_DURABILITY_DURABLE);
 
 ORB_DECLARE_BYTES(bytes_stress_stream);
 ORB_DEFINE_BYTES(bytes_stress_stream, 256, ORB_DURABILITY_VOLATILE);
@@ -135,7 +135,7 @@ TEST(BytesStreamTest, VariableLengthsZeroByteOversizeAndBufferTooSmall) {
   DrainBytesSub(sub);
 
   orb_status st_before{};
-  ASSERT_EQ(orb_get_topic_status(ORB_ID(bytes_basic_durable), 0u, &st_before), ORB_OK);
+  ASSERT_EQ(orb_get_topic_status(ORB_ID(bytes_basic_durable), &st_before), ORB_OK);
 
   // Drained -> no unread frames.
   uint8_t buf[128]{};
@@ -200,7 +200,7 @@ TEST(BytesStreamTest, VariableLengthsZeroByteOversizeAndBufferTooSmall) {
 
   // Verify topic status introspection.
   orb_status st{};
-  ASSERT_EQ(orb_get_topic_status(ORB_ID(bytes_basic_durable), 0u, &st), ORB_OK);
+  ASSERT_EQ(orb_get_topic_status(ORB_ID(bytes_basic_durable), &st), ORB_OK);
   ASSERT_EQ(st.queue_size, 128u);
   ASSERT_EQ(st.publisher_count, 1u);
   ASSERT_EQ(st.subscriber_count, 1u);
@@ -323,7 +323,7 @@ TEST(BytesStreamTest, SlowReaderAutoSkipsOverwrittenFrames) {
   orb_pub_destroy(&pub);
 }
 
-TEST(BytesStreamTest, DurableVsVolatileAndOnceHelpersAndMultiInstance) {
+TEST(BytesStreamTest, DurableVsVolatileAndOnceHelpers) {
   // Volatile: publishes before subscription are invisible, copy_bytes_once returns NO_ENTRY.
   const std::string pre = "before_sub";
   ASSERT_EQ(uorb::publish_bytes<uorb::msg::bytes_basic_volatile>(pre.data(), pre.size()), ORB_OK);
@@ -345,31 +345,30 @@ TEST(BytesStreamTest, DurableVsVolatileAndOnceHelpersAndMultiInstance) {
   ASSERT_EQ(std::memcmp(buf, post.data(), len), 0);
   orb_sub_destroy(&vsub);
 
-  // Durable + multi-instance: late subscriber immediately sees latest frame on its instance.
-  uorb::BytesPublicationMulti<uorb::msg::bytes_multi_inst> p0;
-  uorb::BytesPublicationMulti<uorb::msg::bytes_multi_inst> p1;
+  // Durable: late subscriber immediately sees latest frame published on the topic.
+  uorb::BytesPublication<uorb::msg::bytes_durable_late> p0;
+  uorb::BytesPublication<uorb::msg::bytes_durable_late> p1;
   ASSERT_TRUE(p0.Advertise());
   ASSERT_TRUE(p1.Advertise());
-  ASSERT_EQ(p0.instance(), 0u);
-  ASSERT_EQ(p1.instance(), 1u);
 
-  ASSERT_EQ(p0.Publish("inst0_old", 9u), ORB_OK);
-  ASSERT_EQ(p0.Publish("inst0_new", 9u), ORB_OK);
-  ASSERT_EQ(p1.Publish("inst1_val", 9u), ORB_OK);
+  ASSERT_EQ(p0.Publish("pub0_old", 8u), ORB_OK);
+  ASSERT_EQ(p1.Publish("pub1_new", 8u), ORB_OK);
 
-  // copy_bytes_once reads latest from instance 0.
-  ASSERT_EQ(uorb::copy_bytes<uorb::msg::bytes_multi_inst>(buf, sizeof(buf), &len), ORB_OK);
-  ASSERT_EQ(len, 9u);
-  ASSERT_EQ(std::memcmp(buf, "inst0_new", 9u), 0);
+  // copy_bytes reads latest from topic.
+  ASSERT_EQ(uorb::copy_bytes<uorb::msg::bytes_durable_late>(buf, sizeof(buf), &len), ORB_OK);
+  ASSERT_EQ(len, 8u);
+  ASSERT_EQ(std::memcmp(buf, "pub1_new", 8u), 0);
 
-  uorb::BytesSubscription<uorb::msg::bytes_multi_inst> s0(0u);
-  uorb::BytesSubscription<uorb::msg::bytes_multi_inst> s1(1u);
+  uorb::BytesSubscription<uorb::msg::bytes_durable_late> s0;
+  uorb::BytesSubscription<uorb::msg::bytes_durable_late> s1;
   ASSERT_TRUE(s0.Updated());
   ASSERT_TRUE(s1.Updated());
   ASSERT_TRUE(s0.Update(buf, sizeof(buf), &len));
-  ASSERT_EQ(std::memcmp(buf, "inst0_new", 9u), 0);
+  ASSERT_EQ(len, 8u);
+  ASSERT_EQ(std::memcmp(buf, "pub1_new", 8u), 0);
   ASSERT_TRUE(s1.Update(buf, sizeof(buf), &len));
-  ASSERT_EQ(std::memcmp(buf, "inst1_val", 9u), 0);
+  ASSERT_EQ(len, 8u);
+  ASSERT_EQ(std::memcmp(buf, "pub1_new", 8u), 0);
 }
 
 TEST(BytesStreamTest, EventLoopAndAsyncDispatcherSubscribeBytes) {
@@ -383,7 +382,7 @@ TEST(BytesStreamTest, EventLoopAndAsyncDispatcherSubscribeBytes) {
         [&](const void *data, size_t len) {
           received.emplace_back(static_cast<const char *>(data), len);
         },
-        0u, uorb::ConsumePolicy::kDrainAll);
+        uorb::ConsumePolicy::kDrainAll);
     ASSERT_NE(tok, uorb::EventLoop::kInvalidToken);
 
     uorb::BytesPublication<uorb::msg::bytes_event_loop> pub;
@@ -412,7 +411,7 @@ TEST(BytesStreamTest, EventLoopAndAsyncDispatcherSubscribeBytes) {
           total_bytes.fetch_add(len, std::memory_order_relaxed);
           count.fetch_add(1, std::memory_order_release);
         },
-        0u, uorb::ConsumePolicy::kDrainAll);
+        uorb::ConsumePolicy::kDrainAll);
     ASSERT_TRUE(static_cast<bool>(scoped));
 
     uorb::BytesPublication<uorb::msg::bytes_async_disp> pub;

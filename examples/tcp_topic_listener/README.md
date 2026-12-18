@@ -47,10 +47,10 @@ After the output, the tcp connection will be automatically disconnected.
 ```text
 ~ > echo "status" | nc -v 127.0.0.1 10924
 localhost [127.0.0.1] 10924 open
-topic                instance   queue      sub        pub        index
-example_string       0          4          3+         3+         109
-sensor_accel         0          1          3          4          29888
-sensor_gyro          0          1          3          0          0
+topic                queue      sub        pub        index
+example_string       4          3+         3+         109
+sensor_accel         1          3          4          29888
+sensor_gyro          1          3          0          0
 ```
 
 ## Monitor real-time data on uorb topics

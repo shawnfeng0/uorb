@@ -54,14 +54,11 @@
 #define ORB_INFO(fmt, ...) printf("[INFO] " fmt "\n", ##__VA_ARGS__)
 #define ORB_ERROR(fmt, ...) printf("[ERROR] " fmt "\n", ##__VA_ARGS__)
 
-#define UORB_TEST_TOPIC_EX(var, name, type, queue_size, durability, max_inst)         \
-  static orb_instance_slot_t var##_instances[max_inst]{};                             \
-  static const struct orb_metadata var = {                                            \
-      name, "", var##_instances, uorb::topic_hash(name),                              \
-      (queue_size), sizeof(type), static_cast<uint8_t>(durability), (max_inst)}
-
-#define UORB_TEST_TOPIC(var, name, type, queue_size, durability) \
-  UORB_TEST_TOPIC_EX(var, name, type, queue_size, durability, ORB_MULTI_MAX_INSTANCES)
+#define UORB_TEST_TOPIC(var, name, type, queue_size, durability)         \
+  static orb_node_slot_t var##_node{};                                   \
+  static const struct orb_metadata var = {                               \
+      name, "", &var##_node, uorb::topic_hash(name),                     \
+      (queue_size), sizeof(type), static_cast<uint8_t>(durability), 0u}
 
 namespace uORBTest {
 class UnitTest;

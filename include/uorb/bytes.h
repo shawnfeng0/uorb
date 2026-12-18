@@ -114,66 +114,12 @@ class BytesPublication {
 };
 
 /**
- * Multi-instance C++ publisher wrapper for a variable-length byte-stream topic.
- */
-template <const orb_metadata &meta>
-class BytesPublicationMulti {
- public:
-  BytesPublicationMulti() noexcept = default;
-  ~BytesPublicationMulti() {
-    if (handle_._handle) {
-      orb_pub_destroy(&handle_);
-    }
-  }
-
-  BytesPublicationMulti(const BytesPublicationMulti &) = delete;
-  BytesPublicationMulti &operator=(const BytesPublicationMulti &) = delete;
-
-  bool Advertise() noexcept {
-    if (handle_._handle) {
-      return true;
-    }
-    return orb_pub_create_multi(&handle_, &meta, &instance_) == ORB_OK;
-  }
-
-  orb_err Publish(const void *data, size_t len) noexcept {
-    if (!handle_._handle) {
-      const orb_err err = orb_pub_create_multi(&handle_, &meta, &instance_);
-      if (err != ORB_OK) {
-        return err;
-      }
-    }
-    return orb_pub_publish_bytes(handle_, data, len);
-  }
-
-  orb_err Loan(size_t max_len, BytesLoan *out_loan) noexcept {
-    if (!out_loan) {
-      return ORB_ERR_INVALID;
-    }
-    out_loan->Cancel();
-    if (!handle_._handle) {
-      const orb_err err = orb_pub_create_multi(&handle_, &meta, &instance_);
-      if (err != ORB_OK) {
-        return err;
-      }
-    }
-    return orb_pub_loan_bytes(handle_, max_len, out_loan->native_handle());
-  }
-
-  unsigned int instance() const noexcept { return instance_; }
-
- private:
-  orb_pub_t handle_ = ORB_PUB_INITIALIZER;
-  unsigned int instance_{0};
-};
-
-/**
  * C++ subscriber wrapper for a variable-length byte-stream topic (ORB_DEFINE_BYTES).
  */
 template <const orb_metadata &meta>
 class BytesSubscription {
  public:
-  explicit BytesSubscription(uint8_t instance = 0) noexcept : instance_(instance) {}
+  BytesSubscription() noexcept = default;
   ~BytesSubscription() {
     if (handle_._handle) {
       orb_sub_destroy(&handle_);
@@ -187,7 +133,7 @@ class BytesSubscription {
     if (handle_._handle) {
       return true;
     }
-    return orb_sub_create_multi(&handle_, &meta, instance_) == ORB_OK;
+    return orb_sub_create(&handle_, &meta) == ORB_OK;
   }
 
   orb_sub_t handle() noexcept { return Subscribe() ? handle_ : orb_sub_t{nullptr}; }
@@ -208,7 +154,6 @@ class BytesSubscription {
   }
 
  private:
-  const uint8_t instance_{0};
   orb_sub_t handle_ = ORB_SUB_INITIALIZER;
 };
 

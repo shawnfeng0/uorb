@@ -149,12 +149,11 @@ class AsyncDispatcher {
   /// from inside another dispatched callback.
   /// Returns kInvalidToken on failure.
   template <const orb_metadata &meta, typename Callback>
-  Token Subscribe(Callback &&cb, unsigned instance = 0,
-                  ConsumePolicy policy = ConsumePolicy::kSingle) {
+  Token Subscribe(Callback &&cb, ConsumePolicy policy = ConsumePolicy::kSingle) {
     if (!base_._handle) return kInvalidToken;
 
     orb_sub_t sub = ORB_SUB_INITIALIZER;
-    if (orb_sub_create_multi(&sub, &meta, instance) != ORB_OK) {
+    if (orb_sub_create(&sub, &meta) != ORB_OK) {
       return kInvalidToken;
     }
 
@@ -178,37 +177,34 @@ class AsyncDispatcher {
 
   /// Convenience wrapper around Subscribe() returning a move-only RAII ScopedSubscription.
   template <const orb_metadata &meta, typename Callback>
-  ScopedSubscription SubscribeScoped(Callback &&cb, unsigned instance = 0,
+  ScopedSubscription SubscribeScoped(Callback &&cb,
                                      ConsumePolicy policy = ConsumePolicy::kSingle) {
-    const Token tok = Subscribe<meta>(std::forward<Callback>(cb), instance, policy);
+    const Token tok = Subscribe<meta>(std::forward<Callback>(cb), policy);
     return ScopedSubscription(this, tok);
   }
 
   /// Member-function overload for Subscribe().
   template <const orb_metadata &meta, typename C, typename R>
   Token Subscribe(R (C::*method)(const typename msg::TypeMap<meta>::type &),
-                  C *obj, unsigned instance = 0,
-                  ConsumePolicy policy = ConsumePolicy::kSingle) {
+                  C *obj, ConsumePolicy policy = ConsumePolicy::kSingle) {
     if (!obj) return kInvalidToken;
     return Subscribe<meta>(
         [obj, method](const typename msg::TypeMap<meta>::type &m) { (obj->*method)(m); },
-        instance, policy);
+        policy);
   }
 
   /// Member-function overload for SubscribeScoped().
   template <const orb_metadata &meta, typename C, typename R>
   ScopedSubscription SubscribeScoped(R (C::*method)(const typename msg::TypeMap<meta>::type &),
-                                     C *obj, unsigned instance = 0,
-                                     ConsumePolicy policy = ConsumePolicy::kSingle) {
-    return ScopedSubscription(this, Subscribe<meta>(method, obj, instance, policy));
+                                     C *obj, ConsumePolicy policy = ConsumePolicy::kSingle) {
+    return ScopedSubscription(this, Subscribe<meta>(method, obj, policy));
   }
 
   /// Subscribe to a variable-length byte-stream topic (defined with ORB_DEFINE_BYTES).
   /// Callback signature: void(const void *data, size_t len).
   /// max_frame_bytes == 0 defaults to (orb_meta_bytes_capacity(&meta) - 4).
   template <const orb_metadata &meta, typename Callback>
-  Token SubscribeBytes(Callback &&cb, unsigned instance = 0,
-                       ConsumePolicy policy = ConsumePolicy::kSingle,
+  Token SubscribeBytes(Callback &&cb, ConsumePolicy policy = ConsumePolicy::kSingle,
                        size_t max_frame_bytes = 0) {
     if (!base_._handle || !orb_meta_is_bytes(&meta)) return kInvalidToken;
 
@@ -218,7 +214,7 @@ class AsyncDispatcher {
                                                   : static_cast<size_t>(ring_cap - 4u);
 
     orb_sub_t sub = ORB_SUB_INITIALIZER;
-    if (orb_sub_create_multi(&sub, &meta, instance) != ORB_OK) {
+    if (orb_sub_create(&sub, &meta) != ORB_OK) {
       return kInvalidToken;
     }
 
@@ -248,11 +244,11 @@ class AsyncDispatcher {
 
   /// Convenience wrapper around SubscribeBytes() returning a move-only RAII ScopedSubscription.
   template <const orb_metadata &meta, typename Callback>
-  ScopedSubscription SubscribeBytesScoped(Callback &&cb, unsigned instance = 0,
+  ScopedSubscription SubscribeBytesScoped(Callback &&cb,
                                           ConsumePolicy policy = ConsumePolicy::kSingle,
                                           size_t max_frame_bytes = 0) {
     return ScopedSubscription(
-        this, SubscribeBytes<meta>(std::forward<Callback>(cb), instance, policy, max_frame_bytes));
+        this, SubscribeBytes<meta>(std::forward<Callback>(cb), policy, max_frame_bytes));
   }
 
   /// Register a monotonic timer callback dispatched on the worker thread.

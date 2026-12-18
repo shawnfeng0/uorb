@@ -29,18 +29,9 @@ typedef enum {
   ORB_ERR_INVALID = -1,
   ORB_ERR_NO_MEM = -2,
   ORB_ERR_BUSY = -3,
-  ORB_ERR_EXIST = -4,
-  ORB_ERR_NO_ENTRY = -5,
-  ORB_ERR_SIZE = -6,
+  ORB_ERR_NO_ENTRY = -4,
+  ORB_ERR_SIZE = -5,
 } orb_err;
-
-/**
- * Maximum number of multi topic instances (overridable at compile time;
- * all translation units must use the same value).
- */
-#ifndef ORB_MULTI_MAX_INSTANCES
-#define ORB_MULTI_MAX_INSTANCES 4
-#endif
 
 /**
  * Topic durability policy.
@@ -62,20 +53,20 @@ typedef enum {
  * Object metadata.
  */
 #ifdef __cplusplus
-using orb_instance_slot_t = std::atomic<void *>;
+using orb_node_slot_t = std::atomic<void *>;
 #else
-typedef void *orb_instance_slot_t;
+typedef void *orb_node_slot_t;
 #endif
 
 struct orb_metadata {
-  const char *o_name;               /**< unique object name */
-  const char *o_fields;             /**< semicolon separated list of fields (with type) */
-  orb_instance_slot_t *o_instances; /**< mutable runtime instance table in .bss (length = o_max_instances) */
-  uint32_t o_name_hash;             /**< compile-time FNV-1a 32-bit hash of o_name */
-  uint32_t o_queue_size;            /**< fixed: max queued samples (1..65535); bytes: aligned ring capacity in bytes */
-  const uint16_t o_size;            /**< object size (0 for variable-length byte-stream topics) */
-  uint8_t o_durability;             /**< orb_durability_t (default: ORB_DURABILITY_DURABLE) */
-  uint8_t o_max_instances;          /**< capacity of o_instances (1..ORB_MULTI_MAX_INSTANCES) */
+  const char *o_name;          /**< unique object name */
+  const char *o_fields;        /**< semicolon separated list of fields (with type) */
+  orb_node_slot_t *o_node;     /**< mutable runtime DeviceNode slot in .bss */
+  uint32_t o_name_hash;        /**< compile-time FNV-1a 32-bit hash of o_name */
+  uint32_t o_queue_size;       /**< fixed: max queued samples (1..65535); bytes: aligned ring capacity in bytes */
+  const uint16_t o_size;       /**< object size (0 for variable-length byte-stream topics) */
+  uint8_t o_durability;        /**< orb_durability_t (default: ORB_DURABILITY_DURABLE) */
+  uint8_t _o_reserved;         /**< reserved for future flags (must be 0) */
 };
 
 /**
@@ -173,20 +164,17 @@ struct TypeMap;
 /**
  * Define (instantiate) the uORB metadata for a fixed-size POD struct topic.
  *
- * Note that there must be no more than one instance of this macro
- * for each topic.
+ * Note that there must be no more than one definition for each topic.
  *
  * Forms (each shorter form is a prefix of the full form):
  *   ORB_DEFINE(name, struct, queue_size);
  *   ORB_DEFINE(name, struct, queue_size, durability);
- *   ORB_DEFINE(name, struct, queue_size, durability, max_instances);
- *   ORB_DEFINE(name, struct, queue_size, durability, max_instances, fields);
+ *   ORB_DEFINE(name, struct, queue_size, durability, fields);
  *
  * @param _name          The name of the topic.
  * @param _struct        The structure the topic provides.
  * @param _queue_size    The maximum number of queued samples (1..65535).
  * @param _durability    ORB_DURABILITY_DURABLE (default) or ORB_DURABILITY_VOLATILE.
- * @param _max_instances Maximum concurrent instances (1..ORB_MULTI_MAX_INSTANCES).
  * @param _fields        Optional semicolon-separated field list for reflection/listener tools
  *                       e.g. "uint64_t timestamp;int32_t val" (default: "").
  */
@@ -199,35 +187,30 @@ struct TypeMap;
                 "uORB topic type must use standard layout; virtual functions, mixed access "      \
                 "control, and non-standard object layout are unsupported")
 #define ORB_DEFINE_3(_name, _struct, _queue_size) \
-  ORB_DEFINE_6(_name, _struct, _queue_size, ORB_DURABILITY_DURABLE, ORB_MULTI_MAX_INSTANCES, "")
+  ORB_DEFINE_5(_name, _struct, _queue_size, ORB_DURABILITY_DURABLE, "")
 #define ORB_DEFINE_4(_name, _struct, _queue_size, _durability) \
-  ORB_DEFINE_6(_name, _struct, _queue_size, _durability, ORB_MULTI_MAX_INSTANCES, "")
-#define ORB_DEFINE_5(_name, _struct, _queue_size, _durability, _max_instances) \
-  ORB_DEFINE_6(_name, _struct, _queue_size, _durability, _max_instances, "")
-#define ORB_DEFINE_6(_name, _struct, _queue_size, _durability, _max_instances, _fields) \
-  ORB_CHECK_TOPIC_TYPE(_struct);                                                        \
-  static_assert(sizeof(_struct) >= 1 && sizeof(_struct) <= 65535,                       \
-                "uORB fixed topic struct size must be in [1, 65535]");                  \
-  static_assert((_queue_size) >= 1 && (_queue_size) <= 65535,                           \
-                "uORB topic queue_size must be in [1, 65535]");                         \
-  static_assert((_max_instances) >= 1 && (_max_instances) <= ORB_MULTI_MAX_INSTANCES && \
-                    (_max_instances) <= 255,                                            \
-                "uORB topic max_instances must be in [1, ORB_MULTI_MAX_INSTANCES]");    \
-  static orb_instance_slot_t __orb_instances_##_name[_max_instances]{};                 \
-  const struct orb_metadata uorb::msg::_name = {                                        \
-      #_name,                                                                           \
-      _fields,                                                                          \
-      __orb_instances_##_name,                                                          \
-      uorb::topic_hash(#_name),                                                         \
-      static_cast<uint32_t>(_queue_size),                                               \
-      static_cast<uint16_t>(sizeof(_struct)),                                           \
-      static_cast<uint8_t>(_durability),                                                \
-      static_cast<uint8_t>(_max_instances)};                                            \
-  extern "C" const struct orb_metadata *const __orb_##_name = &uorb::msg::_name;        \
+  ORB_DEFINE_5(_name, _struct, _queue_size, _durability, "")
+#define ORB_DEFINE_5(_name, _struct, _queue_size, _durability, _fields)          \
+  ORB_CHECK_TOPIC_TYPE(_struct);                                                 \
+  static_assert(sizeof(_struct) >= 1 && sizeof(_struct) <= 65535,                \
+                "uORB fixed topic struct size must be in [1, 65535]");           \
+  static_assert((_queue_size) >= 1 && (_queue_size) <= 65535,                    \
+                "uORB topic queue_size must be in [1, 65535]");                  \
+  static orb_node_slot_t __orb_node_##_name{};                                   \
+  const struct orb_metadata uorb::msg::_name = {                                 \
+      #_name,                                                                    \
+      _fields,                                                                   \
+      &__orb_node_##_name,                                                       \
+      uorb::topic_hash(#_name),                                                  \
+      static_cast<uint32_t>(_queue_size),                                        \
+      static_cast<uint16_t>(sizeof(_struct)),                                    \
+      static_cast<uint8_t>(_durability),                                         \
+      0u};                                                                       \
+  extern "C" const struct orb_metadata *const __orb_##_name = &uorb::msg::_name; \
   struct hack
-#define ORB_DEFINE_SELECT(_1, _2, _3, _4, _5, _6, NAME, ...) NAME
+#define ORB_DEFINE_SELECT(_1, _2, _3, _4, _5, NAME, ...) NAME
 #define ORB_DEFINE(...) \
-  ORB_DEFINE_SELECT(__VA_ARGS__, ORB_DEFINE_6, ORB_DEFINE_5, ORB_DEFINE_4, ORB_DEFINE_3)(__VA_ARGS__)
+  ORB_DEFINE_SELECT(__VA_ARGS__, ORB_DEFINE_5, ORB_DEFINE_4, ORB_DEFINE_3)(__VA_ARGS__)
 
 /**
  * Define (instantiate) a variable-length byte-stream topic.
@@ -235,38 +218,32 @@ struct TypeMap;
  * Forms:
  *   ORB_DEFINE_BYTES(name, cap_bytes);
  *   ORB_DEFINE_BYTES(name, cap_bytes, durability);
- *   ORB_DEFINE_BYTES(name, cap_bytes, durability, max_instances);
  *
  * cap_bytes is rounded up to a 4-byte multiple and must be in [8, 256 MiB].
  * Each frame occupies align_up4(4 + payload_len) bytes in the ring; the maximum
  * single-frame payload is (aligned_cap_bytes - 4) bytes.
  */
 #define ORB_DEFINE_BYTES_2(_name, _cap_bytes) \
-  ORB_DEFINE_BYTES_4(_name, _cap_bytes, ORB_DURABILITY_DURABLE, ORB_MULTI_MAX_INSTANCES)
-#define ORB_DEFINE_BYTES_3(_name, _cap_bytes, _durability) \
-  ORB_DEFINE_BYTES_4(_name, _cap_bytes, _durability, ORB_MULTI_MAX_INSTANCES)
-#define ORB_DEFINE_BYTES_4(_name, _cap_bytes, _durability, _max_instances)              \
-  static_assert(static_cast<uint64_t>(_cap_bytes) >= 8ULL &&                            \
-                    static_cast<uint64_t>(_cap_bytes) <= 0x10000000ULL,                 \
-                "uORB byte-stream capacity must be in [8, 256 MiB]");                   \
-  static_assert((_max_instances) >= 1 && (_max_instances) <= ORB_MULTI_MAX_INSTANCES && \
-                    (_max_instances) <= 255,                                            \
-                "uORB topic max_instances must be in [1, ORB_MULTI_MAX_INSTANCES]");    \
-  static orb_instance_slot_t __orb_instances_##_name[_max_instances]{};                 \
-  const struct orb_metadata uorb::msg::_name = {                                        \
-      #_name,                                                                           \
-      "",                                                                               \
-      __orb_instances_##_name,                                                          \
-      uorb::topic_hash(#_name),                                                         \
-      ((static_cast<uint32_t>(_cap_bytes) + 3u) & ~3u),                                 \
-      0u,                                                                               \
-      static_cast<uint8_t>(_durability),                                                \
-      static_cast<uint8_t>(_max_instances)};                                            \
-  extern "C" const struct orb_metadata *const __orb_##_name = &uorb::msg::_name;        \
+  ORB_DEFINE_BYTES_3(_name, _cap_bytes, ORB_DURABILITY_DURABLE)
+#define ORB_DEFINE_BYTES_3(_name, _cap_bytes, _durability)                       \
+  static_assert(static_cast<uint64_t>(_cap_bytes) >= 8ULL &&                     \
+                    static_cast<uint64_t>(_cap_bytes) <= 0x10000000ULL,          \
+                "uORB byte-stream capacity must be in [8, 256 MiB]");            \
+  static orb_node_slot_t __orb_node_##_name{};                                   \
+  const struct orb_metadata uorb::msg::_name = {                                 \
+      #_name,                                                                    \
+      "",                                                                        \
+      &__orb_node_##_name,                                                       \
+      uorb::topic_hash(#_name),                                                  \
+      ((static_cast<uint32_t>(_cap_bytes) + 3u) & ~3u),                          \
+      0u,                                                                        \
+      static_cast<uint8_t>(_durability),                                         \
+      0u};                                                                       \
+  extern "C" const struct orb_metadata *const __orb_##_name = &uorb::msg::_name; \
   struct hack
-#define ORB_DEFINE_BYTES_SELECT(_1, _2, _3, _4, NAME, ...) NAME
+#define ORB_DEFINE_BYTES_SELECT(_1, _2, _3, NAME, ...) NAME
 #define ORB_DEFINE_BYTES(...) \
-  ORB_DEFINE_BYTES_SELECT(__VA_ARGS__, ORB_DEFINE_BYTES_4, ORB_DEFINE_BYTES_3, ORB_DEFINE_BYTES_2)(__VA_ARGS__)
+  ORB_DEFINE_BYTES_SELECT(__VA_ARGS__, ORB_DEFINE_BYTES_3, ORB_DEFINE_BYTES_2)(__VA_ARGS__)
 #else
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 #define ORB_DEFINE(...) _Static_assert(0, "ORB_DEFINE is only supported in C++ translation units")
@@ -286,15 +263,15 @@ extern "C" {
  *
  * - Metadata: ORB_ID(), ORB_DECLARE(), ORB_DEFINE(), ORB_DECLARE_BYTES(),
  *   ORB_DEFINE_BYTES(), orb_meta_is_bytes(), orb_meta_bytes_capacity().
- * - Publication (fixed): orb_pub_create(), orb_pub_create_multi(),
+ * - Publication (fixed): orb_pub_create(),
  *   orb_pub_destroy(), orb_pub_publish(), orb_pub_publish_once().
  * - Publication (bytes): orb_pub_publish_bytes(), orb_pub_publish_bytes_once(),
  *   orb_pub_loan_bytes(), orb_pub_loan_send(), orb_pub_loan_cancel().
- * - Subscription (fixed): orb_sub_create(), orb_sub_create_multi(),
+ * - Subscription (fixed): orb_sub_create(),
  *   orb_sub_destroy(), orb_sub_copy(), orb_sub_copy_once(),
  *   orb_sub_check_update(), orb_sub_event_source().
  * - Subscription (bytes): orb_sub_copy_bytes(), orb_sub_copy_bytes_once().
- * - Introspection: orb_exists(), orb_group_count(),
+ * - Introspection: orb_exists(),
  *   orb_get_topic_status(), orb_for_each_topic(), orb_version(), orb_strerror().
  * - Memory / RTOS: orb_set_allocator(), orb_topic_preallocate().
  * - Time: orb_absolute_time_us(), orb_elapsed_time_us().
@@ -305,9 +282,9 @@ extern "C" {
  *
  * Opaque handle with private void* pointer.
  * Publication handles are owned by the caller. Each handle returned from
- * orb_pub_create() or orb_pub_create_multi() must be released
- * with orb_pub_destroy(). C++ publication wrappers own their handles
- * exclusively and destroy them in their destructors.
+ * orb_pub_create() must be released with orb_pub_destroy().
+ * C++ publication wrappers own their handles exclusively and destroy them
+ * in their destructors.
  */
 typedef struct {
   void* _handle;
@@ -345,37 +322,19 @@ typedef struct {
 #define ORB_BYTES_LOAN_INITIALIZER {NULL, NULL, 0, 0, 0, 0}
 
 /**
- * Create a publication handle for topic instance 0.
+ * Advertise as the publisher of a topic.
  *
- * @see orb_pub_create_multi()
+ * This performs the initial advertisement of a topic; creates the persistent
+ * topic DeviceNode if not yet allocated and registers an active publisher.
+ *
+ * Multiple publishers may publish to the same topic; publications use
+ * lock-free Try-CAS (returning ORB_ERR_BUSY on concurrent write collision).
+ *
+ * @param pub   Pointer to the publication handle to initialize.
+ * @param meta  The uORB metadata (usually from the ORB_ID() macro) for the topic.
  * @return ORB_OK on success, error code otherwise
  */
 orb_err orb_pub_create(orb_pub_t *pub, const struct orb_metadata *meta);
-
-/**
- * Advertise as the publisher of a topic.
- *
- * This performs the initial advertisement of a topic; it creates the topic
- * node if required and publishes the initial data.
- *
- * Any number of advertisers may publish to a topic; publications are atomic
- * but co-ordination between publishers is not provided by the ORB.
- *
- * If instance is NULL, the device is a single instance, and each call will
- * return the same instance. Otherwise, create an independent instance of the
- * topic (each instance has its own buffer), and each call will generate an
- * independent instance (up to ORB_MULTI_MAX_INSTANCES), which is useful for
- * scenarios where multiple publishers publish the same topic.
- *
- * @param meta    The uORB metadata (usually from the ORB_ID() macro) for the
- * topic.
- * @param instance  Pointer to an integer which will yield the instance ID
- * (0-based) of the publication. This is an output parameter and will be set to
- * the newly created instance, ie. 0 for the first advertiser, 1 for the next
- * and so on. If NULL, only instance 0 will be returned.
- * @return ORB_OK on success, error code otherwise
- */
-orb_err orb_pub_create_multi(orb_pub_t *pub, const struct orb_metadata *meta, unsigned int *instance);
 
 /**
  * Destroy a publication handle (idempotent; NULL-safe).
@@ -399,13 +358,12 @@ void orb_pub_destroy(orb_pub_t *pub);
 orb_err orb_pub_publish(orb_pub_t pub, const void *data);
 
 /**
- * Publish data on topic instance 0 without creating a publication handle.
+ * Publish data on a topic without creating a publication handle.
  *
  * This API does not contribute to the tracked publisher count. Prefer
  * orb_pub_create() + orb_pub_publish() for normal publishers.
  *
- * @param meta  The uORB metadata (usually from the ORB_ID() macro) for the
- * topic.
+ * @param meta  The uORB metadata (usually from the ORB_ID() macro) for the topic.
  * @param data @see orb_pub_publish()
  * @return @see orb_pub_publish()
  */
@@ -416,13 +374,13 @@ orb_err orb_pub_publish_once(const struct orb_metadata *meta, const void *data);
  *
  * Lock-free overwrite ring: slow readers never block writers. Returns ORB_ERR_SIZE
  * if len exceeds (orb_meta_bytes_capacity(meta) - 4), ORB_ERR_BUSY on concurrent
- * write collision on the same instance, or ORB_ERR_INVALID if pub is not a bytes topic.
+ * write collision on the topic, or ORB_ERR_INVALID if pub is not a bytes topic.
  * A zero-length frame (len == 0) is valid (data may be NULL when len == 0).
  */
 orb_err orb_pub_publish_bytes(orb_pub_t pub, const void *data, size_t len);
 
 /**
- * Publish a variable-length byte frame on instance 0 without creating a publication handle.
+ * Publish a variable-length byte frame without creating a publication handle.
  */
 orb_err orb_pub_publish_bytes_once(const struct orb_metadata *meta, const void *data, size_t len);
 
@@ -433,7 +391,7 @@ orb_err orb_pub_publish_bytes_once(const struct orb_metadata *meta, const void *
  * orb_pub_loan_send(loan, actual_len) to commit and shrink the reservation to actual_len
  * (zero wasted tail bytes), or abort with orb_pub_loan_cancel(loan).
  *
- * While a loan is active on an instance, concurrent publishes/loans on the same instance
+ * While a loan is active on a topic, concurrent publishes/loans on the same topic
  * return ORB_ERR_BUSY; readers remain lock-free and unaffected.
  */
 orb_err orb_pub_loan_bytes(orb_pub_t pub, size_t max_len, orb_bytes_loan_t *loan);
@@ -455,51 +413,27 @@ orb_err orb_pub_loan_send(orb_bytes_loan_t *loan, size_t actual_len);
 void orb_pub_loan_cancel(orb_bytes_loan_t *loan);
 
 /**
- * Create a subscription handle for topic instance 0.
- *
- * @see orb_sub_create_multi()
- * @return ORB_OK on success, error code otherwise
- */
-orb_err orb_sub_create(orb_sub_t *sub, const struct orb_metadata *meta);
-
-/**
- * Subscribe to a multi-instance of a topic.
+ * Subscribe to a topic.
  *
  * The returned value is a subscriber handle that can be passed to
  * orb_sub_event_source() to wait for updates via uevent, as well as
  * orb_sub_copy() and orb_sub_check_update().
  *
- * If there were any publications of the topic prior to the subscription,
- * orb_sub_check_update() right after orb_sub_create() will return true.
+ * For ORB_DURABILITY_DURABLE topics, if there were publications prior to the
+ * subscription, orb_sub_check_update() right after orb_sub_create() returns true.
  *
- * Subscription will succeed even if the topic has not been advertised;
- * in this case the topic will have a timestamp of zero, it will never
- * signal a poll() event, checking will always return false and it cannot
- * be copied. When the topic is subsequently advertised, poll, check,
- * stat and copy calls will react to the initial publication that is
- * performed as part of the advertisement.
- *
- * Subscription will fail if the topic is not known to the system, i.e.
- * there is nothing in the system that has declared the topic and thus it
- * can never be published.
- *
- * If a publisher publishes multiple instances the subscriber should
- * subscribe to each instance with orb_sub_create
- * (@see orb_pub_create_multi()).
+ * Subscription succeeds even if no publisher has advertised yet; once a publisher
+ * subsequently publishes, poll, check, stat and copy calls react normally.
  *
  * @note Topic nodes are persistent: once created by the first publisher or
  * subscriber, a DeviceNode lives for the lifetime of the process. This is
  * intentional for embedded use cases where topics are statically defined.
  *
- * @param sub       Pointer to the subscription handle to be created.
- * @param meta      The uORB metadata (usually from the ORB_ID() macro)
- *                  for the topic.
- * @param instance  The instance of the topic. Instance 0 matches the
- *                  topic of the orb_sub_create() call, higher indices
- *                  are for topics created with orb_pub_create_multi().
+ * @param sub   Pointer to the subscription handle to be created.
+ * @param meta  The uORB metadata (usually from the ORB_ID() macro) for the topic.
  * @return ORB_OK on success, error code otherwise
  */
-orb_err orb_sub_create_multi(orb_sub_t *sub, const struct orb_metadata *meta, unsigned int instance);
+orb_err orb_sub_create(orb_sub_t *sub, const struct orb_metadata *meta);
 
 /**
  * Destroy a subscription handle (idempotent; NULL-safe).
@@ -524,13 +458,12 @@ void orb_sub_destroy(orb_sub_t *sub);
 orb_err orb_sub_copy(orb_sub_t sub, void *buffer);
 
 /**
- * Copy data from topic instance 0 without creating a subscription handle.
+ * Copy data from a durable topic without creating a subscription handle.
  *
  * This API does not contribute to the tracked subscriber count. Prefer
  * orb_sub_create() + orb_sub_copy() for normal subscribers.
  *
- * @param meta    The uORB metadata (usually from the ORB_ID() macro) for the
- *                topic.
+ * @param meta    The uORB metadata (usually from the ORB_ID() macro) for the topic.
  * @param buffer @see orb_sub_copy()
  * @return @see orb_sub_copy()
  */
@@ -555,7 +488,7 @@ orb_err orb_sub_copy_once(const struct orb_metadata *meta, void *buffer);
 orb_err orb_sub_copy_bytes(orb_sub_t sub, void *buffer, size_t buffer_cap, size_t *out_len);
 
 /**
- * Copy the latest variable-length byte frame from instance 0 without a subscription handle.
+ * Copy the latest variable-length byte frame without a subscription handle.
  *
  * Returns ORB_ERR_NO_ENTRY for ORB_DURABILITY_VOLATILE or unpublished byte-stream topics.
  */
@@ -598,59 +531,47 @@ bool orb_sub_check_update(orb_sub_t sub);
 uevent_source_t orb_sub_event_source(orb_sub_t sub);
 
 /**
- * Check if a topic has already been created and published (advertised)
- *
- * @param meta      ORB topic metadata.
- * @param instance  ORB instance
- * @return true if the topic exists, false otherwise.
- */
-bool orb_exists(const struct orb_metadata *meta, unsigned int instance);
-
-/**
- * Get the number of published instances of a topic group
+ * Check if a topic currently has at least one active tracked publisher.
  *
  * @param meta  ORB topic metadata.
- * @return      The number of published instances of this topic
+ * @return true if at least one tracked publisher is active, false otherwise.
  */
-unsigned int orb_group_count(const struct orb_metadata *meta);
+bool orb_exists(const struct orb_metadata *meta);
 
 /**
  * Get the status of a topic (number of publishers, subscribers, etc.)
  *
- * @param meta      ORB topic metadata
- * @param instance  ORB instance
- * @param status    [out] The topic status.
+ * @param meta    ORB topic metadata
+ * @param status  [out] The topic status.
  * @return ORB_OK on success, error code otherwise
  */
-orb_err orb_get_topic_status(const struct orb_metadata *meta, unsigned int instance, struct orb_status *status);
+orb_err orb_get_topic_status(const struct orb_metadata *meta, struct orb_status *status);
 
 /**
  * Visitor callback for orb_for_each_topic().
  *
- * Invoked once per instantiated topic instance with no internal locks held.
+ * Invoked once per instantiated topic with no internal locks held.
  * Return true to continue iteration, or false to stop early.
  *
- * @param meta     Topic metadata pointer
- * @param instance Topic instance index (0 .. ORB_MULTI_MAX_INSTANCES - 1)
- * @param status   Snapshot of the topic instance's current status
- * @param ctx      User context pointer passed to orb_for_each_topic()
+ * @param meta    Topic metadata pointer
+ * @param status  Snapshot of the topic's current status
+ * @param ctx     User context pointer passed to orb_for_each_topic()
  * @return true to continue, false to stop
  */
 typedef bool (*orb_topic_visitor_fn)(const struct orb_metadata *meta,
-                                     unsigned int instance,
                                      const struct orb_status *status,
                                      void *ctx);
 
 /**
- * Iterate over all currently instantiated topic instances in the process.
+ * Iterate over all currently instantiated topics in the process.
  *
- * Thread-safe: snapshots the persistent node list under DeviceMaster::lock_,
+ * Thread-safe: snapshots the persistent node list under DeviceMaster's lock,
  * then invokes visitor outside any internal locks so the visitor may safely
  * call other uORB APIs.
  *
- * @param visitor Callback invoked for each topic instance (must not be NULL)
+ * @param visitor Callback invoked for each topic (must not be NULL)
  * @param ctx     User context pointer forwarded to visitor
- * @return Number of topic instances visited (0 if visitor is NULL or none exist)
+ * @return Number of topics visited (0 if visitor is NULL or none exist)
  */
 size_t orb_for_each_topic(orb_topic_visitor_fn visitor, void *ctx);
 
@@ -677,16 +598,15 @@ typedef void (*orb_free_fn)(void *ptr);
 orb_err orb_set_allocator(orb_alloc_fn alloc_fn, orb_free_fn free_fn);
 
 /**
- * Pre-allocate the DeviceNode and ring buffer for a topic instance.
+ * Pre-allocate the DeviceNode and ring buffer for a topic.
  *
  * Calling this during startup guarantees that subsequent orb_pub_publish()
  * calls perform zero dynamic memory allocations (deterministic RT latency).
  *
- * @param meta     Topic metadata (ORB_ID(...))
- * @param instance Topic instance (0 .. ORB_MULTI_MAX_INSTANCES - 1)
+ * @param meta  Topic metadata (ORB_ID(...))
  * @return ORB_OK on success, ORB_ERR_INVALID or ORB_ERR_NO_MEM on error
  */
-orb_err orb_topic_preallocate(const struct orb_metadata *meta, unsigned int instance);
+orb_err orb_topic_preallocate(const struct orb_metadata *meta);
 
 /**
  * Get orb version string

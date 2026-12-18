@@ -216,9 +216,9 @@ uint32_t BytesWalkEvict(const uint8_t *ring, uint32_t ep, uint32_t wp,
 
 }  // namespace
 
-uorb::DeviceNode::DeviceNode(const struct orb_metadata &meta, uint8_t instance)
+uorb::DeviceNode::DeviceNode(const struct orb_metadata &meta)
     : meta_(meta),
-      packed_meta_(static_cast<uint32_t>(instance) << kInstanceShift) {
+      packed_meta_(0u) {
   uint8_t *buf = nullptr;
   size_t total_bytes = 0u;
   if (is_bytes()) {

@@ -90,9 +90,6 @@ class DeviceNode {
 
   const orb_metadata &meta() const { return meta_; }
   bool is_bytes() const { return meta_.o_size == 0u; }
-  uint8_t instance() const {
-    return static_cast<uint8_t>(packed_meta_.load(std::memory_order_relaxed) >> kInstanceShift);
-  }
 
   /**
    * Copies data and the corresponding generation
@@ -152,13 +149,12 @@ class DeviceNode {
   //   bits [3:0]   : state_flags (kFlagPublished, kFlagUntrackedSub, kFlagUntrackedPub)
   //   bits [13:4]  : publisher_count (10 bits, 0..1023; clamped to kMaxCounterValue on read)
   //   bits [23:14] : subscriber_count (10 bits, 0..1023; clamped to kMaxCounterValue on read)
-  //   bits [31:24] : instance (8 bits, immutable after construction)
+  //   bits [31:24] : reserved (0)
   static constexpr uint32_t kFlagPublished = 1u << 0;
   static constexpr uint32_t kFlagUntrackedSub = 1u << 1;
   static constexpr uint32_t kFlagUntrackedPub = 1u << 2;
   static constexpr uint32_t kPubCountShift = 4u;
   static constexpr uint32_t kSubCountShift = 14u;
-  static constexpr uint32_t kInstanceShift = 24u;
   static constexpr uint32_t kCountFieldMask = 0x3FFu;
   static constexpr uint32_t kPubCountUnit = 1u << kPubCountShift;
   static constexpr uint32_t kSubCountUnit = 1u << kSubCountShift;
@@ -311,9 +307,9 @@ class DeviceNode {
   std::atomic<uint32_t> last_pub_time_hi_{0}; /**< bits [30:0]=high ts, bit 31=kTsUpdatingBit */
 #endif
   std::atomic<uint32_t> ctrl_{0};        /**< unified lock-free control word (STATE_PP or Queue) */
-  std::atomic<uint32_t> packed_meta_;    /**< [instance(8b) | sub(10b) | pub(10b) | flags(4b)] */
+  std::atomic<uint32_t> packed_meta_;    /**< [reserved(8b) | sub(10b) | pub(10b) | flags(4b)] */
 
-  DeviceNode(const struct orb_metadata &meta, uint8_t instance);
+  explicit DeviceNode(const struct orb_metadata &meta);
   ~DeviceNode() = default;
 };
 }  // namespace uorb

@@ -158,17 +158,12 @@ orb_err orb_pub_create(orb_pub_t *pub, const struct orb_metadata *meta) {
                 "orb_pub_t must have same layout as void*");
   static_assert(sizeof(orb_sub_t) == sizeof(void *),
                 "orb_sub_t must have same layout as void*");
-  return orb_pub_create_multi(pub, meta, nullptr);
-}
-
-orb_err orb_pub_create_multi(orb_pub_t *pub, const struct orb_metadata *meta, unsigned int *instance) {
   if (!pub || !meta) {
     return ORB_ERR_INVALID;
   }
-  auto &meta_ = *meta;
   auto &device_master = DeviceMaster::get_instance();
   DeviceNode *dev_ = nullptr;
-  orb_err err = device_master.CreateAdvertiser(meta_, instance, &dev_);
+  orb_err err = device_master.CreateAdvertiser(*meta, &dev_);
   if (err != ORB_OK) {
     return err;
   }
@@ -204,7 +199,7 @@ orb_err orb_pub_publish_once(const struct orb_metadata *meta, const void *data) 
 
   auto &device_master = DeviceMaster::get_instance();
   DeviceNode *dev = nullptr;
-  orb_err err = device_master.OpenDeviceNode(*meta, 0, &dev);
+  orb_err err = device_master.OpenDeviceNode(*meta, &dev);
   if (err != ORB_OK) {
     return err;
   }
@@ -229,7 +224,7 @@ orb_err orb_pub_publish_bytes_once(const struct orb_metadata *meta, const void *
 
   auto &device_master = DeviceMaster::get_instance();
   DeviceNode *dev = nullptr;
-  orb_err err = device_master.OpenDeviceNode(*meta, 0, &dev);
+  orb_err err = device_master.OpenDeviceNode(*meta, &dev);
   if (err != ORB_OK) {
     return err;
   }
@@ -263,10 +258,6 @@ void orb_pub_loan_cancel(orb_bytes_loan_t *loan) {
 }
 
 orb_err orb_sub_create(orb_sub_t *sub, const struct orb_metadata *meta) {
-  return orb_sub_create_multi(sub, meta, 0);
-}
-
-orb_err orb_sub_create_multi(orb_sub_t *sub, const struct orb_metadata *meta, unsigned int instance) {
   if (!sub || !meta) {
     return ORB_ERR_INVALID;
   }
@@ -274,7 +265,7 @@ orb_err orb_sub_create_multi(orb_sub_t *sub, const struct orb_metadata *meta, un
   DeviceMaster &device_master = uorb::DeviceMaster::get_instance();
 
   DeviceNode *dev = nullptr;
-  orb_err err = device_master.OpenDeviceNode(*meta, instance, &dev);
+  orb_err err = device_master.OpenDeviceNode(*meta, &dev);
   if (err != ORB_OK) {
     return err;
   }
@@ -322,7 +313,7 @@ orb_err orb_sub_copy_once(const struct orb_metadata *meta, void *buffer) {
 
   auto &device_master = DeviceMaster::get_instance();
   DeviceNode *dev = nullptr;
-  orb_err err = device_master.OpenDeviceNode(*meta, 0, &dev);
+  orb_err err = device_master.OpenDeviceNode(*meta, &dev);
   if (err != ORB_OK) {
     return err;
   }
@@ -353,7 +344,7 @@ orb_err orb_sub_copy_bytes_once(const struct orb_metadata *meta, void *buffer,
 
   auto &device_master = DeviceMaster::get_instance();
   DeviceNode *dev = nullptr;
-  orb_err err = device_master.OpenDeviceNode(*meta, 0, &dev);
+  orb_err err = device_master.OpenDeviceNode(*meta, &dev);
   if (err != ORB_OK) {
     return err;
   }
@@ -383,40 +374,22 @@ uevent_source_t orb_sub_event_source(orb_sub_t sub) {
   return src;
 }
 
-bool orb_exists(const struct orb_metadata *meta, unsigned int instance) {
-  if (!meta || instance >= ORB_MULTI_MAX_INSTANCES) {
+bool orb_exists(const struct orb_metadata *meta) {
+  if (!meta) {
     return false;
   }
 
   auto &master = DeviceMaster::get_instance();
-  return master.TopicExists(*meta, instance);
+  return master.TopicExists(*meta);
 }
 
-unsigned int orb_group_count(const struct orb_metadata *meta) {
-  if (!meta || !meta->o_instances || meta->o_max_instances == 0u) {
-    return 0;
-  }
-
-  const unsigned int max_instances = (meta->o_max_instances > ORB_MULTI_MAX_INSTANCES)
-                                         ? static_cast<unsigned int>(ORB_MULTI_MAX_INSTANCES)
-                                         : static_cast<unsigned int>(meta->o_max_instances);
-  unsigned int instance = 0;
-
-  for (unsigned int i = 0; i < max_instances; ++i) {
-    if (orb_exists(meta, i)) {
-      ++instance;
-    }
-  }
-  return instance;
-}
-
-orb_err orb_get_topic_status(const struct orb_metadata *meta, unsigned int instance, struct orb_status *status) {
-  if (!meta || !status || instance >= ORB_MULTI_MAX_INSTANCES) {
+orb_err orb_get_topic_status(const struct orb_metadata *meta, struct orb_status *status) {
+  if (!meta || !status) {
     return ORB_ERR_INVALID;
   }
 
   auto &master = DeviceMaster::get_instance();
-  return master.GetTopicStatus(*meta, instance, status) ? ORB_OK : ORB_ERR_NO_ENTRY;
+  return master.GetTopicStatus(*meta, status) ? ORB_OK : ORB_ERR_NO_ENTRY;
 }
 
 size_t orb_for_each_topic(orb_topic_visitor_fn visitor, void *ctx) {
@@ -439,13 +412,13 @@ void Free(void *ptr) { base::Allocator::Free(ptr); }
 }  // namespace detail
 }  // namespace uorb
 
-orb_err orb_topic_preallocate(const struct orb_metadata *meta, unsigned int instance) {
-  if (!meta || instance >= ORB_MULTI_MAX_INSTANCES) {
+orb_err orb_topic_preallocate(const struct orb_metadata *meta) {
+  if (!meta) {
     return ORB_ERR_INVALID;
   }
   auto &master = DeviceMaster::get_instance();
   DeviceNode *dev = nullptr;
-  return master.OpenDeviceNode(*meta, instance, &dev);
+  return master.OpenDeviceNode(*meta, &dev);
 }
 
 const char *orb_version(void) { return UORB_GIT_TAG; }
@@ -460,8 +433,6 @@ const char *orb_strerror(orb_err err) {
       return "Out of memory";
     case ORB_ERR_BUSY:
       return "Resource busy";
-    case ORB_ERR_EXIST:
-      return "Already exists";
     case ORB_ERR_NO_ENTRY:
       return "Not found / no data";
     case ORB_ERR_SIZE:

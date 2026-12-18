@@ -290,61 +290,6 @@ TEST(UorbEventSourceTest, FullLifecycleMultipleCycles) {
   orb_pub_destroy(&pub);
 }
 
-// ---- Multi-instance publisher + subscriber ----
-
-TEST(UorbEventSourceTest, MultiInstanceEventSource) {
-  unsigned instance0 = 0;
-  unsigned instance1 = 0;
-  orb_pub_t pub0 = ORB_PUB_INITIALIZER;
-  orb_pub_t pub1 = ORB_PUB_INITIALIZER;
-  ASSERT_EQ(orb_pub_create_multi(&pub0, ORB_ID(orb_test), &instance0), ORB_OK);
-  ASSERT_NE(pub0._handle, nullptr);
-  ASSERT_EQ(instance0, 0u);
-
-  ASSERT_EQ(orb_pub_create_multi(&pub1, ORB_ID(orb_test), &instance1), ORB_OK);
-  ASSERT_NE(pub1._handle, nullptr);
-  ASSERT_EQ(instance1, 1u);
-
-  orb_sub_t sub_multi = ORB_SUB_INITIALIZER;
-  ASSERT_EQ(orb_sub_create_multi(&sub_multi, ORB_ID(orb_test), 1), ORB_OK);
-  ASSERT_NE(sub_multi._handle, nullptr);
-
-  orb_test_s drain{};
-  for (int i = 0; i < 8 && orb_sub_check_update(sub_multi); ++i) {
-    orb_sub_copy(sub_multi, &drain);
-  }
-
-  uevent_source_t src = orb_sub_event_source(sub_multi);
-  ASSERT_NE(src._handle, nullptr);
-
-  uevent_t base = UEVENT_INITIALIZER;
-  ASSERT_EQ(uevent_create(&base), 0);
-  ASSERT_NE(base._handle, nullptr);
-  ASSERT_EQ(uevent_add(&base, &src, 0), 0);
-
-  orb_test_s msg{};
-  msg.val = 777;
-  ASSERT_EQ(orb_pub_publish(pub1, &msg), ORB_OK);
-
-  uevent_source_t ready[1] = {UEVENT_SOURCE_INITIALIZER};
-  ASSERT_EQ(uevent_loop(&base, ready, 1, 100), 1);
-  EXPECT_EQ(ready[0]._handle, src._handle);
-
-  orb_test_s recv{};
-  ASSERT_EQ(orb_sub_copy(sub_multi, &recv), ORB_OK);
-  EXPECT_EQ(recv.val, 777);
-
-  msg.val = 888;
-  ASSERT_EQ(orb_pub_publish(pub0, &msg), ORB_OK);
-  EXPECT_EQ(uevent_loop(&base, ready, 1, 0), 0);
-
-  ASSERT_EQ(uevent_remove(&base, &src), 0);
-  uevent_destroy(&base);
-  orb_sub_destroy(&sub_multi);
-  orb_pub_destroy(&pub1);
-  orb_pub_destroy(&pub0);
-}
-
 // ---- Burst publish coalescing: 1000 messages, one event ----
 
 TEST(UorbEventSourceTest, BurstPublishCoalescing) {
@@ -461,14 +406,14 @@ TEST(UorbEventSourceTest, FanOutManySubscribers) {
 }
 
 TEST(UorbEventSourceTest, EdgeArmedSpuriousWakeupNoStarvation) {
-  static orb_instance_slot_t topic_a_instances[ORB_MULTI_MAX_INSTANCES]{};
-  static orb_instance_slot_t topic_b_instances[ORB_MULTI_MAX_INSTANCES]{};
+  static orb_node_slot_t topic_a_node{};
+  static orb_node_slot_t topic_b_node{};
   static const struct orb_metadata topic_a = {
-      "orb_edge_rearm_a", "", topic_a_instances, uorb::topic_hash("orb_edge_rearm_a"),
-      1u, sizeof(orb_test_s), ORB_DURABILITY_VOLATILE, ORB_MULTI_MAX_INSTANCES};
+      "orb_edge_rearm_a", "", &topic_a_node, uorb::topic_hash("orb_edge_rearm_a"),
+      1u, sizeof(orb_test_s), ORB_DURABILITY_VOLATILE, 0u};
   static const struct orb_metadata topic_b = {
-      "orb_edge_rearm_b", "", topic_b_instances, uorb::topic_hash("orb_edge_rearm_b"),
-      1u, sizeof(orb_test_s), ORB_DURABILITY_VOLATILE, ORB_MULTI_MAX_INSTANCES};
+      "orb_edge_rearm_b", "", &topic_b_node, uorb::topic_hash("orb_edge_rearm_b"),
+      1u, sizeof(orb_test_s), ORB_DURABILITY_VOLATILE, 0u};
 
   orb_pub_t pub_a = ORB_PUB_INITIALIZER;
   orb_pub_t pub_b = ORB_PUB_INITIALIZER;
@@ -555,12 +500,12 @@ TEST(UorbEventSourceTest, EdgeArmedSpuriousWakeupNoStarvation) {
 }
 
 TEST(UorbEventSourceTest, HighRateBurstPublishWithSlowWaiterStress) {
-  static orb_instance_slot_t burst_instances[2][ORB_MULTI_MAX_INSTANCES]{};
+  static orb_node_slot_t burst_nodes[2]{};
   static const struct orb_metadata burst_topics[] = {
-      {"orb_burst_state_pp", "", burst_instances[0], uorb::topic_hash("orb_burst_state_pp"),
-       1u, sizeof(orb_test_s), ORB_DURABILITY_VOLATILE, ORB_MULTI_MAX_INSTANCES},
-      {"orb_burst_nonpow2_q5", "", burst_instances[1], uorb::topic_hash("orb_burst_nonpow2_q5"),
-       5u, sizeof(orb_test_s), ORB_DURABILITY_VOLATILE, ORB_MULTI_MAX_INSTANCES},
+      {"orb_burst_state_pp", "", &burst_nodes[0], uorb::topic_hash("orb_burst_state_pp"),
+       1u, sizeof(orb_test_s), ORB_DURABILITY_VOLATILE, 0u},
+      {"orb_burst_nonpow2_q5", "", &burst_nodes[1], uorb::topic_hash("orb_burst_nonpow2_q5"),
+       5u, sizeof(orb_test_s), ORB_DURABILITY_VOLATILE, 0u},
   };
 
   for (const auto &meta : burst_topics) {
@@ -618,7 +563,7 @@ TEST(UorbEventSourceTest, LazyAllocationIdempotentOomAndConcurrentGet) {
     ~RestoreGuard() { (void)orb_set_allocator(nullptr, nullptr); }
   } restore_guard;
 
-  ASSERT_EQ(orb_topic_preallocate(ORB_ID(orb_test), 0u), ORB_OK);
+  ASSERT_EQ(orb_topic_preallocate(ORB_ID(orb_test)), ORB_OK);
 
   static std::atomic<int> alloc_calls{0};
   static std::atomic<int> free_calls{0};

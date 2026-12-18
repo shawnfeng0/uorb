@@ -91,7 +91,7 @@ static void run_subscribe_lookup(int num_threads, int duration_ms) {
   // Pre-advertise so the node already exists (we're measuring lookup, not
   // creation).
   orb_pub_t pub = ORB_PUB_INITIALIZER;
-  orb_pub_create_multi(&pub, ORB_ID(orb_test), nullptr);
+  orb_pub_create(&pub, ORB_ID(orb_test));
 
   std::atomic<bool> running{true};
   std::atomic<long long> total_ops{0};
@@ -100,7 +100,7 @@ static void run_subscribe_lookup(int num_threads, int duration_ms) {
     long long ops = 0;
     while (running.load(std::memory_order_relaxed)) {
       orb_sub_t sub = ORB_SUB_INITIALIZER;
-      orb_sub_create_multi(&sub, ORB_ID(orb_test), 0);
+      orb_sub_create(&sub, ORB_ID(orb_test));
       orb_sub_check_update(sub);
       orb_sub_destroy(&sub);
       ++ops;
@@ -128,7 +128,7 @@ static void run_subscribe_lookup(int num_threads, int duration_ms) {
 // Pure publish throughput — all threads publish; no subscribers waiting.
 static void run_publish(int num_threads, int duration_ms) {
   orb_pub_t pub = ORB_PUB_INITIALIZER;
-  orb_pub_create_multi(&pub, ORB_ID(orb_test), nullptr);
+  orb_pub_create(&pub, ORB_ID(orb_test));
 
   std::atomic<bool> running{true};
   std::atomic<long long> total_ops{0};
@@ -163,7 +163,7 @@ static void run_publish(int num_threads, int duration_ms) {
 // Mixed: half threads publish, half subscribe and copy.
 static void run_mixed(int num_threads, int duration_ms) {
   orb_pub_t pub = ORB_PUB_INITIALIZER;
-  orb_pub_create_multi(&pub, ORB_ID(orb_test), nullptr);
+  orb_pub_create(&pub, ORB_ID(orb_test));
 
   std::atomic<bool> running{true};
   std::atomic<long long> pub_ops{0};
@@ -184,7 +184,7 @@ static void run_mixed(int num_threads, int duration_ms) {
 
   auto sub_worker = [&]() {
     orb_sub_t sub = ORB_SUB_INITIALIZER;
-    orb_sub_create_multi(&sub, ORB_ID(orb_test), 0);
+    orb_sub_create(&sub, ORB_ID(orb_test));
     orb_test_s msg{};
     long long ops = 0;
     while (running.load(std::memory_order_relaxed)) {
@@ -218,7 +218,7 @@ static void run_uevent_poll_many_subs(
     int num_subs, int duration_ms,
     const char *label = "uevent_poll timeout=0 (many subs)") {
   orb_pub_t pub = ORB_PUB_INITIALIZER;
-  orb_pub_create_multi(&pub, ORB_ID(orb_test), nullptr);
+  orb_pub_create(&pub, ORB_ID(orb_test));
   uevent_t poll = UEVENT_INITIALIZER;
   uevent_create(&poll);
 
@@ -226,7 +226,7 @@ static void run_uevent_poll_many_subs(
   std::vector<uevent_source_t> sources(num_subs, UEVENT_SOURCE_INITIALIZER);
 
   for (int i = 0; i < num_subs; ++i) {
-    orb_sub_create_multi(&subs[i], ORB_ID(orb_test), 0);
+    orb_sub_create(&subs[i], ORB_ID(orb_test));
     sources[i] = orb_sub_event_source(subs[i]);
     uevent_add(&poll, &sources[i], 0);
   }
@@ -274,14 +274,14 @@ static void run_uevent_poll_many_subs(
 // Blocking uevent_poll: publisher thread publishes, consumer blocks on wait.
 static void run_uevent_poll_blocking(int num_subs, int duration_ms) {
   orb_pub_t pub = ORB_PUB_INITIALIZER;
-  orb_pub_create_multi(&pub, ORB_ID(orb_test), nullptr);
+  orb_pub_create(&pub, ORB_ID(orb_test));
   uevent_t poll = UEVENT_INITIALIZER;
   uevent_create(&poll);
 
   std::vector<orb_sub_t> subs(num_subs, ORB_SUB_INITIALIZER);
   std::vector<uevent_source_t> sources(num_subs, UEVENT_SOURCE_INITIALIZER);
   for (int i = 0; i < num_subs; ++i) {
-    orb_sub_create_multi(&subs[i], ORB_ID(orb_test), 0);
+    orb_sub_create(&subs[i], ORB_ID(orb_test));
     sources[i] = orb_sub_event_source(subs[i]);
     uevent_add(&poll, &sources[i], 0);
   }

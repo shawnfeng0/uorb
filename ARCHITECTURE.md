@@ -66,9 +66,8 @@ The publish/subscribe library built directly on `uevent::EventSource`. Spawns **
 
 **Headers:**
 - `include/uorb/uorb.h` - Public C API (fixed & variable-length byte topics, `orb_sub_event_source()`, allocator hooks)
-- `include/uorb/bytes.h` - C++14 RAII `BytesLoan`, `BytesPublication`, `BytesPublicationMulti`, `BytesSubscription`
+- `include/uorb/bytes.h` - C++14 RAII `BytesLoan`, `BytesPublication`, `BytesSubscription`
 - `include/uorb/publication.h` - C++ `Publication` / `PublicationData`
-- `include/uorb/publication_multi.h` - C++ `PublicationMulti` / `PublicationMultiData`
 - `include/uorb/subscription.h` - C++ `Subscription` / `SubscriptionData`
 - `include/uorb/subscription_interval.h` - C++ `SubscriptionInterval`
 - `include/uorb/event_loop.h` - Single-threaded, user-driven `uorb::EventLoop` (`Subscribe` + `SubscribeBytes`, 0 threads)
@@ -80,7 +79,7 @@ The publish/subscribe library built directly on `uevent::EventSource`. Spawns **
 **Key features:**
 - Compact `DeviceNode` (`32 B` on x86_64 / `20 B` on 32-bit MCU with `UORB_ENABLE_PUBLISH_TIMESTAMP=0` default, or `40 B` / `28 B` with `-DUORB_ENABLE_PUBLISH_TIMESTAMP=1`) with its trailing ring buffer allocated in a **single contiguous allocation** (`offset == sizeof(DeviceNode)`)
 - Variable-length byte-stream topics (`ORB_DEFINE_BYTES`) attach an inline `BytesRingHeader` (`36 B`) only for byte topics (0 B overhead on fixed-size `DeviceNode` and `ReceiverLocal`), supporting lock-free overwrite `CopyBytes()` and writer-side zero-copy `LoanBytes()` + `LoanBytesSend(actual_len)` shrink / `LoanBytesCancel()` with 2-epoch reader drain
-- Flash-friendly `orb_metadata` (`40 B` on x86_64 / `24 B` on 32-bit MCU strictly in `.rodata`) paired with per-topic `.bss` instance tables (`o_instances`, configurable capacity `o_max_instances`)
+- Flash-friendly `orb_metadata` (`40 B` on x86_64 / `24 B` on 32-bit MCU strictly in `.rodata`) paired with a single per-topic `.bss` node slot (`o_node`: `4 B` on 32-bit MCU / `8 B` on 64-bit, 1:1 `orb_metadata` to `DeviceNode` mapping)
 - Fully lock-free `Publish()`, `Copy()`, `PublishBytes()`, `CopyBytes()`, and `RearmWaiter()` via unified 32-bit `ctrl_`
 - Pluggable full-stack RTOS allocator (`orb_set_allocator` forwards to `uevent_set_allocator`, `orb_topic_preallocate`) for zero-heap hot paths
 - Configurable priority-inheritance internal locks via `UORB_ENABLE_PI_MUTEX` (`1` on `__NuttX__`, opt-in `-DUORB_ENABLE_PI_MUTEX=1` on Linux `PREEMPT_RT`, fast static init by default on desktop POSIX)
@@ -98,7 +97,6 @@ uorb/
 │       ├── uorb.h
 │       ├── bytes.h
 │       ├── publication.h
-│       ├── publication_multi.h
 │       ├── subscription.h
 │       ├── subscription_interval.h
 │       ├── event_loop.h

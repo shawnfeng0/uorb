@@ -330,13 +330,12 @@ if (sub.Update(buf, sizeof(buf), &len)) {
 ## RTOS 确定性与自定义内存分配器
 
 - 启动时调用 `orb_set_allocator(my_alloc, my_free)`，可将 `uorb` 与 `uevent` 全链路分配（含 `DeviceNode`、订阅句柄、`EventLoop`、`AsyncDispatcher`）统一接入静态内存池。
-- 启动时调用 `orb_topic_preallocate(ORB_ID(my_topic), instance)` 预分配节点与环形缓冲，确保运行期 `Publish()` 零堆分配。
+- 启动时调用 `orb_topic_preallocate(ORB_ID(my_topic))` 预分配节点与环形缓冲，确保运行期 `Publish()` 零堆分配。
 - 纯轮询订阅者仅占 `12 B`（32-bit MCU）/ `24 B`（64-bit）；仅在首次调用 `orb_sub_event_source()` 时按需懒分配事件源附着块。
 
 ## 其它示例
 
 * [C event poll](../examples/c_pub_sub/c_event_poll.c)：使用 `uevent_*` API 等待多个 C 订阅。
-* [C++ multi-instance publishing](../examples/cpp_pub_sub/cpp_pub_sub_multi.cc)：在独立实例上发布同一话题类型。
 * [C++ subscription interval](../examples/cpp_pub_sub/cpp_subscription_interval.cc)：使用 `SubscriptionInterval` 对高频发布者限频消费。
 * [C++ 变长字节流与写端 Loan 缩容](../examples/cpp_pub_sub/cpp_bytes_stream.cc)：演示 `ORB_DEFINE_BYTES`、`BytesLoan` 原地写入缩容及 `EventLoop::SubscribeBytes()`。
 

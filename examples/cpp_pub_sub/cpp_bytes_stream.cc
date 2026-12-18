@@ -23,7 +23,7 @@ int main() {
         std::printf("[bytes] frame #%d (%zu B): %.*s\n", received, len,
                     static_cast<int>(len), static_cast<const char *>(data));
       },
-      0u, uorb::ConsumePolicy::kDrainAll);
+      uorb::ConsumePolicy::kDrainAll);
 
   uorb::BytesPublication<uorb::msg::telemetry_frame> pub;
 

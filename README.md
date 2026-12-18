@@ -13,13 +13,13 @@ English | [中文](README_CN.md)
   - `queue_size >= 2`: Exact non-power-of-two `0 B/slot` contiguous inline ring buffer.
   - Lock-free Try-CAS `Publish()` / `Copy()` / `RearmWaiter()`, `DeviceNode` = **`20 B` (32-bit MCU) / `32 B` (64-bit)** (`TS=0` default), `orb_metadata` strictly in `.rodata` (`0 .data`, `0 .init_array`), and polling-only subscribers = **`12 B` (32-bit) / `24 B` (64-bit)** via lazy `SubscriberEventSource`.
 - **Variable-Length Byte Streams with Writer-Side Zero-Copy Loan (`<uorb/bytes.h>`)**:
-  - `ORB_DECLARE_BYTES` / `ORB_DEFINE_BYTES(name, cap_bytes [, durability [, max_instances]])` with zero overhead on fixed-size topics or subscribers.
+  - `ORB_DECLARE_BYTES` / `ORB_DEFINE_BYTES(name, cap_bytes [, durability])` with zero overhead on fixed-size topics or subscribers.
   - Overwrite BipBuffer byte ring (`4 B` frame header, end-of-ring `SKIP` wraparound), lock-free optimistic `orb_sub_copy_bytes()`, and writer-side `orb_pub_loan_bytes()` + `orb_pub_loan_send(actual_len)` tail shrink / `orb_pub_loan_cancel()`.
 - **Unified Event Loop & Async Dispatcher (`uevent`, `<uorb/event_loop.h>`, `<uorb/async_dispatcher.h>`)**:
   - Standalone zero-thread `uevent` multiplexing primitive with intrusive FIFO ready queues, per-event monotonic deadlines (24h chunked waits), and one-shot/periodic timers.
   - Caller-driven `uorb::EventLoop` (zero implicit threads) and thread-safe `uorb::AsyncDispatcher` (explicit `Start()` with stack/priority config) supporting both fixed structs (`Subscribe<T>`) and byte streams (`SubscribeBytes<T>`).
 - **Embedded / RTOS Ready**:
-  - C++14 + `-fno-exceptions -fno-rtti` clean (zero STL containers in library code), pluggable allocator (`orb_set_allocator` / `uevent_set_allocator`), `orb_topic_preallocate()`, optional `UORB_ENABLE_PI_MUTEX`, and Cortex-M3 `-Os` gate verified (`~11.3 KiB` combined `libuorb.a + libuevent.a`, `0 __atomic_*_8`, `0 __cxa_guard_*`, `0 .init_array`).
+  - C++14 + `-fno-exceptions -fno-rtti` clean (zero STL containers in library code), pluggable allocator (`orb_set_allocator` / `uevent_set_allocator`), `orb_topic_preallocate()`, optional `UORB_ENABLE_PI_MUTEX`, and Cortex-M3 `-Os` gate verified (`~11.1 KiB` combined `libuorb.a + libuevent.a`, `0 __atomic_*_8`, `0 __cxa_guard_*`, `0 .init_array`).
 
 ## Build, Test & Install
 
@@ -68,5 +68,5 @@ target_link_libraries(my_app PRIVATE uorb::uorb)
 ## Examples & Tools
 
 - [C publish/subscribe & event poll](examples/c_pub_sub)
-- [C++ publish/subscribe, multi-instance, interval, EventLoop & byte streams](examples/cpp_pub_sub)
+- [C++ publish/subscribe, interval, EventLoop & byte streams](examples/cpp_pub_sub)
 - [TCP topic listener library](tools/uorb_tcp_topic_listener_lib) & [example](examples/tcp_topic_listener) for live out-of-process topic monitoring

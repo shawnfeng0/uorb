@@ -35,7 +35,6 @@
 
 #include <gtest/gtest.h>
 #include <uevent/uevent.h>
-#include <uorb/publication_multi.h>
 #include <uorb/subscription_interval.h>
 
 #include <atomic>
@@ -61,55 +60,34 @@ TEST_F(UnitTest, subscription_interval_handles_initial_time_less_than_interval) 
   EXPECT_EQ(TestableSubscriptionInterval::CalculateNextUpdateTime(0, interval_us, now), now);
 }
 
-TEST_F(UnitTest, unadvertise) {
-  // try to advertise and see whether we get the right instance
+TEST_F(UnitTest, multiple_publishers_share_single_topic) {
   orb_pub_t pfd[4] = {ORB_PUB_INITIALIZER, ORB_PUB_INITIALIZER,
-                               ORB_PUB_INITIALIZER, ORB_PUB_INITIALIZER};
-  unsigned instance_test[4]{};
+                      ORB_PUB_INITIALIZER, ORB_PUB_INITIALIZER};
   orb_test_s t{};
 
   for (int i = 0; i < 4; ++i) {
-    EXPECT_EQ(orb_pub_create_multi(&pfd[i], ORB_ID(orb_multitest), &instance_test[i]), ORB_OK);
-    EXPECT_EQ(instance_test[i], i) << "got wrong instance";
-    orb_pub_publish(pfd[i], &t);
+    ASSERT_EQ(orb_pub_create(&pfd[i], ORB_ID(orb_multitest)), ORB_OK);
+    t.val = i;
+    ASSERT_EQ(orb_pub_publish(pfd[i], &t), ORB_OK);
   }
 
-  for (auto &i : pfd) {
-    orb_pub_destroy(&i);
-  }
-}
+  orb_status status{};
+  ASSERT_EQ(orb_get_topic_status(ORB_ID(orb_multitest), &status), ORB_OK);
+  ASSERT_EQ(status.publisher_count, 4u);
 
-TEST_F(UnitTest, publication_multi_reports_eexist_when_instances_are_full) {
-  orb_pub_t publications[ORB_MULTI_MAX_INSTANCES] = {};
-  unsigned instances[ORB_MULTI_MAX_INSTANCES]{};
-
-  for (unsigned index = 0; index < ORB_MULTI_MAX_INSTANCES; ++index) {
-    EXPECT_EQ(orb_pub_create_multi(&publications[index], ORB_ID(orb_test_medium), &instances[index]), ORB_OK);
-    EXPECT_NE(publications[index]._handle, nullptr);
-    EXPECT_EQ(instances[index], index);
+  for (auto &pub : pfd) {
+    orb_pub_destroy(&pub);
   }
 
-  unsigned extra_instance = 0;
-  orb_pub_t extra_pub = ORB_PUB_INITIALIZER;
-  EXPECT_EQ(orb_pub_create_multi(&extra_pub, ORB_ID(orb_test_medium), &extra_instance), ORB_ERR_EXIST);
-
-  for (auto &publication : publications) {
-    orb_pub_destroy(&publication);
-  }
-}
-
-TEST_F(UnitTest, subscription_multi_reports_einval_for_invalid_instance) {
-  orb_sub_t subscription = ORB_SUB_INITIALIZER;
-  EXPECT_EQ(orb_sub_create_multi(&subscription, ORB_ID(orb_test), ORB_MULTI_MAX_INSTANCES), ORB_ERR_INVALID);
+  ASSERT_EQ(orb_get_topic_status(ORB_ID(orb_multitest), &status), ORB_OK);
+  ASSERT_EQ(status.publisher_count, 0u);
 }
 
 TEST_F(UnitTest, rejects_null_arguments) {
   orb_test_s msg{};
 
   EXPECT_EQ(orb_pub_create(nullptr, ORB_ID(orb_test)), ORB_ERR_INVALID);
-  EXPECT_EQ(orb_pub_create_multi(nullptr, ORB_ID(orb_test), nullptr), ORB_ERR_INVALID);
   EXPECT_EQ(orb_sub_create(nullptr, ORB_ID(orb_test)), ORB_ERR_INVALID);
-  EXPECT_EQ(orb_sub_create_multi(nullptr, ORB_ID(orb_test), 0), ORB_ERR_INVALID);
 
   orb_pub_destroy(nullptr);
   orb_sub_destroy(nullptr);
@@ -140,10 +118,9 @@ TEST_F(UnitTest, rejects_null_arguments) {
 
   EXPECT_FALSE(orb_sub_check_update(empty_sub));
 
-  EXPECT_FALSE(orb_exists(nullptr, 0));
-  EXPECT_EQ(orb_group_count(nullptr), 0U);
+  EXPECT_FALSE(orb_exists(nullptr));
 
-  EXPECT_EQ(orb_get_topic_status(nullptr, 0, nullptr), ORB_ERR_INVALID);
+  EXPECT_EQ(orb_get_topic_status(nullptr, nullptr), ORB_ERR_INVALID);
 
   orb_sub_destroy(&subscription);
   orb_pub_destroy(&publication);
@@ -211,14 +188,14 @@ TEST_F(UnitTest, single_topic) {
   orb_pub_t ptopic = ORB_PUB_INITIALIZER;
 
   t.val = 0;
-  EXPECT_EQ(orb_pub_create_multi(&ptopic, ORB_ID(orb_test), nullptr), ORB_OK);
+  EXPECT_EQ(orb_pub_create(&ptopic, ORB_ID(orb_test)), ORB_OK);
 
   ASSERT_NE(ptopic._handle, nullptr) << "advertise failed:" << errno;
 
   orb_pub_publish(ptopic, &t);
 
   orb_sub_t sfd = ORB_SUB_INITIALIZER;
-  EXPECT_EQ(orb_sub_create_multi(&sfd, ORB_ID(orb_test), 0), ORB_OK);
+  EXPECT_EQ(orb_sub_create(&sfd, ORB_ID(orb_test)), ORB_OK);
 
   ASSERT_NE(sfd._handle, nullptr) << "subscribe failed: " << errno;
 
@@ -299,190 +276,9 @@ TEST_F(UnitTest, orb_copy_once_reads_latest_queued_sample) {
   orb_pub_destroy(&publication);
 }
 
-TEST_F(UnitTest, multi_topic) {
-  orb_pub_t pfd[4] = {ORB_PUB_INITIALIZER, ORB_PUB_INITIALIZER,
-                               ORB_PUB_INITIALIZER, ORB_PUB_INITIALIZER};
-
-  /* this routine tests the multi-topic support */
-  {
-    orb_test_s pub_data{};
-    orb_test_s sub_data{};
-
-    unsigned instance0;
-    EXPECT_EQ(orb_pub_create_multi(&pfd[0], ORB_ID(orb_multitest), &instance0), ORB_OK);
-
-    unsigned instance1;
-    EXPECT_EQ(orb_pub_create_multi(&pfd[1], ORB_ID(orb_multitest), &instance1), ORB_OK);
-
-    ASSERT_EQ(instance0, 0) << "mult. id0: " << instance0;
-
-    ASSERT_EQ(instance1, 1) << "mult. id1: " << instance1;
-
-    pub_data.val = 103;
-
-    ASSERT_EQ(orb_pub_publish(pfd[0], &pub_data), ORB_OK) << "mult. pub0 fail";
-
-    pub_data.val = 203;
-
-    ASSERT_EQ(orb_pub_publish(pfd[1], &pub_data), ORB_OK) << "mult. pub1 fail";
-
-    /* subscribe to both topics and ensure valid data is received */
-    orb_sub_t sfd0 = ORB_SUB_INITIALIZER;
-    EXPECT_EQ(orb_sub_create_multi(&sfd0, ORB_ID(orb_multitest), 0), ORB_OK);
-
-    ASSERT_EQ(orb_sub_copy(sfd0, &sub_data), ORB_OK) << "sub #0 copy failed: " << errno;
-
-    ASSERT_EQ(sub_data.val, 103) << "sub #0 val. mismatch: " << sub_data.val;
-
-    orb_sub_t sfd1 = ORB_SUB_INITIALIZER;
-    EXPECT_EQ(orb_sub_create_multi(&sfd1, ORB_ID(orb_multitest), 1), ORB_OK);
-
-    ASSERT_EQ(orb_sub_copy(sfd1, &sub_data), ORB_OK) << "sub #1 copy failed: " << errno;
-
-    ASSERT_EQ(sub_data.val, 203) << "sub #1 val. mismatch: " << sub_data.val;
-
-    latency_test<orb_test_s>(ORB_ID(orb_test));
-
-    orb_sub_destroy(&sfd0);
-    orb_sub_destroy(&sfd1);
-  }
-  {
-    /* For these tests 0 and 1 instances are taken from before, therefore
-     * continue with 2 and 3. */
-
-    // try multi-topic support subscribing before publishing
-
-    /* Subscribe first and advertise afterwards. */
-    orb_sub_t sfd2 = ORB_SUB_INITIALIZER;
-    EXPECT_EQ(orb_sub_create_multi(&sfd2, ORB_ID(orb_multitest), 2), ORB_OK);
-
-    ASSERT_NE(sfd2._handle, nullptr) << "errno: " << errno;
-
-    orb_test_s pub_data{};
-    orb_test_s sub_data{};
-
-    pub_data.val = 0;
-
-    unsigned int instance2;
-    EXPECT_EQ(orb_pub_create_multi(&pfd[2], ORB_ID(orb_multitest), &instance2), ORB_OK);
-    ASSERT_EQ(instance2, 2) << "mult. id2: " << instance2;
-
-    unsigned int instance3;
-    EXPECT_EQ(orb_pub_create_multi(&pfd[3], ORB_ID(orb_multitest), &instance3), ORB_OK);
-    ASSERT_EQ(instance3, 3) << "mult. id3: " << instance3;
-
-    pub_data.val = 204;
-    ASSERT_EQ(orb_pub_publish(pfd[2], &pub_data), ORB_OK) << "mult. pub0 fail";
-
-    pub_data.val = 304;
-    ASSERT_EQ(orb_pub_publish(pfd[3], &pub_data), ORB_OK) << "mult. pub1 fail";
-
-    ASSERT_EQ(orb_sub_copy(sfd2, &sub_data), ORB_OK) << "sub #2 copy failed: " << errno;
-    orb_sub_destroy(&sfd2);
-
-    ASSERT_EQ(sub_data.val, 204) << "sub #3 val. mismatch: " << sub_data.val;
-
-    orb_sub_t sfd3 = ORB_SUB_INITIALIZER;
-    EXPECT_EQ(orb_sub_create_multi(&sfd3, ORB_ID(orb_multitest), 3), ORB_OK);
-    ASSERT_EQ(orb_sub_copy(sfd3, &sub_data), ORB_OK) << "sub #3 copy failed: " << errno;
-    orb_sub_destroy(&sfd3);
-
-    ASSERT_EQ(sub_data.val, 304) << "sub #3 val. mismatch: " << sub_data.val;
-  }
-
-  // we still have the advertisements from the previous test_multi calls.
-  for (auto &i : pfd) {
-    orb_pub_destroy(&i);
-  }
+TEST_F(UnitTest, pub_sub_latency) {
+  latency_test<orb_test_s>(ORB_ID(orb_test));
 }
-
-TEST_F(UnitTest, multi_topic2_queue_simulation) {
-  // test: first subscribe, then advertise
-
-  std::atomic_bool thread_should_exit{false};
-  const int num_instances = 3;
-  orb_sub_t orb_data_fd[3] = {ORB_SUB_INITIALIZER, ORB_SUB_INITIALIZER,
-                                        ORB_SUB_INITIALIZER};
-  int orb_data_next = 0;
-
-  for (unsigned i = 0; i < num_instances; ++i) {
-    orb_sub_create_multi(&orb_data_fd[i], ORB_ID(orb_test_medium_multi), i);
-  }
-
-  std::thread pub_test_multi2_main([&]() {
-    int data_next_idx = 0;
-    const int num_instances = 3;
-    orb_pub_t orb_pub[3] = {ORB_PUB_INITIALIZER, ORB_PUB_INITIALIZER,
-                                     ORB_PUB_INITIALIZER};
-    orb_test_medium_s data_topic{};
-
-    for (unsigned i = 0; i < num_instances; ++i) {
-      unsigned idx = i;
-      orb_pub_create_multi(&orb_pub[i], ORB_ID(orb_test_medium_multi), &idx);
-
-      if (idx != i) {
-        thread_should_exit = true;
-        ORB_ERROR("Got wrong instance! should be: %i, but is %i", i, idx);
-        return -1;
-      }
-    }
-
-    usleep(100 * 1000);
-
-    int message_counter = 0;
-    int num_messages = 50 * num_instances;
-
-    while (message_counter++ < num_messages) {
-      usleep(2);  // make sure the timestamps are different
-      auto &pub = orb_pub[data_next_idx];
-
-      data_topic.timestamp = orb_absolute_time_us();
-      data_topic.val = data_next_idx;
-
-      orb_pub_publish(pub, &data_topic);
-
-      data_next_idx = (data_next_idx + 1) % num_instances;
-
-      if (data_next_idx == 0) {
-        usleep(50 * 1000);
-      }
-    }
-
-    usleep(100 * 1000);
-    thread_should_exit = true;
-
-    for (auto &i : orb_pub) {
-      orb_pub_destroy(&i);
-    }
-    return 0;
-  });
-
-  orb_abstime_us last_time = 0;
-
-  while (!thread_should_exit.load()) {
-    usleep(1000);
-
-    auto &orb_data_cur_fd = orb_data_fd[orb_data_next];
-
-    if (orb_sub_check_update(orb_data_cur_fd)) {
-      orb_test_medium_s msg{};
-      orb_sub_copy(orb_data_cur_fd, &msg);
-
-      if (last_time != 0) {
-        ASSERT_LT(last_time, msg.timestamp) << "Timestamp not increasing!";
-      }
-      last_time = msg.timestamp;
-
-      orb_data_next = (orb_data_next + 1) % num_instances;
-    }
-  }
-
-  pub_test_multi2_main.join();
-
-  for (auto &i : orb_data_fd) {
-    orb_sub_destroy(&i);
-  }
-}  // namespace uORBTest
 
 TEST_F(UnitTest, queue) {
   orb_test_medium_s pub_data{};
@@ -593,7 +389,7 @@ TEST_F(UnitTest, wrap_around) {
   // Set generation to the location where wrap-around is about to be
   {
     auto node = uorb::DeviceMaster::get_instance().GetDeviceNode(
-        *ORB_ID(orb_test_medium_wrap_around), 0);
+        *ORB_ID(orb_test_medium_wrap_around));
     ASSERT_NE(node, nullptr);
     set_generation(*node, unsigned(-(queue_size / 2)));
 
@@ -893,7 +689,7 @@ TEST_F(UnitTest, concurrent_publish_copy_with_multiple_handles) {
 
 TEST_F(UnitTest, subscription_interval_boundary_conditions) {
   // Test with interval = 0 (should always update)
-  uorb::SubscriptionInterval<uorb::msg::orb_test> sub0(0, 0);
+  uorb::SubscriptionInterval<uorb::msg::orb_test> sub0(0);
   orb_pub_t pub = ORB_PUB_INITIALIZER;
   EXPECT_EQ(orb_pub_create(&pub, ORB_ID(orb_test)), ORB_OK);
   ASSERT_NE(pub._handle, nullptr);
@@ -904,7 +700,7 @@ TEST_F(UnitTest, subscription_interval_boundary_conditions) {
   EXPECT_TRUE(sub0.Updated());
 
   // Test with very large interval (should throttle)
-  uorb::SubscriptionInterval<uorb::msg::orb_test> sub_large(1000000, 0);  // 1 second
+  uorb::SubscriptionInterval<uorb::msg::orb_test> sub_large(1000000);  // 1 second
   data.val = 2;
   ASSERT_EQ(orb_pub_publish(pub, &data), ORB_OK);
   // May or may not update depending on timing, but should not crash
@@ -918,7 +714,7 @@ TEST_F(UnitTest, topic_status_counter_saturation) {
 
   // Capture counts before creating handles
   orb_status before{};
-  ASSERT_EQ(orb_get_topic_status(ORB_ID(orb_test), 0, &before), ORB_OK);
+  ASSERT_EQ(orb_get_topic_status(ORB_ID(orb_test), &before), ORB_OK);
 
   std::vector<orb_pub_t> pubs(kManyHandles, ORB_PUB_INITIALIZER);
   for (int i = 0; i < kManyHandles; ++i) {
@@ -933,7 +729,7 @@ TEST_F(UnitTest, topic_status_counter_saturation) {
   }
 
   orb_status after{};
-  ASSERT_EQ(orb_get_topic_status(ORB_ID(orb_test), 0, &after), ORB_OK);
+  ASSERT_EQ(orb_get_topic_status(ORB_ID(orb_test), &after), ORB_OK);
 
   // Counters should saturate at 127, not overflow
   EXPECT_LE(after.publisher_count, kMaxTrackedHandles);
@@ -964,34 +760,12 @@ TEST_F(UnitTest, orb_exists_returns_true_after_publish) {
   ASSERT_EQ(orb_pub_publish(pub, &data), ORB_OK);
 
   // Topic exists because there is an active publisher
-  EXPECT_TRUE(orb_exists(ORB_ID(orb_test), 0));
+  EXPECT_TRUE(orb_exists(ORB_ID(orb_test)));
 
   orb_pub_destroy(&pub);
 
   // After destroying the publisher, publisher_count drops to 0
-  EXPECT_FALSE(orb_exists(ORB_ID(orb_test), 0));
-}
-
-TEST_F(UnitTest, orb_group_count_reports_correct_count) {
-  orb_pub_t pubs[3] = {ORB_PUB_INITIALIZER, ORB_PUB_INITIALIZER,
-                                ORB_PUB_INITIALIZER};
-  unsigned instances[3]{};
-
-  for (int i = 0; i < 3; ++i) {
-    EXPECT_EQ(orb_pub_create_multi(&pubs[i], ORB_ID(orb_test_medium), &instances[i]), ORB_OK);
-    EXPECT_EQ(instances[i], i);
-  }
-
-  EXPECT_EQ(orb_group_count(ORB_ID(orb_test_medium)), 3U);
-
-  // Destroy one publisher
-  orb_pub_destroy(&pubs[0]);
-  EXPECT_EQ(orb_group_count(ORB_ID(orb_test_medium)), 2U);
-
-  // Destroy remaining publishers
-  orb_pub_destroy(&pubs[1]);
-  orb_pub_destroy(&pubs[2]);
-  EXPECT_EQ(orb_group_count(ORB_ID(orb_test_medium)), 0U);
+  EXPECT_FALSE(orb_exists(ORB_ID(orb_test)));
 }
 
 TEST_F(UnitTest, orb_get_topic_status_reports_fields) {
@@ -1008,74 +782,23 @@ TEST_F(UnitTest, orb_get_topic_status_reports_fields) {
   ASSERT_EQ(orb_pub_publish(pub, &data), ORB_OK);
 
   orb_status status{};
-  ASSERT_EQ(orb_get_topic_status(ORB_ID(orb_test), 0, &status), ORB_OK);
+  ASSERT_EQ(orb_get_topic_status(ORB_ID(orb_test), &status), ORB_OK);
   EXPECT_GE(status.publisher_count, 1);
   EXPECT_GE(status.subscriber_count, 1);
   EXPECT_GT(status.queue_size, 0);
 
-  // Non-existent instance should return ORB_ERR_NO_ENTRY
+  // Unopened topic should return ORB_ERR_NO_ENTRY
+  UORB_TEST_TOPIC(unopened_status_topic, "orb_unopened_status_test", orb_test_s, 1,
+                  ORB_DURABILITY_DURABLE);
   orb_status status2{};
-  EXPECT_EQ(orb_get_topic_status(ORB_ID(orb_test), 3, &status2), ORB_ERR_NO_ENTRY);
+  EXPECT_EQ(orb_get_topic_status(&unopened_status_topic, &status2), ORB_ERR_NO_ENTRY);
 
   orb_sub_destroy(&sub);
   orb_pub_destroy(&pub);
 }
 
-TEST_F(UnitTest, publication_multi_wrapper_publishes_and_reports_instance) {
-  // --- PublicationMultiData with embedded message storage ---
-  uorb::PublicationMultiData<uorb::msg::orb_test_medium> pub_data;
-  pub_data.data().val = 42;
-  ASSERT_EQ(pub_data.Publish(), ORB_OK);
-  ASSERT_LE(pub_data.instance(), ORB_MULTI_MAX_INSTANCES - 1);
-
-  // Subscribe to the same instance and verify end-to-end delivery.
-  orb_sub_t sub_data = ORB_SUB_INITIALIZER;
-  ASSERT_EQ(orb_sub_create_multi(&sub_data, ORB_ID(orb_test_medium),
-                                        pub_data.instance()),
-            ORB_OK);
-  ASSERT_NE(sub_data._handle, nullptr);
-
-  // Drain the initial publish so the next publish is a fresh update.
-  orb_test_medium_s recv{};
-  if (orb_sub_check_update(sub_data)) {
-    ASSERT_EQ(orb_sub_copy(sub_data, &recv), ORB_OK);
-  }
-
-  pub_data.data().val = 4242;
-  ASSERT_EQ(pub_data.Publish(), ORB_OK);
-  ASSERT_TRUE(orb_sub_check_update(sub_data));
-  ASSERT_EQ(orb_sub_copy(sub_data, &recv), ORB_OK);
-  EXPECT_EQ(recv.val, 4242);
-  orb_sub_destroy(&sub_data);
-
-  // --- PublicationMulti without embedded data (external data) ---
-  uorb::PublicationMulti<uorb::msg::orb_test_medium> pub_ext;
-  orb_test_medium_s ext{};
-  ext.val = 99;
-  ASSERT_EQ(pub_ext.Publish(ext), ORB_OK);
-  ASSERT_LE(pub_ext.instance(), ORB_MULTI_MAX_INSTANCES - 1);
-
-  orb_sub_t sub_ext = ORB_SUB_INITIALIZER;
-  ASSERT_EQ(orb_sub_create_multi(&sub_ext, ORB_ID(orb_test_medium),
-                                        pub_ext.instance()),
-            ORB_OK);
-  ASSERT_NE(sub_ext._handle, nullptr);
-
-  // Drain the initial publish.
-  if (orb_sub_check_update(sub_ext)) {
-    ASSERT_EQ(orb_sub_copy(sub_ext, &recv), ORB_OK);
-  }
-
-  ext.val = 9999;
-  ASSERT_EQ(pub_ext.Publish(ext), ORB_OK);
-  ASSERT_TRUE(orb_sub_check_update(sub_ext));
-  ASSERT_EQ(orb_sub_copy(sub_ext, &recv), ORB_OK);
-  EXPECT_EQ(recv.val, 9999);
-  orb_sub_destroy(&sub_ext);
-}
-
 TEST_F(UnitTest, subscription_interval_throttle_behavior) {
-  uorb::SubscriptionInterval<uorb::msg::orb_test> sub(100000, 0);  // 100ms interval
+  uorb::SubscriptionInterval<uorb::msg::orb_test> sub(100000);  // 100ms interval
 
   orb_pub_t pub = ORB_PUB_INITIALIZER;
   EXPECT_EQ(orb_pub_create(&pub, ORB_ID(orb_test)), ORB_OK);
@@ -1118,7 +841,7 @@ TEST_F(UnitTest, subscription_interval_throttle_behavior) {
 }
 
 TEST_F(UnitTest, subscription_interval_runtime_change) {
-  uorb::SubscriptionInterval<uorb::msg::orb_test> sub(1000000, 0);  // 1s interval
+  uorb::SubscriptionInterval<uorb::msg::orb_test> sub(1000000);  // 1s interval
 
   orb_pub_t pub = ORB_PUB_INITIALIZER;
   EXPECT_EQ(orb_pub_create(&pub, ORB_ID(orb_test)), ORB_OK);
@@ -1191,7 +914,6 @@ TEST_F(UnitTest, orb_strerror_and_no_entry_semantics) {
   EXPECT_NE(orb_strerror(ORB_ERR_INVALID), nullptr);
   EXPECT_NE(orb_strerror(ORB_ERR_NO_MEM), nullptr);
   EXPECT_NE(orb_strerror(ORB_ERR_BUSY), nullptr);
-  EXPECT_NE(orb_strerror(ORB_ERR_EXIST), nullptr);
   EXPECT_NE(orb_strerror(ORB_ERR_NO_ENTRY), nullptr);
   EXPECT_NE(orb_strerror(ORB_ERR_SIZE), nullptr);
   // -7 is an unnamed value within the C++14 representable range [-8, 7] of orb_err,
@@ -1270,10 +992,9 @@ TEST_F(UnitTest, concurrent_lookup_exists_and_lifecycle) {
 
   std::thread status_thread([&]() {
     while (!stop.load(std::memory_order_acquire)) {
-      (void)orb_exists(ORB_ID(orb_test), 0);
-      (void)orb_group_count(ORB_ID(orb_test));
+      (void)orb_exists(ORB_ID(orb_test));
       orb_status status{};
-      (void)orb_get_topic_status(ORB_ID(orb_test), 0, &status);
+      (void)orb_get_topic_status(ORB_ID(orb_test), &status);
     }
   });
 
@@ -1429,7 +1150,7 @@ TEST_F(UnitTest, lock_free_copy_queued_zero_extra_slots_and_preemption_skip) {
   ASSERT_EQ(orb_pub_create(&pub, &queued_topic), ORB_OK);
   ASSERT_EQ(orb_sub_create(&sub, &queued_topic), ORB_OK);
 
-  auto *node = uorb::DeviceMaster::get_instance().GetDeviceNode(queued_topic, 0);
+  auto *node = uorb::DeviceMaster::get_instance().GetDeviceNode(queued_topic);
   ASSERT_NE(node, nullptr);
   // queue_size >= 2 uses zero extra physical slots and 0 B per-slot metadata.
   ASSERT_EQ(physical_slots(*node), 4u);
@@ -1494,7 +1215,7 @@ TEST_F(UnitTest, topic_enumeration_and_last_publish_time_us) {
 
   // Before first publish, last_publish_time_us must be 0.
   orb_status st_before{};
-  ASSERT_EQ(orb_get_topic_status(&enum_topic_a, 0, &st_before), ORB_OK);
+  ASSERT_EQ(orb_get_topic_status(&enum_topic_a, &st_before), ORB_OK);
   EXPECT_EQ(st_before.last_publish_time_us, 0u);
 
   const orb_abstime_us t_before = orb_absolute_time_us();
@@ -1506,7 +1227,7 @@ TEST_F(UnitTest, topic_enumeration_and_last_publish_time_us) {
   const orb_abstime_us t_after = orb_absolute_time_us();
 
   orb_status st_after{};
-  ASSERT_EQ(orb_get_topic_status(&enum_topic_a, 0, &st_after), ORB_OK);
+  ASSERT_EQ(orb_get_topic_status(&enum_topic_a, &st_after), ORB_OK);
 #if UORB_ENABLE_PUBLISH_TIMESTAMP
   ASSERT_GE(st_after.last_publish_time_us, t_before);
   ASSERT_LE(st_after.last_publish_time_us, t_after);
@@ -1532,20 +1253,19 @@ TEST_F(UnitTest, topic_enumeration_and_last_publish_time_us) {
   } ctx{&enum_topic_a, &enum_topic_b, false, false, 0, 0, 0};
 
   const size_t total = orb_for_each_topic(
-      [](const orb_metadata *meta, unsigned int instance, const orb_status *status,
-         void *user_ctx) -> bool {
+      [](const orb_metadata *meta, const orb_status *status, void *user_ctx) -> bool {
         auto *c = static_cast<VisitCtx *>(user_ctx);
         ++c->count;
         // Reentrant uORB introspection call inside visitor must not deadlock.
         orb_status check{};
-        EXPECT_EQ(orb_get_topic_status(meta, instance, &check), ORB_OK);
-        if (meta == c->meta_a && instance == 0) {
+        EXPECT_EQ(orb_get_topic_status(meta, &check), ORB_OK);
+        if (meta == c->meta_a) {
           c->found_a = true;
           c->a_last_pub = status->last_publish_time_us;
           EXPECT_EQ(status->queue_size, 2u);
           EXPECT_EQ(status->subscriber_count, 1u);
           EXPECT_EQ(status->publisher_count, 1u);
-        } else if (meta == c->meta_b && instance == 0) {
+        } else if (meta == c->meta_b) {
           c->found_b = true;
           EXPECT_EQ(status->last_publish_time_us, 0u);
         }
@@ -1563,7 +1283,7 @@ TEST_F(UnitTest, topic_enumeration_and_last_publish_time_us) {
   ctx.count = 0;
   ctx.stop_after = 1;
   const size_t early = orb_for_each_topic(
-      [](const orb_metadata *, unsigned int, const orb_status *, void *user_ctx) -> bool {
+      [](const orb_metadata *, const orb_status *, void *user_ctx) -> bool {
         auto *c = static_cast<VisitCtx *>(user_ctx);
         ++c->count;
         return c->count < c->stop_after;
@@ -1592,8 +1312,7 @@ TEST_F(UnitTest, custom_allocator_and_zero_heap_preallocate) {
   EXPECT_EQ(orb_set_allocator(nullptr, dummy_free), ORB_ERR_INVALID);
 
   // Invalid preallocate arguments rejected.
-  EXPECT_EQ(orb_topic_preallocate(nullptr, 0), ORB_ERR_INVALID);
-  EXPECT_EQ(orb_topic_preallocate(&prealloc_topic, ORB_MULTI_MAX_INSTANCES), ORB_ERR_INVALID);
+  EXPECT_EQ(orb_topic_preallocate(nullptr), ORB_ERR_INVALID);
 
   // Install counting allocator.
   static std::atomic<int> alloc_calls{0};
@@ -1613,11 +1332,11 @@ TEST_F(UnitTest, custom_allocator_and_zero_heap_preallocate) {
             ORB_OK);
 
   // Pre-allocate DeviceNode + trailing ring buffer in a single contiguous allocation.
-  ASSERT_EQ(orb_topic_preallocate(&prealloc_topic, 0), ORB_OK);
+  ASSERT_EQ(orb_topic_preallocate(&prealloc_topic), ORB_OK);
   ASSERT_EQ(alloc_calls.load(), 1);
 
   // Second preallocate is idempotent (0 new allocations).
-  ASSERT_EQ(orb_topic_preallocate(&prealloc_topic, 0), ORB_OK);
+  ASSERT_EQ(orb_topic_preallocate(&prealloc_topic), ORB_OK);
   ASSERT_EQ(alloc_calls.load(), 1);
 
   orb_pub_t pub = ORB_PUB_INITIALIZER;
@@ -1652,13 +1371,9 @@ TEST_F(UnitTest, publication_value_type_and_advertise) {
                 "Publication::ValueType must be publicly accessible");
   static_assert(std::is_same<uorb::PublicationData<uorb::msg::orb_test>::ValueType, orb_test_s>::value,
                 "PublicationData::ValueType must be publicly accessible");
-  static_assert(std::is_same<uorb::PublicationMulti<uorb::msg::orb_test>::ValueType, orb_test_s>::value,
-                "PublicationMulti::ValueType must be publicly accessible");
-  static_assert(std::is_same<uorb::PublicationMultiData<uorb::msg::orb_test>::ValueType, orb_test_s>::value,
-                "PublicationMultiData::ValueType must be publicly accessible");
 
   orb_status before{};
-  orb_get_topic_status(ORB_ID(orb_test), 0, &before);
+  orb_get_topic_status(ORB_ID(orb_test), &before);
 
   {
     uorb::Publication<uorb::msg::orb_test> pub;
@@ -1667,31 +1382,23 @@ TEST_F(UnitTest, publication_value_type_and_advertise) {
     ASSERT_NE(pub.handle()._handle, nullptr);
 
     orb_status after{};
-    ASSERT_EQ(orb_get_topic_status(ORB_ID(orb_test), 0, &after), ORB_OK);
+    ASSERT_EQ(orb_get_topic_status(ORB_ID(orb_test), &after), ORB_OK);
     EXPECT_EQ(after.publisher_count, before.publisher_count + 1);
-  }
-
-  {
-    uorb::PublicationMulti<uorb::msg::orb_test> pub_m;
-    ASSERT_EQ(pub_m.Advertise(), ORB_OK);
-    ASSERT_EQ(pub_m.Advertise(), ORB_OK);  // idempotent
-    ASSERT_NE(pub_m.handle()._handle, nullptr);
-    EXPECT_LT(pub_m.instance(), static_cast<unsigned>(ORB_MULTI_MAX_INSTANCES));
   }
 }
 
 TEST_F(UnitTest, non_pow2_queue_exact_capacity_and_overflow) {
   static const uint16_t kDepths[] = {3, 5, 6, 10};
-  static orb_instance_slot_t topics_instances[4][ORB_MULTI_MAX_INSTANCES]{};
+  static orb_node_slot_t topics_nodes[4]{};
   static const struct orb_metadata topics[] = {
-      {"orb_nonpow2_q3", "", topics_instances[0], uorb::topic_hash("orb_nonpow2_q3"),
-       3u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, ORB_MULTI_MAX_INSTANCES},
-      {"orb_nonpow2_q5", "", topics_instances[1], uorb::topic_hash("orb_nonpow2_q5"),
-       5u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, ORB_MULTI_MAX_INSTANCES},
-      {"orb_nonpow2_q6", "", topics_instances[2], uorb::topic_hash("orb_nonpow2_q6"),
-       6u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, ORB_MULTI_MAX_INSTANCES},
-      {"orb_nonpow2_q10", "", topics_instances[3], uorb::topic_hash("orb_nonpow2_q10"),
-       10u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, ORB_MULTI_MAX_INSTANCES},
+      {"orb_nonpow2_q3", "", &topics_nodes[0], uorb::topic_hash("orb_nonpow2_q3"),
+       3u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, 0u},
+      {"orb_nonpow2_q5", "", &topics_nodes[1], uorb::topic_hash("orb_nonpow2_q5"),
+       5u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, 0u},
+      {"orb_nonpow2_q6", "", &topics_nodes[2], uorb::topic_hash("orb_nonpow2_q6"),
+       6u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, 0u},
+      {"orb_nonpow2_q10", "", &topics_nodes[3], uorb::topic_hash("orb_nonpow2_q10"),
+       10u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, 0u},
   };
 
   for (size_t idx = 0; idx < sizeof(kDepths) / sizeof(kDepths[0]); ++idx) {
@@ -1703,14 +1410,14 @@ TEST_F(UnitTest, non_pow2_queue_exact_capacity_and_overflow) {
     ASSERT_EQ(orb_pub_create(&pub, &meta), ORB_OK);
     ASSERT_EQ(orb_sub_create(&sub, &meta), ORB_OK);
 
-    auto *node = uorb::DeviceMaster::get_instance().GetDeviceNode(meta, 0);
+    auto *node = uorb::DeviceMaster::get_instance().GetDeviceNode(meta);
     ASSERT_NE(node, nullptr);
     ASSERT_EQ(physical_slots(*node), static_cast<uint32_t>(q));
     ASSERT_GT(gen_mod(*node), 0u);
     ASSERT_EQ(gen_mod(*node) % q, 0u);
 
     orb_status st{};
-    ASSERT_EQ(orb_get_topic_status(&meta, 0, &st), ORB_OK);
+    ASSERT_EQ(orb_get_topic_status(&meta, &st), ORB_OK);
     ASSERT_EQ(st.queue_size, q);
 
     // Exact FIFO across full depth q.
@@ -1758,12 +1465,12 @@ TEST_F(UnitTest, non_pow2_queue_exact_capacity_and_overflow) {
 }
 
 TEST_F(UnitTest, non_pow2_queue_wrap_around) {
-  static orb_instance_slot_t wrap_instances[2][ORB_MULTI_MAX_INSTANCES]{};
+  static orb_node_slot_t wrap_nodes[2]{};
   static const struct orb_metadata topics[] = {
-      {"orb_nonpow2_wrap_q3", "", wrap_instances[0], uorb::topic_hash("orb_nonpow2_wrap_q3"),
-       3u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, ORB_MULTI_MAX_INSTANCES},
-      {"orb_nonpow2_wrap_q5", "", wrap_instances[1], uorb::topic_hash("orb_nonpow2_wrap_q5"),
-       5u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, ORB_MULTI_MAX_INSTANCES},
+      {"orb_nonpow2_wrap_q3", "", &wrap_nodes[0], uorb::topic_hash("orb_nonpow2_wrap_q3"),
+       3u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, 0u},
+      {"orb_nonpow2_wrap_q5", "", &wrap_nodes[1], uorb::topic_hash("orb_nonpow2_wrap_q5"),
+       5u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, 0u},
   };
 
   for (const auto &meta : topics) {
@@ -1776,7 +1483,7 @@ TEST_F(UnitTest, non_pow2_queue_wrap_around) {
     init_msg.val = 1;
     ASSERT_EQ(orb_pub_publish(pub, &init_msg), ORB_OK);
 
-    auto *node = uorb::DeviceMaster::get_instance().GetDeviceNode(meta, 0);
+    auto *node = uorb::DeviceMaster::get_instance().GetDeviceNode(meta);
     ASSERT_NE(node, nullptr);
     const uint32_t mod = gen_mod(*node);
     const int q_size = static_cast<int>(meta.o_queue_size);
@@ -1836,7 +1543,7 @@ TEST_F(UnitTest, state_pp_wrap_around_and_multi_writer_stress) {
   m.val = 12;
   ASSERT_EQ(orb_pub_publish(pub, &m), ORB_OK);
 
-  auto *node = uorb::DeviceMaster::get_instance().GetDeviceNode(state_wrap_topic, 0);
+  auto *node = uorb::DeviceMaster::get_instance().GetDeviceNode(state_wrap_topic);
   ASSERT_NE(node, nullptr);
   ASSERT_EQ(physical_slots(*node), 2u);
 
@@ -1967,12 +1674,12 @@ TEST_F(UnitTest, queue_lock_free_busy_and_multi_writer_stress) {
     uint64_t check_xor;
     uint8_t bytes[137];
   };
-  static orb_instance_slot_t q_instances[2][ORB_MULTI_MAX_INSTANCES]{};
+  static orb_node_slot_t q_nodes[2]{};
   static const struct orb_metadata q_topics[] = {
-      {"orb_q_lf_pow2_4", "", q_instances[0], uorb::topic_hash("orb_q_lf_pow2_4"),
-       4u, sizeof(OddQueuePayload), ORB_DURABILITY_DURABLE, ORB_MULTI_MAX_INSTANCES},
-      {"orb_q_lf_nonpow2_5", "", q_instances[1], uorb::topic_hash("orb_q_lf_nonpow2_5"),
-       5u, sizeof(OddQueuePayload), ORB_DURABILITY_DURABLE, ORB_MULTI_MAX_INSTANCES},
+      {"orb_q_lf_pow2_4", "", &q_nodes[0], uorb::topic_hash("orb_q_lf_pow2_4"),
+       4u, sizeof(OddQueuePayload), ORB_DURABILITY_DURABLE, 0u},
+      {"orb_q_lf_nonpow2_5", "", &q_nodes[1], uorb::topic_hash("orb_q_lf_nonpow2_5"),
+       5u, sizeof(OddQueuePayload), ORB_DURABILITY_DURABLE, 0u},
   };
 
   for (const auto &meta : q_topics) {
@@ -1992,7 +1699,7 @@ TEST_F(UnitTest, queue_lock_free_busy_and_multi_writer_stress) {
     std::memset(init_msg.bytes, 1, sizeof(init_msg.bytes));
     ASSERT_EQ(orb_pub_publish(pub, &init_msg), ORB_OK);
 
-    auto *node = uorb::DeviceMaster::get_instance().GetDeviceNode(meta, 0);
+    auto *node = uorb::DeviceMaster::get_instance().GetDeviceNode(meta);
     ASSERT_NE(node, nullptr);
     ASSERT_EQ(physical_slots(*node), static_cast<uint32_t>(meta.o_queue_size));
 
@@ -2085,106 +1792,51 @@ TEST_F(UnitTest, queue_lock_free_busy_and_multi_writer_stress) {
   }
 }
 
-TEST_F(UnitTest, single_instance_topic_and_packed_meta_bounds) {
-  static orb_instance_slot_t single_instances[4][1]{};
-  static const struct orb_metadata single_topics[4] = {
-      {"orb_single_inst_0", "", single_instances[0], uorb::topic_hash("orb_single_inst_0"),
-       1u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, 1},
-      {"orb_single_inst_1", "", single_instances[1], uorb::topic_hash("orb_single_inst_1"),
-       1u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, 1},
-      {"orb_single_inst_2", "", single_instances[2], uorb::topic_hash("orb_single_inst_2"),
-       1u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, 1},
-      {"orb_single_inst_3", "", single_instances[3], uorb::topic_hash("orb_single_inst_3"),
-       1u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, 1},
-  };
-  static orb_instance_slot_t packed_instances[4][ORB_MULTI_MAX_INSTANCES]{};
+TEST_F(UnitTest, malformed_metadata_and_packed_meta_bounds) {
+  static orb_node_slot_t packed_nodes[4]{};
   static const struct orb_metadata packed_topics[4] = {
-      {"orb_packed_meta_0", "", packed_instances[0], uorb::topic_hash("orb_packed_meta_0"),
-       2u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, ORB_MULTI_MAX_INSTANCES},
-      {"orb_packed_meta_1", "", packed_instances[1], uorb::topic_hash("orb_packed_meta_1"),
-       2u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, ORB_MULTI_MAX_INSTANCES},
-      {"orb_packed_meta_2", "", packed_instances[2], uorb::topic_hash("orb_packed_meta_2"),
-       2u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, ORB_MULTI_MAX_INSTANCES},
-      {"orb_packed_meta_3", "", packed_instances[3], uorb::topic_hash("orb_packed_meta_3"),
-       2u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, ORB_MULTI_MAX_INSTANCES},
+      {"orb_packed_meta_0", "", &packed_nodes[0], uorb::topic_hash("orb_packed_meta_0"),
+       2u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, 0u},
+      {"orb_packed_meta_1", "", &packed_nodes[1], uorb::topic_hash("orb_packed_meta_1"),
+       2u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, 0u},
+      {"orb_packed_meta_2", "", &packed_nodes[2], uorb::topic_hash("orb_packed_meta_2"),
+       2u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, 0u},
+      {"orb_packed_meta_3", "", &packed_nodes[3], uorb::topic_hash("orb_packed_meta_3"),
+       2u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, 0u},
   };
   static std::atomic<unsigned> run_idx{0};
   const unsigned idx = run_idx.fetch_add(1u, std::memory_order_relaxed) % 4u;
 
-  // 1) o_max_instances == 1 enforces single instance cleanly.
-  const orb_metadata &single_meta = single_topics[idx];
-  orb_pub_t sp0 = ORB_PUB_INITIALIZER;
-  orb_pub_t sp1 = ORB_PUB_INITIALIZER;
-  unsigned inst0 = 99u;
-  unsigned inst1 = 99u;
-  ASSERT_EQ(orb_pub_create_multi(&sp0, &single_meta, &inst0), ORB_OK);
-  ASSERT_EQ(inst0, 0u);
-  ASSERT_EQ(orb_pub_create_multi(&sp1, &single_meta, &inst1), ORB_ERR_EXIST);
-  ASSERT_EQ(sp1._handle, nullptr);
+  // 1) Malformed metadata (null o_node) fails cleanly without crash.
+  static const struct orb_metadata null_node_meta = {
+      "orb_malformed_null_node", "", nullptr, uorb::topic_hash("orb_malformed_null_node"),
+      1u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, 0u};
 
-  orb_sub_t bad_sub = ORB_SUB_INITIALIZER;
-  ASSERT_EQ(orb_sub_create_multi(&bad_sub, &single_meta, 1u), ORB_ERR_INVALID);
-  ASSERT_EQ(orb_topic_preallocate(&single_meta, 1u), ORB_ERR_INVALID);
-  ASSERT_FALSE(orb_exists(&single_meta, 1u));
-  ASSERT_EQ(orb_group_count(&single_meta), 1u);
-
-  orb_test_s smsg{};
-  smsg.val = 55;
-  ASSERT_EQ(orb_pub_publish(sp0, &smsg), ORB_OK);
-  orb_test_s sgot{};
-  ASSERT_EQ(orb_sub_copy_once(&single_meta, &sgot), ORB_OK);
-  ASSERT_EQ(sgot.val, 55);
-  orb_pub_destroy(&sp0);
-  ASSERT_EQ(orb_group_count(&single_meta), 0u);
-
-  // 2) Malformed metadata (null o_instances or zero o_max_instances) fails without crash.
-  static orb_instance_slot_t dummy_slot[1]{};
-  static const struct orb_metadata null_inst_meta = {
-      "orb_malformed_null_inst", "", nullptr, uorb::topic_hash("orb_malformed_null_inst"),
-      1u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, 1};
-  static const struct orb_metadata zero_max_meta = {
-      "orb_malformed_zero_max", "", dummy_slot, uorb::topic_hash("orb_malformed_zero_max"),
-      1u, sizeof(orb_test_s), ORB_DURABILITY_DURABLE, 0};
-
-  for (const orb_metadata *bad_meta : {&null_inst_meta, &zero_max_meta}) {
+  {
     orb_pub_t p = ORB_PUB_INITIALIZER;
     orb_sub_t s = ORB_SUB_INITIALIZER;
-    unsigned bi = 0u;
     orb_status bst{};
     orb_test_s bm{};
-    ASSERT_EQ(orb_pub_create(&p, bad_meta), ORB_ERR_INVALID);
-    ASSERT_EQ(orb_pub_create_multi(&p, bad_meta, &bi), ORB_ERR_INVALID);
-    ASSERT_EQ(orb_sub_create_multi(&s, bad_meta, 0u), ORB_ERR_INVALID);
-    ASSERT_EQ(orb_topic_preallocate(bad_meta, 0u), ORB_ERR_INVALID);
-    ASSERT_FALSE(orb_exists(bad_meta, 0u));
-    ASSERT_EQ(orb_group_count(bad_meta), 0u);
-    ASSERT_EQ(orb_get_topic_status(bad_meta, 0u, &bst), ORB_ERR_NO_ENTRY);
-    ASSERT_EQ(orb_pub_publish_once(bad_meta, &bm), ORB_ERR_INVALID);
-    ASSERT_EQ(orb_sub_copy_once(bad_meta, &bm), ORB_ERR_INVALID);
+    ASSERT_EQ(orb_pub_create(&p, &null_node_meta), ORB_ERR_INVALID);
+    ASSERT_EQ(orb_sub_create(&s, &null_node_meta), ORB_ERR_INVALID);
+    ASSERT_EQ(orb_topic_preallocate(&null_node_meta), ORB_ERR_INVALID);
+    ASSERT_FALSE(orb_exists(&null_node_meta));
+    ASSERT_EQ(orb_get_topic_status(&null_node_meta, &bst), ORB_ERR_NO_ENTRY);
+    ASSERT_EQ(orb_pub_publish_once(&null_node_meta, &bm), ORB_ERR_INVALID);
+    ASSERT_EQ(orb_sub_copy_once(&null_node_meta, &bm), ORB_ERR_INVALID);
   }
 
-  // 3) Concurrent sub/pub counters, untracked flags, and status on non-zero instance == 2.
+  // 2) Concurrent sub/pub counters, untracked flags, and status on packed_meta.
   const orb_metadata &packed_meta = packed_topics[idx];
-  orb_pub_t p0 = ORB_PUB_INITIALIZER;
-  orb_pub_t p1 = ORB_PUB_INITIALIZER;
-  orb_pub_t p2 = ORB_PUB_INITIALIZER;
-  unsigned out_inst = 99u;
-  ASSERT_EQ(orb_pub_create_multi(&p0, &packed_meta, &out_inst), ORB_OK);
-  ASSERT_EQ(out_inst, 0u);
-  ASSERT_EQ(orb_pub_create_multi(&p1, &packed_meta, &out_inst), ORB_OK);
-  ASSERT_EQ(out_inst, 1u);
-  ASSERT_EQ(orb_pub_create_multi(&p2, &packed_meta, &out_inst), ORB_OK);
-  ASSERT_EQ(out_inst, 2u);
+  orb_pub_t p = ORB_PUB_INITIALIZER;
+  ASSERT_EQ(orb_pub_create(&p, &packed_meta), ORB_OK);
 
-  auto *node2 = uorb::DeviceMaster::get_instance().GetDeviceNode(packed_meta, 2u);
-  ASSERT_NE(node2, nullptr);
-  ASSERT_EQ(node2->instance(), 2u);
-  orb_pub_destroy(&p0);
-  orb_pub_destroy(&p1);
+  auto *node = uorb::DeviceMaster::get_instance().GetDeviceNode(packed_meta);
+  ASSERT_NE(node, nullptr);
 
   orb_test_s init_v{};
   init_v.val = 123;
-  ASSERT_EQ(orb_pub_publish(p2, &init_v), ORB_OK);
+  ASSERT_EQ(orb_pub_publish(p, &init_v), ORB_OK);
   ASSERT_EQ(orb_pub_publish_once(&packed_meta, &init_v), ORB_OK);
 
   constexpr int kChurnThreads = 4;
@@ -2204,14 +1856,14 @@ TEST_F(UnitTest, single_instance_topic_and_packed_meta_bounds) {
         std::this_thread::yield();
       }
       for (int i = 0; i < kIters; ++i) {
-        orb_sub_t s2 = ORB_SUB_INITIALIZER;
-        ASSERT_EQ(orb_sub_create_multi(&s2, &packed_meta, 2u), ORB_OK);
-        node2->add_publisher();
+        orb_sub_t s = ORB_SUB_INITIALIZER;
+        ASSERT_EQ(orb_sub_create(&s, &packed_meta), ORB_OK);
+        node->add_publisher();
         orb_test_s tmp{};
-        ASSERT_EQ(orb_sub_copy(s2, &tmp), ORB_OK);
+        ASSERT_EQ(orb_sub_copy(s, &tmp), ORB_OK);
         ASSERT_GE(tmp.val, 123);
-        node2->remove_publisher();
-        orb_sub_destroy(&s2);
+        node->remove_publisher();
+        orb_sub_destroy(&s);
       }
     });
   }
@@ -2225,15 +1877,14 @@ TEST_F(UnitTest, single_instance_topic_and_packed_meta_bounds) {
       orb_test_s pm{};
       pm.val = 200 + t;
       for (int iter = 0; !churn_done.load(std::memory_order_acquire) || iter < 5; ++iter) {
-        node2->mark_untracked_subscriber();
-        node2->mark_untracked_publisher();
+        node->mark_untracked_subscriber();
+        node->mark_untracked_publisher();
         const orb_err perr = orb_pub_publish_once(&packed_meta, &pm);
         ASSERT_TRUE(perr == ORB_OK || perr == ORB_ERR_BUSY);
         orb_test_s cm{};
         ASSERT_EQ(orb_sub_copy_once(&packed_meta, &cm), ORB_OK);
         orb_status st{};
-        ASSERT_EQ(orb_get_topic_status(&packed_meta, 2u, &st), ORB_OK);
-        ASSERT_EQ(node2->instance(), 2u);
+        ASSERT_EQ(orb_get_topic_status(&packed_meta, &st), ORB_OK);
         ASSERT_LE(st.subscriber_count, 0x7Fu);
         ASSERT_LE(st.publisher_count, 0x7Fu);
       }
@@ -2253,58 +1904,49 @@ TEST_F(UnitTest, single_instance_topic_and_packed_meta_bounds) {
     threads[i].join();
   }
 
-  orb_status st2{};
-  ASSERT_EQ(orb_get_topic_status(&packed_meta, 2u, &st2), ORB_OK);
-  ASSERT_EQ(node2->instance(), 2u);
-  ASSERT_EQ(st2.subscriber_count, 0u);
-  ASSERT_EQ(st2.publisher_count, 1u);
-  ASSERT_TRUE(st2.has_untracked_subscriber);
-  ASSERT_TRUE(st2.has_untracked_publisher);
+  orb_status st{};
+  ASSERT_EQ(orb_get_topic_status(&packed_meta, &st), ORB_OK);
+  ASSERT_EQ(st.subscriber_count, 0u);
+  ASSERT_EQ(st.publisher_count, 1u);
+  ASSERT_TRUE(st.has_untracked_subscriber);
+  ASSERT_TRUE(st.has_untracked_publisher);
 
-  orb_status st0{};
-  ASSERT_EQ(orb_get_topic_status(&packed_meta, 0u, &st0), ORB_OK);
-  ASSERT_EQ(st0.subscriber_count, 0u);
-  ASSERT_EQ(st0.publisher_count, 0u);
-  ASSERT_TRUE(st0.has_untracked_subscriber);
-  ASSERT_TRUE(st0.has_untracked_publisher);
-
-  struct Inst2Visit {
+  struct TopicVisit {
     const orb_metadata *target;
-    bool found_inst2{false};
+    bool found{false};
   } visit{&packed_meta, false};
   orb_for_each_topic(
-      [](const orb_metadata *m, unsigned int inst, const orb_status *, void *ctx) -> bool {
-        auto *v = static_cast<Inst2Visit *>(ctx);
-        if (m == v->target && inst == 2u) {
-          v->found_inst2 = true;
+      [](const orb_metadata *m, const orb_status *vst, void *ctx) -> bool {
+        auto *v = static_cast<TopicVisit *>(ctx);
+        if (m == v->target && vst != nullptr) {
+          v->found = true;
           return false;
         }
         return true;
       },
       &visit);
-  ASSERT_TRUE(visit.found_inst2);
+  ASSERT_TRUE(visit.found);
 
-  orb_pub_destroy(&p2);
-  ASSERT_EQ(orb_get_topic_status(&packed_meta, 2u, &st2), ORB_OK);
-  ASSERT_EQ(node2->instance(), 2u);
-  ASSERT_EQ(st2.subscriber_count, 0u);
-  ASSERT_EQ(st2.publisher_count, 0u);
-  ASSERT_TRUE(st2.has_untracked_subscriber);
-  ASSERT_TRUE(st2.has_untracked_publisher);
+  orb_pub_destroy(&p);
+  ASSERT_EQ(orb_get_topic_status(&packed_meta, &st), ORB_OK);
+  ASSERT_EQ(st.subscriber_count, 0u);
+  ASSERT_EQ(st.publisher_count, 0u);
+  ASSERT_TRUE(st.has_untracked_subscriber);
+  ASSERT_TRUE(st.has_untracked_publisher);
 }
 
 namespace {
 
-orb_instance_slot_t g_pre_main_instances[1]{};
+orb_node_slot_t g_pre_main_node{};
 const struct orb_metadata g_pre_main_topic = {
     "orb_pre_main_siof_test",
     "",
-    g_pre_main_instances,
+    &g_pre_main_node,
     uorb::topic_hash("orb_pre_main_siof_test"),
     1u,
     sizeof(orb_test_s),
     ORB_DURABILITY_DURABLE,
-    1,
+    0u,
 };
 
 struct PreMainSiofProbe {
@@ -2317,7 +1959,7 @@ struct PreMainSiofProbe {
   bool found_in_pre_main_enum{false};
 
   PreMainSiofProbe() {
-    prealloc_err = orb_topic_preallocate(&g_pre_main_topic, 0u);
+    prealloc_err = orb_topic_preallocate(&g_pre_main_topic);
     orb_pub_t pub = ORB_PUB_INITIALIZER;
     pub_err = orb_pub_create(&pub, &g_pre_main_topic);
     if (pub_err == ORB_OK) {
@@ -2333,8 +1975,8 @@ struct PreMainSiofProbe {
       copied_val = out.val;
     }
     orb_for_each_topic(
-        [](const orb_metadata *m, unsigned int inst, const orb_status *, void *ctx) -> bool {
-          if (m == &g_pre_main_topic && inst == 0u) {
+        [](const orb_metadata *m, const orb_status *, void *ctx) -> bool {
+          if (m == &g_pre_main_topic) {
             *static_cast<bool *>(ctx) = true;
             return false;
           }
@@ -2363,8 +2005,8 @@ TEST_F(UnitTest, pre_main_static_init_order_safe) {
   // must still be registered in DeviceMaster::node_list_ and readable.
   bool found_after_main = false;
   orb_for_each_topic(
-      [](const orb_metadata *m, unsigned int inst, const orb_status *, void *ctx) -> bool {
-        if (m == &g_pre_main_topic && inst == 0u) {
+      [](const orb_metadata *m, const orb_status *, void *ctx) -> bool {
+        if (m == &g_pre_main_topic) {
           *static_cast<bool *>(ctx) = true;
           return false;
         }

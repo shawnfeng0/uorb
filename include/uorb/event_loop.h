@@ -88,12 +88,11 @@ class EventLoop {
   explicit operator bool() const { return base_._handle != nullptr; }
 
   template <const orb_metadata &meta, typename Callback>
-  Token Subscribe(Callback &&cb, unsigned instance = 0,
-                  ConsumePolicy policy = ConsumePolicy::kSingle) {
+  Token Subscribe(Callback &&cb, ConsumePolicy policy = ConsumePolicy::kSingle) {
     if (!base_._handle) return kInvalidToken;
 
     orb_sub_t sub = ORB_SUB_INITIALIZER;
-    if (orb_sub_create_multi(&sub, &meta, instance) != ORB_OK) return kInvalidToken;
+    if (orb_sub_create(&sub, &meta) != ORB_OK) return kInvalidToken;
 
     uevent_source_t source = orb_sub_event_source(sub);
     if (!source._handle) {
@@ -117,8 +116,7 @@ class EventLoop {
   /// Callback signature: void(const void *data, size_t len).
   /// max_frame_bytes == 0 defaults to (orb_meta_bytes_capacity(&meta) - 4).
   template <const orb_metadata &meta, typename Callback>
-  Token SubscribeBytes(Callback &&cb, unsigned instance = 0,
-                       ConsumePolicy policy = ConsumePolicy::kSingle,
+  Token SubscribeBytes(Callback &&cb, ConsumePolicy policy = ConsumePolicy::kSingle,
                        size_t max_frame_bytes = 0) {
     if (!base_._handle || !orb_meta_is_bytes(&meta)) return kInvalidToken;
 
@@ -128,7 +126,7 @@ class EventLoop {
                                                   : static_cast<size_t>(ring_cap - 4u);
 
     orb_sub_t sub = ORB_SUB_INITIALIZER;
-    if (orb_sub_create_multi(&sub, &meta, instance) != ORB_OK) return kInvalidToken;
+    if (orb_sub_create(&sub, &meta) != ORB_OK) return kInvalidToken;
 
     uevent_source_t source = orb_sub_event_source(sub);
     if (!source._handle) {
@@ -157,12 +155,11 @@ class EventLoop {
   /// Member-function overload for Subscribe().
   template <const orb_metadata &meta, typename C, typename R>
   Token Subscribe(R (C::*method)(const typename msg::TypeMap<meta>::type &),
-                  C *obj, unsigned instance = 0,
-                  ConsumePolicy policy = ConsumePolicy::kSingle) {
+                  C *obj, ConsumePolicy policy = ConsumePolicy::kSingle) {
     if (!obj) return kInvalidToken;
     return Subscribe<meta>(
         [obj, method](const typename msg::TypeMap<meta>::type &m) { (obj->*method)(m); },
-        instance, policy);
+        policy);
   }
 
   /// Register a monotonic timer callback dispatched inside Run()/RunOnce().

@@ -5,7 +5,7 @@
 namespace uorb {
 
 /**
- * Lightweight C++ publisher wrapper for a single topic instance.
+ * Lightweight C++ publisher wrapper for a topic.
  *
  * Use Publication when the message storage is managed by the caller. For the
  * common case where the publisher owns one reusable message object, prefer
@@ -56,7 +56,7 @@ class Publication {
 /**
  * Publisher wrapper with embedded message storage.
  *
- * This is the recommended C++ helper for regular single-instance publishing:
+ * This is the recommended C++ helper for regular publishing:
  * fill data(), then call Publish().
  */
 template <const orb_metadata &meta>

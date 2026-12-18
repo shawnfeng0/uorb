@@ -117,7 +117,7 @@ static void CmdStatus(uorb::listener::Fd &fd,
                       const std::vector<std::string> &) {
   char send_buffer[256];
   snprintf(send_buffer, sizeof(send_buffer),
-           "%-20s %-10s %-10s %-10s %-10s %-10s %-10s\n", "topic", "instance",
+           "%-20s %-10s %-10s %-10s %-10s %-10s\n", "topic",
            "queue", "sub", "pub", "index", "age(ms)");
   fd.write(send_buffer);
 
@@ -127,8 +127,8 @@ static void CmdStatus(uorb::listener::Fd &fd,
   } ctx{&fd, orb_absolute_time_us()};
 
   orb_for_each_topic(
-      [](const struct orb_metadata *meta, unsigned int instance,
-         const struct orb_status *status, void *user_ctx) -> bool {
+      [](const struct orb_metadata *meta, const struct orb_status *status,
+         void *user_ctx) -> bool {
         auto *c = static_cast<StatusCtx *>(user_ctx);
         std::string sub_count_str = std::to_string(status->subscriber_count);
         if (status->has_untracked_subscriber) sub_count_str += "+";
@@ -147,8 +147,8 @@ static void CmdStatus(uorb::listener::Fd &fd,
 
         char line[256];
         snprintf(line, sizeof(line),
-                 "%-20s %-10u %-10u %-10s %-10s %-10" PRIu32 " %-10s\n", meta->o_name,
-                 instance, status->queue_size, sub_count_str.c_str(),
+                 "%-20s %-10u %-10s %-10s %-10" PRIu32 " %-10s\n", meta->o_name,
+                 status->queue_size, sub_count_str.c_str(),
                  pub_count_str.c_str(), status->latest_data_index,
                  age_str.c_str());
         c->fd->write(line);

@@ -22,7 +22,7 @@ class SubscriptionBase {
   SubscriptionBase &operator=(const SubscriptionBase &) = delete;
   SubscriptionBase &operator=(SubscriptionBase &&) = delete;
 
-  explicit SubscriptionBase(uint8_t instance = 0) noexcept : instance_(instance) {}
+  SubscriptionBase() noexcept = default;
 
   ~SubscriptionBase() { if (handle_._handle) orb_sub_destroy(&handle_); }
 
@@ -30,7 +30,7 @@ class SubscriptionBase {
     if (handle_._handle) {
       return true;
     }
-    return orb_sub_create_multi(&handle_, &meta, instance_) == ORB_OK;
+    return orb_sub_create(&handle_, &meta) == ORB_OK;
   }
 
   orb_sub_t handle() {
@@ -58,7 +58,6 @@ class SubscriptionBase {
   bool Copy(ValueType &dst) { return Copy(&dst); }
 
  protected:
-  const uint8_t instance_{0};
   orb_sub_t handle_ = ORB_SUB_INITIALIZER;
 };
 
@@ -74,10 +73,8 @@ class SubscriptionBase {
  */
 template <const orb_metadata &meta>
 class Subscription : public detail::SubscriptionBase<meta, Subscription<meta>> {
-  using Base = detail::SubscriptionBase<meta, Subscription<meta>>;
-
  public:
-  explicit Subscription(uint8_t instance = 0) noexcept : Base(instance) {}
+  Subscription() noexcept = default;
 };
 
 /**
@@ -91,7 +88,7 @@ class SubscriptionData : public Subscription<meta> {
  public:
   using ValueType = typename msg::TypeMap<meta>::type;
 
-  explicit SubscriptionData(uint8_t instance = 0) noexcept : Subscription<meta>(instance) {}
+  SubscriptionData() noexcept = default;
 
   using Subscription<meta>::Update;
 

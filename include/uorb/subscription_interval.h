@@ -30,10 +30,9 @@ class SubscriptionInterval
    * Constructor
    *
    * @param interval_us The requested maximum update interval in microseconds.
-   * @param instance The instance for multi sub.
    */
-  explicit SubscriptionInterval(uint32_t interval_us = 0, uint8_t instance = 0) noexcept
-      : Base(instance), interval_us_(interval_us) {}
+  explicit SubscriptionInterval(uint32_t interval_us = 0) noexcept
+      : Base(), interval_us_(interval_us) {}
 
   /// Check if there is a new update, throttled by the configured interval.
   bool Updated() {

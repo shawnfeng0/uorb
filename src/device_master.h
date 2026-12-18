@@ -20,33 +20,21 @@ class uorb::DeviceMaster {
    */
   static inline DeviceMaster &get_instance() { return instance_; }
 
-  /**
-   * Advertise as the publisher of a topic
-   * @param meta The uORB metadata (usually from the *ORB_ID() macro) for the
-   * topic.
-   * @param instance  Pointer to an integer which will yield the instance ID
-   * (0-based) of the publication. This is an output parameter and will be set
-   * to the newly created instance, ie. 0 for the first advertiser, 1 for the
-   * next and so on. If it is nullptr, it will only be created at 0.
-   * @param out Output parameter for the DeviceNode handle on success.
-   * @return ORB_OK on success, error code otherwise.
-   */
-  orb_err CreateAdvertiser(const orb_metadata &meta, unsigned int *instance, DeviceNode **out);
+  orb_err CreateAdvertiser(const orb_metadata &meta, DeviceNode **out);
 
-  orb_err OpenDeviceNode(const orb_metadata &meta, unsigned int instance, DeviceNode **out);
-  bool TopicExists(const orb_metadata &meta, uint8_t instance) const;
-  bool GetTopicStatus(const orb_metadata &meta, uint8_t instance, orb_status *status) const;
+  orb_err OpenDeviceNode(const orb_metadata &meta, DeviceNode **out);
+  bool TopicExists(const orb_metadata &meta) const;
+  bool GetTopicStatus(const orb_metadata &meta, orb_status *status) const;
   size_t ForEachTopic(orb_topic_visitor_fn visitor, void *ctx) const;
 
   /**
-   * Public interface for GetDeviceNodeLocked(). Takes care of synchronization.
+   * Public interface for GetDeviceNode(). Lock-free acquire read.
    * @return node if exists, nullptr otherwise
    */
-  DeviceNode *GetDeviceNode(const orb_metadata &meta, uint8_t instance) const;
+  DeviceNode *GetDeviceNode(const orb_metadata &meta) const;
 
  private:
-  DeviceNode *CreateNodeLocked(const orb_metadata &meta, uint8_t instance,
-                               bool add_initial_publisher = false);
+  DeviceNode *CreateNodeLocked(const orb_metadata &meta);
 
   constexpr DeviceMaster() noexcept = default;
   ~DeviceMaster() = default;
@@ -54,7 +42,7 @@ class uorb::DeviceMaster {
   static DeviceMaster instance_;
 
   // Protected by the internal pthread_once-initialized master mutex in device_master.cc
-  // (lock-free fast path reads meta.o_instances[] directly). Neither Copy() nor user
+  // (lock-free fast path reads meta.o_node directly). Neither Copy() nor user
   // callbacks acquire the master lock.
   intrusive_list::forward_list<DeviceNode, &DeviceNode::device_list_node_> node_list_;
 };
