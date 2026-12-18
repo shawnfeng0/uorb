@@ -19,7 +19,7 @@ English | [中文](README_CN.md)
   - Standalone zero-thread `uevent` multiplexing primitive with intrusive FIFO ready queues, per-event monotonic deadlines (24h chunked waits), and one-shot/periodic timers.
   - Caller-driven `uorb::EventLoop` (zero implicit threads) and thread-safe `uorb::AsyncDispatcher` (explicit `Start()` with stack/priority config) supporting both fixed structs (`Subscribe<T>`) and byte streams (`SubscribeBytes<T>`).
 - **Embedded / RTOS Ready**:
-  - C++14 + `-fno-exceptions -fno-rtti` clean (zero STL containers in library code), pluggable allocator (`orb_set_allocator` / `uevent_set_allocator`), `orb_topic_preallocate()`, optional `UORB_ENABLE_PI_MUTEX`, and Cortex-M3 `-Os` gate verified (`~11.2 KiB` combined `libuorb.a + libuevent.a`, `0 __atomic_*_8`, `0 __cxa_guard_*`, `0 .init_array`).
+  - C++14 + `-fno-exceptions -fno-rtti` clean (zero STL containers in library code), pluggable allocator (`orb_set_allocator` / `uevent_set_allocator`), `orb_topic_preallocate()`, optional `UORB_ENABLE_PI_MUTEX`, and Cortex-M3 `-Os` gate verified (`~11.3 KiB` combined `libuorb.a + libuevent.a`, `0 __atomic_*_8`, `0 __cxa_guard_*`, `0 .init_array`).
 
 ## Build, Test & Install
 

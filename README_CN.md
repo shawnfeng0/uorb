@@ -19,7 +19,7 @@
   - 独立零线程 `uevent` 多路等待原语（侵入式就绪队列、单事件看门狗、24 小时超时分片、单次/周期定时器）。
   - 零线程用户自驱 `uorb::EventLoop` 与线程安全 `uorb::AsyncDispatcher`（显式 `Start()` 可配栈大小与优先级），统一支持定长结构体（`Subscribe<T>`）与变长字节流（`SubscribeBytes<T>`）。
 - **嵌入式 / RTOS 就绪**：
-  - 完整兼容 C++14 + `-fno-exceptions -fno-rtti`（库内零 STL 容器），支持 `orb_set_allocator()` / `uevent_set_allocator()` 静态内存池、`orb_topic_preallocate()`、可选 `UORB_ENABLE_PI_MUTEX` 优先级继承锁，并通过 Cortex-M3 `-Os` 门禁（`libuorb.a + libuevent.a` 合计 `~11.2 KiB`，`0 __atomic_*_8`、`0 __cxa_guard_*`、`0 .init_array`）。
+  - 完整兼容 C++14 + `-fno-exceptions -fno-rtti`（库内零 STL 容器），支持 `orb_set_allocator()` / `uevent_set_allocator()` 静态内存池、`orb_topic_preallocate()`、可选 `UORB_ENABLE_PI_MUTEX` 优先级继承锁，并通过 Cortex-M3 `-Os` 门禁（`libuorb.a + libuevent.a` 合计 `~11.3 KiB`，`0 __atomic_*_8`、`0 __cxa_guard_*`、`0 .init_array`）。
 
 ## 构建、测试与安装
 

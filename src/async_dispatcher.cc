@@ -12,8 +12,21 @@
 #include "base/mutex.h"
 
 namespace uorb {
+#if __cplusplus < 201703L
+// Emit C++14 out-of-line definitions as weak symbols so a C++14-built libuorb.a
+// links cleanly into C++17/C++20 consumers where static constexpr members are
+// implicitly inline (COMDAT weak) without multiple-definition errors.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak)) constexpr EventLoop::Token EventLoop::kInvalidToken;
+__attribute__((weak)) constexpr AsyncDispatcher::Token AsyncDispatcher::kInvalidToken;
+#elif defined(_MSC_VER)
+__declspec(selectany) constexpr EventLoop::Token EventLoop::kInvalidToken;
+__declspec(selectany) constexpr AsyncDispatcher::Token AsyncDispatcher::kInvalidToken;
+#else
 constexpr EventLoop::Token EventLoop::kInvalidToken;
 constexpr AsyncDispatcher::Token AsyncDispatcher::kInvalidToken;
+#endif
+#endif
 
 AsyncDispatcher::AsyncDispatcher() {
   base::InitMutexPI(&mu_, true);
